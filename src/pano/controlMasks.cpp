@@ -261,7 +261,7 @@ std::optional<SpatialTiff> get_geo_tiff(const std::string& filename) {
  *
  * Requirements:
  *  • libpng installed, and you link with -lpng
- *  • The PNG *must* be 8-bit paletted (PNG_COLOR_TYPE_PALETTE, bit_depth=8).
+ *  • The PNG must use a palette. Packed indices are unpacked to bytes.
  *    If it is not paletted, this will error out.
  *
  * Usage:
@@ -313,7 +313,7 @@ std::optional<cv::Mat> imreadPalettedAsIndex(const std::string& filename) {
   // 4) Read PNG metadata (header)
   png_read_info(png_ptr, info_ptr);
 
-  // 5) Check that this PNG is 8-bit paletted (indexed) format
+  // 5) Check that this PNG uses paletted (indexed) format
   png_uint_32 width = png_get_image_width(png_ptr, info_ptr);
   png_uint_32 height = png_get_image_height(png_ptr, info_ptr);
   png_byte color_type = png_get_color_type(png_ptr, info_ptr);
@@ -326,17 +326,17 @@ std::optional<cv::Mat> imreadPalettedAsIndex(const std::string& filename) {
     throw std::runtime_error("PNG dimensions exceed safety limits.");
   }
 
-  if (color_type != PNG_COLOR_TYPE_PALETTE || bit_depth != 8) {
+  if (color_type != PNG_COLOR_TYPE_PALETTE) {
     png_destroy_read_struct(&png_ptr, &info_ptr, (png_infopp) nullptr);
     fclose(fp);
     return std::nullopt;
   }
 
-  // 6) Ensure no transforms (we want raw indices). Do NOT call png_set_palette_to_rgb()
-  //    and do NOT call any transform that expands the palette. We just need the raw bytes.
-  //    So we skip any png_set_* that would expand the data.
-
-  // 7) Allocate row pointers and image buffer
+  // Preserve the raw palette labels, including sub-byte PNG encodings.
+  if (bit_depth < 8)
+    png_set_packing(png_ptr);
+  png_set_interlace_handling(png_ptr);
+  png_read_update_info(png_ptr, info_ptr);
   std::vector<png_bytep> row_ptrs(height);
   // Each row is `width` bytes, each byte is an index [0..255] into the palette
   std::vector<png_byte> raw_data(width * height);
@@ -413,9 +413,14 @@ std::optional<cv::Mat> load_seam_mask(const std::string& filename) {
     return std::nullopt;
   }
   std::optional<cv::Mat> opt_seam_mask = imreadPalettedAsIndex(filename);
+  const bool indexed = opt_seam_mask.has_value();
+  bool uniform_encoding_supported = indexed;
   cv::Mat seam_mask;
   if (!opt_seam_mask) {
-    seam_mask = cv::imread(filename, cv::IMREAD_GRAYSCALE);
+    seam_mask = cv::imread(filename, cv::IMREAD_UNCHANGED);
+    uniform_encoding_supported = seam_mask.type() == CV_8UC1;
+    if (!uniform_encoding_supported)
+      seam_mask = cv::imread(filename, cv::IMREAD_GRAYSCALE);
   } else {
     seam_mask = std::move(*opt_seam_mask);
   }
@@ -423,10 +428,14 @@ std::optional<cv::Mat> load_seam_mask(const std::string& filename) {
     double minVal, maxVal;
     cv::Point minLoc, maxLoc;
     cv::minMaxLoc(seam_mask, &minVal, &maxVal, &minLoc, &maxLoc);
+    if (minVal == maxVal && (!uniform_encoding_supported || (minVal != 0 && minVal != (indexed ? 1 : 255))))
+      return std::nullopt;
 
     // Create masks for min and max values
     cv::Mat minMask = (seam_mask == static_cast<int>(minVal));
     cv::Mat maxMask = (seam_mask == static_cast<int>(maxVal));
+    if (static_cast<size_t>(cv::countNonZero(minMask | maxMask)) != seam_mask.total())
+      return std::nullopt;
 
     // Invert: set max locations to 0 and min locations to 1
     seam_mask.setTo(0, maxMask);
@@ -491,7 +500,8 @@ bool ControlMasks::scale_to_max_output_width(int max_output_width) {
   img2_col = resize_remap_preserving_unmapped(img2_col, placements[1].size);
   img2_row = resize_remap_preserving_unmapped(img2_row, img2_col.size());
   whole_seam_mask_image = resize_mask_nearest(whole_seam_mask_image, canvas_size(placements));
-  if (!binary_seam_has_both_classes(whole_seam_mask_image)) {
+  if (!binary_seam_has_both_classes(whole_seam_mask_image) &&
+      !detail::set_single_camera_seam(whole_seam_mask_image, {img1_col, img2_col}, {img1_row, img2_row}, true)) {
     clear_control_masks(*this);
     return false;
   }
@@ -617,7 +627,8 @@ bool ControlMasks::load(std::string game_dir, int max_output_width) {
     return false;
   }
   whole_seam_mask_image = std::move(*optional_whole_seam_mask_image);
-  if (!binary_seam_has_both_classes(whole_seam_mask_image)) {
+  if (!binary_seam_has_both_classes(whole_seam_mask_image) &&
+      !detail::set_single_camera_seam(whole_seam_mask_image, {img1_col, img2_col}, {img1_row, img2_row}, true)) {
     std::cerr << "Seam mask lost one or more image classes: " << whole_seam_mask << std::endl;
     clear_control_masks(*this);
     return false;

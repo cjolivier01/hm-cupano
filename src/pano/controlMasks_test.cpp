@@ -111,21 +111,7 @@ bool write_control_masks_files(const std::filesystem::path& dir, bool valid_posi
   return cv::imwrite((dir / "seam_file.png").string(), seam);
 }
 
-bool write_control_masks3_files(const std::filesystem::path& dir) {
-  std::filesystem::create_directories(dir);
-  if (!write_tiff(dir / "mapping_0000.tif", 8, 4, 0.0f, 0.0f) ||
-      !write_tiff(dir / "mapping_0001.tif", 8, 4, 8.0f, 0.0f) ||
-      !write_tiff(dir / "mapping_0002.tif", 8, 4, 16.0f, 0.0f)) {
-    return false;
-  }
-  for (int index = 0; index < 3; ++index) {
-    if (!cv::imwrite((dir / ("mapping_000" + std::to_string(index) + "_x.tif")).string(), remap(4, 8, 10)) ||
-        !cv::imwrite((dir / ("mapping_000" + std::to_string(index) + "_y.tif")).string(), remap(4, 8, 100))) {
-      return false;
-    }
-  }
-
-  const std::filesystem::path seam_path = dir / "seam_file.png";
+bool write_indexed_seam(const std::filesystem::path& seam_path, const cv::Mat& labels, int bits = 8) {
   FILE* fp = fopen(seam_path.c_str(), "wb");
   if (!fp) {
     return false;
@@ -143,27 +129,45 @@ bool write_control_masks3_files(const std::filesystem::path& dir) {
   png_set_IHDR(
       png_ptr,
       info_ptr,
-      24,
-      4,
-      8,
+      labels.cols,
+      labels.rows,
+      bits,
       PNG_COLOR_TYPE_PALETTE,
       PNG_INTERLACE_NONE,
       PNG_COMPRESSION_TYPE_DEFAULT,
       PNG_FILTER_TYPE_DEFAULT);
-  png_color palette[3] = {{0, 0, 0}, {127, 127, 127}, {255, 255, 255}};
-  png_set_PLTE(png_ptr, info_ptr, palette, 3);
+  png_color palette[256] = {{0, 0, 0}, {127, 127, 127}, {255, 255, 255}};
+  png_set_PLTE(png_ptr, info_ptr, palette, 1 << bits);
   png_write_info(png_ptr, info_ptr);
-  std::vector<uint8_t> row(24);
-  for (int x = 0; x < 24; ++x) {
-    row[x] = static_cast<uint8_t>(x / 8);
-  }
-  for (int y = 0; y < 4; ++y) {
-    png_write_row(png_ptr, row.data());
+  if (bits < 8)
+    png_set_packing(png_ptr);
+  for (int y = 0; y < labels.rows; ++y) {
+    png_write_row(png_ptr, labels.ptr<uint8_t>(y));
   }
   png_write_end(png_ptr, info_ptr);
   png_destroy_write_struct(&png_ptr, &info_ptr);
   fclose(fp);
   return true;
+}
+
+bool write_control_masks3_files(const std::filesystem::path& dir, std::optional<uint8_t> uniform = std::nullopt) {
+  std::filesystem::create_directories(dir);
+  if (!write_tiff(dir / "mapping_0000.tif", 8, 4, 0.0f, 0.0f) ||
+      !write_tiff(dir / "mapping_0001.tif", 8, 4, 8.0f, 0.0f) ||
+      !write_tiff(dir / "mapping_0002.tif", 8, 4, 16.0f, 0.0f)) {
+    return false;
+  }
+  for (int index = 0; index < 3; ++index) {
+    if (!cv::imwrite((dir / ("mapping_000" + std::to_string(index) + "_x.tif")).string(), remap(4, 8, 10)) ||
+        !cv::imwrite((dir / ("mapping_000" + std::to_string(index) + "_y.tif")).string(), remap(4, 8, 100))) {
+      return false;
+    }
+  }
+
+  cv::Mat labels(4, 24, CV_8UC1);
+  for (int x = 0; x < labels.cols; ++x)
+    labels.col(x).setTo(uniform.value_or(static_cast<uint8_t>(x / 8)));
+  return write_indexed_seam(dir / "seam_file.png", labels);
 }
 
 bool write_text_file(const std::filesystem::path& path, const std::string& text) {
@@ -211,6 +215,80 @@ TEST(ControlMasksTest, ScaleToMaxOutputWidthRejectsCollapsedSeamClass) {
 
   EXPECT_FALSE(masks.scale_to_max_output_width(1));
   EXPECT_FALSE(masks.is_valid());
+}
+
+TEST(ControlMasksTest, LoadsSingleContributingCameraAfterCropping) {
+  const auto root =
+      std::filesystem::temp_directory_path() / ("cupano-single-camera-crop-test-" + std::to_string(::getpid()));
+  ASSERT_TRUE(write_control_masks_files(root, true));
+  EXPECT_FALSE(ControlMasksN().load(root.string(), 257));
+  const cv::Mat uniform(4, 16, CV_8UC1, cv::Scalar(255));
+  ASSERT_TRUE(cv::imwrite((root / "seam_file.png").string(), uniform));
+  ControlMasks masks;
+  EXPECT_FALSE(masks.load(root.string()));
+  const cv::Mat unmapped(4, 8, CV_16UC1, cv::Scalar(std::numeric_limits<uint16_t>::max()));
+  for (int missing_camera : {0, 1}) {
+    ASSERT_TRUE(write_control_masks_files(root, true));
+    for (const char* axis : {"_x.tif", "_y.tif"}) {
+      const auto map = root / ("mapping_000" + std::to_string(missing_camera) + axis);
+      ASSERT_TRUE(cv::imwrite(map.string(), unmapped));
+    }
+    cv::Mat nonbinary = uniform.clone();
+    nonbinary.col(0).setTo(0);
+    nonbinary.col(1).setTo(1);
+    ASSERT_TRUE(cv::imwrite((root / "seam_file.png").string(), nonbinary));
+    EXPECT_FALSE(masks.load(root.string()));
+    ASSERT_TRUE(cv::imwrite((root / "seam_file.png").string(), uniform));
+    ASSERT_TRUE(masks.load(root.string()));
+    EXPECT_EQ(cv::countNonZero(masks.whole_seam_mask_image), missing_camera == 0 ? 0 : 64);
+    cv::Mat wide_seam(4, 16, CV_16UC1, cv::Scalar(1));
+    wide_seam.col(0).setTo(2);
+    wide_seam.col(1).setTo(3);
+    ASSERT_TRUE(cv::imwrite((root / "seam_file.png").string(), wide_seam));
+    EXPECT_FALSE(masks.load(root.string()));
+    EXPECT_FALSE(ControlMasksN().load(root.string(), 2));
+    const cv::Mat invalid_index(4, 16, CV_8UC1, cv::Scalar(255));
+    ASSERT_TRUE(write_indexed_seam(root / "seam_file.png", invalid_index));
+    EXPECT_FALSE(masks.load(root.string()));
+    EXPECT_FALSE(ControlMasksN().load(root.string(), 2));
+    const cv::Mat invalid_packed(4, 16, CV_8UC1, cv::Scalar(3));
+    ASSERT_TRUE(write_indexed_seam(root / "seam_file.png", invalid_packed, 2));
+    EXPECT_FALSE(masks.load(root.string()));
+    EXPECT_FALSE(ControlMasksN().load(root.string(), 2));
+    const cv::Mat indexed_seam(4, 16, CV_8UC1, cv::Scalar(1));
+    ASSERT_TRUE(write_indexed_seam(root / "seam_file.png", indexed_seam, 2));
+    ASSERT_TRUE(masks.load(root.string()));
+    EXPECT_EQ(cv::countNonZero(masks.whole_seam_mask_image), missing_camera == 0 ? 0 : 64);
+    ControlMasksN indexed;
+    ASSERT_TRUE(indexed.load(root.string(), 2));
+    EXPECT_EQ(indexed.whole_seam_mask_indexed.at<uint8_t>(0, 0), 1 - missing_camera);
+    ASSERT_TRUE(indexed.scale_to_max_output_width(8));
+    EXPECT_EQ(indexed.whole_seam_mask_indexed.at<uint8_t>(0, 0), 1 - missing_camera);
+    ASSERT_TRUE(masks.scale_to_max_output_width(8));
+    EXPECT_EQ(
+        cv::countNonZero(masks.whole_seam_mask_image), missing_camera == 0 ? 0 : masks.whole_seam_mask_image.total());
+  }
+  std::filesystem::remove_all(root);
+}
+
+TEST(ControlMasks3Test, LoadsSingleContributingCameraAfterCropping) {
+  const auto root =
+      std::filesystem::temp_directory_path() / ("cupano-single-camera-crop3-test-" + std::to_string(::getpid()));
+  ASSERT_TRUE(write_control_masks3_files(root, 0));
+  ControlMasks3 masks;
+  EXPECT_FALSE(masks.load(root.string()));
+  const cv::Mat unmapped(4, 8, CV_16UC1, cv::Scalar(std::numeric_limits<uint16_t>::max()));
+  for (int camera : {0, 1}) {
+    for (const char* axis : {"_x.tif", "_y.tif"}) {
+      const auto map = root / ("mapping_000" + std::to_string(camera) + axis);
+      ASSERT_TRUE(cv::imwrite(map.string(), unmapped));
+    }
+  }
+  ASSERT_TRUE(masks.load(root.string()));
+  EXPECT_EQ(masks.whole_seam_mask_image.at<uint8_t>(0, 0), 2);
+  ASSERT_TRUE(masks.scale_to_max_output_width(12));
+  EXPECT_EQ(masks.whole_seam_mask_image.at<uint8_t>(0, 0), 2);
+  std::filesystem::remove_all(root);
 }
 
 TEST(ControlMasksTest, FailedLoadClearsPreviousState) {

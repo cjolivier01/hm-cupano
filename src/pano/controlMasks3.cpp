@@ -143,7 +143,7 @@ bool indexed_seam_has_all_classes3(const cv::Mat& indexed) {
  *
  * Requirements:
  *  • libpng installed, and you link with -lpng
- *  • The PNG *must* be 8-bit paletted (PNG_COLOR_TYPE_PALETTE, bit_depth=8).
+ *  • The PNG must use a palette. Packed indices are unpacked to bytes.
  *    If it is not paletted, this will error out.
  *
  * Usage:
@@ -195,7 +195,7 @@ cv::Mat imreadPalettedAsIndex(const std::string& filename) {
   // 4) Read PNG metadata (header)
   png_read_info(png_ptr, info_ptr);
 
-  // 5) Check that this PNG is 8-bit paletted (indexed) format
+  // 5) Check that this PNG uses paletted (indexed) format
   png_uint_32 width = png_get_image_width(png_ptr, info_ptr);
   png_uint_32 height = png_get_image_height(png_ptr, info_ptr);
   png_byte color_type = png_get_color_type(png_ptr, info_ptr);
@@ -208,17 +208,17 @@ cv::Mat imreadPalettedAsIndex(const std::string& filename) {
     throw std::runtime_error("PNG dimensions exceed safety limits.");
   }
 
-  if (color_type != PNG_COLOR_TYPE_PALETTE || bit_depth != 8) {
+  if (color_type != PNG_COLOR_TYPE_PALETTE) {
     png_destroy_read_struct(&png_ptr, &info_ptr, (png_infopp) nullptr);
     fclose(fp);
-    throw std::runtime_error("PNG is not 8-bit paletted (indexed).");
+    throw std::runtime_error("PNG is not paletted (indexed).");
   }
 
-  // 6) Ensure no transforms (we want raw indices). Do NOT call png_set_palette_to_rgb()
-  //    and do NOT call any transform that expands the palette. We just need the raw bytes.
-  //    So we skip any png_set_* that would expand the data.
-
-  // 7) Allocate row pointers and image buffer
+  // Preserve the raw palette labels, including sub-byte PNG encodings.
+  if (bit_depth < 8)
+    png_set_packing(png_ptr);
+  png_set_interlace_handling(png_ptr);
+  png_read_update_info(png_ptr, info_ptr);
   std::vector<png_bytep> row_ptrs(height);
   // Each row is `width` bytes, each byte is an index [0..255] into the palette
   std::vector<png_byte> raw_data(width * height);
@@ -277,18 +277,6 @@ std::optional<cv::Size> read_png_size3(const std::string& filename) {
     return std::nullopt;
   }
   return cv::Size(static_cast<int>(width), static_cast<int>(height));
-}
-
-cv::Mat load_seam_mask3(const std::string& filename) {
-  // cv::Mat seam_mask = cv::imread(filename, cv::IMREAD_ANYDEPTH);
-  cv::Mat seam_mask = imreadPalettedAsIndex(filename);
-  // cv::Mat seam_mask_dest = seam_mask.clone();
-  if (!seam_mask.empty()) {
-    if (!indexed_seam_has_all_classes3(seam_mask)) {
-      throw std::runtime_error("3-image seam mask does not contain exactly labels 0, 1, and 2");
-    }
-  }
-  return seam_mask;
 }
 
 cv::Mat resize_remap_preserving_unmapped3(const cv::Mat& src, const cv::Size& size) {
@@ -555,7 +543,7 @@ bool ControlMasks3::load(const std::string& game_dir_in, int max_output_width) {
 
   // Load the seam mask:
   try {
-    whole_seam_mask_image = load_seam_mask3(seam_filename);
+    whole_seam_mask_image = imreadPalettedAsIndex(seam_filename);
   } catch (const std::exception& e) {
     std::cerr << "Unable to load seam mask: " << seam_filename << " (" << e.what() << ")" << std::endl;
     clear_control_masks3(*this);
@@ -567,7 +555,9 @@ bool ControlMasks3::load(const std::string& game_dir_in, int max_output_width) {
     clear_control_masks3(*this);
     return false;
   }
-  if (!indexed_seam_has_all_classes3(whole_seam_mask_image)) {
+  if (!indexed_seam_has_all_classes3(whole_seam_mask_image) &&
+      !detail::set_single_camera_seam(
+          whole_seam_mask_image, {img0_col, img1_col, img2_col}, {img0_row, img1_row, img2_row})) {
     std::cerr << "Scaled 3-image seam mask lost one or more image classes: " << seam_filename << std::endl;
     clear_control_masks3(*this);
     return false;
@@ -619,7 +609,9 @@ bool ControlMasks3::scale_to_max_output_width(int max_output_width) {
   img2_col = resize_remap_preserving_unmapped3(img2_col, placements[2].size);
   img2_row = resize_remap_preserving_unmapped3(img2_row, img2_col.size());
   whole_seam_mask_image = resize_nearest3(whole_seam_mask_image, canvas_size3(placements));
-  if (!indexed_seam_has_all_classes3(whole_seam_mask_image)) {
+  if (!indexed_seam_has_all_classes3(whole_seam_mask_image) &&
+      !detail::set_single_camera_seam(
+          whole_seam_mask_image, {img0_col, img1_col, img2_col}, {img0_row, img1_row, img2_row})) {
     clear_control_masks3(*this);
     return false;
   }

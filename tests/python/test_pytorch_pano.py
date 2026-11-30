@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from PIL import Image
 import torch
 import tifffile
 
@@ -410,6 +411,84 @@ def test_cuda_pano_n_max_output_width_does_not_mutate_input_masks(device: torch.
     assert pano.canvas_width() == 60
     assert masks.canvas_width() == 120
     assert masks.canvas_height() == height
+
+
+@pytest.mark.parametrize("camera", [0, 1])
+def test_python_loaders_accept_crop_with_one_contributing_camera(tmp_path, camera) -> None:
+    for i, xpos in enumerate((0, 8)):
+        write_identity_mapping_set(tmp_path, i, 8, 4, xpos)
+        if i != camera:
+            unmapped = np.full((4, 8), 65535, dtype=np.uint16)
+            for axis in ("x", "y"):
+                tifffile.imwrite(tmp_path / f"mapping_{i:04d}_{axis}.tif", unmapped)
+    seam = np.full((4, 16), 255, dtype=np.uint8)
+    Image.fromarray(seam).save(tmp_path / "seam_file.png")
+    two = ControlMasks()
+    assert two.load(str(tmp_path))
+    assert two.scale_to_max_output_width(8)
+    assert np.all(two.whole_seam_mask_image == 1 - camera)
+    indexed = ControlMasksN()
+    assert indexed.load(str(tmp_path), 2)
+    assert indexed.scale_to_max_output_width(8)
+    assert np.all(indexed.whole_seam_mask_indexed == camera)
+
+    palette_seam = Image.new("P", (16, 4), 1)
+    palette_seam.putpalette([0, 0, 0, 255, 255, 255])
+    palette_seam.save(tmp_path / "seam_file.png")
+    assert two.load(str(tmp_path))
+    assert np.all(two.whole_seam_mask_image == 1 - camera)
+
+    palette_seam.putpalette([0] * 768)
+    palette_seam.paste(255, (0, 0, 16, 4))
+    palette_seam.save(tmp_path / "seam_file.png")
+    assert not two.load(str(tmp_path))
+    assert not indexed.load(str(tmp_path), 2)
+
+    wide_seam = np.ones((4, 16), dtype=np.uint16)
+    wide_seam[0, :2] = [2, 3]
+    Image.fromarray(wide_seam).save(tmp_path / "seam_file.png")
+    assert not two.load(str(tmp_path))
+    assert not indexed.load(str(tmp_path), 2)
+
+    seam[0, :2] = [0, 1]
+    Image.fromarray(seam).save(tmp_path / "seam_file.png")
+    assert not two.load(str(tmp_path))
+    assert not indexed.load(str(tmp_path), 2)
+
+
+
+def test_failed_single_camera_mask_load_leaves_no_usable_state(tmp_path) -> None:
+    for i, xpos in enumerate((0, 8)):
+        write_identity_mapping_set(tmp_path, i, 8, 4, xpos)
+    unmapped = np.full((4, 8), 65535, dtype=np.uint16)
+    for axis in ("x", "y"):
+        tifffile.imwrite(tmp_path / f"mapping_0000_{axis}.tif", unmapped)
+
+    seam_path = tmp_path / "seam_file.png"
+    Image.new("L", (16, 4), 1).save(seam_path)
+    assert not ControlMasksN(str(tmp_path), 2).is_valid()
+    pair = ControlMasks(str(tmp_path))
+    assert not pair.is_valid()
+    assert not pair.positions and pair.img1_col.size == 0
+
+    Image.new("L", (16, 4), 0).save(seam_path, format="TIFF")
+    assert not ControlMasks(str(tmp_path)).is_valid()
+    assert not ControlMasksN(str(tmp_path), 2).is_valid()
+
+    Image.new("L", (16, 4), 255).save(seam_path)
+    masks = ControlMasksN(str(tmp_path), 2)
+    assert masks.is_valid()
+    assert not masks.load(str(tmp_path), 257)
+    assert not masks.is_valid()
+    assert not masks.img_col and not masks.positions
+
+    seam = np.zeros((4, 120), dtype=np.uint8)
+    seam[:, 59:60] = 1
+    seam[:, 60:] = 2
+    three = make_n_masks([(40, 4)] * 3, [(0, 0), (40, 0), (80, 0)], seam)
+    assert three.is_valid()
+    assert not three.scale_to_max_output_width(2)
+    assert not three.img_col and not three.positions
 
 
 def test_python_loaders_return_false_for_missing_mapping_metadata(tmp_path) -> None:

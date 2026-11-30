@@ -154,11 +154,16 @@ static cv::Mat imreadPalettedAsIndex(const std::string& filename) {
     fclose(fp);
     throw std::runtime_error("PNG dimensions exceed safety limits.");
   }
-  if (color_type != PNG_COLOR_TYPE_PALETTE || bit_depth != 8) {
+  if (color_type != PNG_COLOR_TYPE_PALETTE) {
     png_destroy_read_struct(&png_ptr, &info_ptr, (png_infopp) nullptr);
     fclose(fp);
-    throw std::runtime_error("PNG is not 8-bit paletted (indexed).");
+    throw std::runtime_error("PNG is not paletted (indexed).");
   }
+  // Preserve the raw palette labels, including sub-byte PNG encodings.
+  if (bit_depth < 8)
+    png_set_packing(png_ptr);
+  png_set_interlace_handling(png_ptr);
+  png_read_update_info(png_ptr, info_ptr);
   std::vector<png_bytep> row_ptrs(height);
   std::vector<png_byte> raw_data(width * height);
   for (png_uint_32 y = 0; y < height; y++) {
@@ -318,6 +323,8 @@ double scale_to_fit_max_widthN(
 
 bool ControlMasksN::load(const std::string& dirIn, int n_images, int max_output_width) {
   clear_control_masksN(*this);
+  if (n_images < 1 || n_images > 256)
+    return false;
   std::string dir = dirIn;
   if (!dir.empty() && dir.back() != '/')
     dir += '/';
@@ -411,12 +418,18 @@ bool ControlMasksN::load(const std::string& dirIn, int n_images, int max_output_
     positions[i] = placements[i].position;
   }
 
+  bool indexed = true;
+  bool uniform_encoding_supported = true;
   try {
     whole_seam_mask_indexed = imreadPalettedAsIndex(seam_filename);
   } catch (const std::exception& e) {
+    indexed = false;
     // Many 2-view seam masks are plain grayscale (e.g. {0,255}), not paletted PNGs.
     // Fall back to OpenCV's grayscale loader in that case.
-    whole_seam_mask_indexed = cv::imread(seam_filename, cv::IMREAD_GRAYSCALE);
+    whole_seam_mask_indexed = cv::imread(seam_filename, cv::IMREAD_UNCHANGED);
+    uniform_encoding_supported = whole_seam_mask_indexed.type() == CV_8UC1;
+    if (!uniform_encoding_supported)
+      whole_seam_mask_indexed = cv::imread(seam_filename, cv::IMREAD_GRAYSCALE);
     if (whole_seam_mask_indexed.empty()) {
       std::cerr << "Unable to load seam mask: " << seam_filename << " (" << e.what() << ")" << std::endl;
       clear_control_masksN(*this);
@@ -425,6 +438,13 @@ bool ControlMasksN::load(const std::string& dirIn, int n_images, int max_output_
   }
   auto uniq = get_unique_values(whole_seam_mask_indexed);
   if (uniq.empty() || static_cast<int>(uniq.size()) != n_images) {
+    const bool grayscale_pair = !indexed && n_images == 2 && uniq.size() == 1;
+    const bool supported_label = !grayscale_pair || uniq.front() == 0 || uniq.front() == 255;
+    if (grayscale_pair && uniq.front() == 255)
+      whole_seam_mask_indexed.setTo(1);
+    if (uniform_encoding_supported && supported_label &&
+        detail::set_single_camera_seam(whole_seam_mask_indexed, img_col, img_row))
+      return true;
     std::cerr << "Seam mask classes (" << uniq.size() << ") != n_images (" << n_images << "): " << seam_filename
               << std::endl;
     clear_control_masksN(*this);
@@ -499,7 +519,8 @@ bool ControlMasksN::scale_to_max_output_width(int max_output_width) {
     positions[i] = placements[i].position;
   }
   whole_seam_mask_indexed = resize_nearest(whole_seam_mask_indexed, canvas_sizeN(placements));
-  if (!indexed_seam_has_all_classes(whole_seam_mask_indexed, static_cast<int>(img_col.size()))) {
+  if (!indexed_seam_has_all_classes(whole_seam_mask_indexed, static_cast<int>(img_col.size())) &&
+      !detail::set_single_camera_seam(whole_seam_mask_indexed, img_col, img_row)) {
     img_col.clear();
     img_row.clear();
     positions.clear();
