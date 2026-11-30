@@ -111,7 +111,7 @@ bool write_control_masks_files(const std::filesystem::path& dir, bool valid_posi
   return cv::imwrite((dir / "seam_file.png").string(), seam);
 }
 
-bool write_control_masks3_files(const std::filesystem::path& dir) {
+bool write_control_masks3_files(const std::filesystem::path& dir, std::optional<uint8_t> uniform = std::nullopt) {
   std::filesystem::create_directories(dir);
   if (!write_tiff(dir / "mapping_0000.tif", 8, 4, 0.0f, 0.0f) ||
       !write_tiff(dir / "mapping_0001.tif", 8, 4, 8.0f, 0.0f) ||
@@ -155,7 +155,7 @@ bool write_control_masks3_files(const std::filesystem::path& dir) {
   png_write_info(png_ptr, info_ptr);
   std::vector<uint8_t> row(24);
   for (int x = 0; x < 24; ++x) {
-    row[x] = static_cast<uint8_t>(x / 8);
+    row[x] = uniform.value_or(static_cast<uint8_t>(x / 8));
   }
   for (int y = 0; y < 4; ++y) {
     png_write_row(png_ptr, row.data());
@@ -228,13 +228,43 @@ TEST(ControlMasksTest, LoadsSingleContributingCameraAfterCropping) {
       const auto map = root / ("mapping_000" + std::to_string(missing_camera) + axis);
       ASSERT_TRUE(cv::imwrite(map.string(), unmapped));
     }
+    cv::Mat nonbinary = uniform.clone();
+    nonbinary.col(0).setTo(0);
+    nonbinary.col(1).setTo(127);
+    ASSERT_TRUE(cv::imwrite((root / "seam_file.png").string(), nonbinary));
+    EXPECT_FALSE(masks.load(root.string()));
     ASSERT_TRUE(cv::imwrite((root / "seam_file.png").string(), uniform));
     ASSERT_TRUE(masks.load(root.string()));
     EXPECT_EQ(cv::countNonZero(masks.whole_seam_mask_image), missing_camera == 0 ? 0 : 64);
+    ControlMasksN indexed;
+    ASSERT_TRUE(indexed.load(root.string(), 2));
+    EXPECT_EQ(indexed.whole_seam_mask_indexed.at<uint8_t>(0, 0), 1 - missing_camera);
+    ASSERT_TRUE(indexed.scale_to_max_output_width(8));
+    EXPECT_EQ(indexed.whole_seam_mask_indexed.at<uint8_t>(0, 0), 1 - missing_camera);
     ASSERT_TRUE(masks.scale_to_max_output_width(8));
     EXPECT_EQ(
         cv::countNonZero(masks.whole_seam_mask_image), missing_camera == 0 ? 0 : masks.whole_seam_mask_image.total());
   }
+  std::filesystem::remove_all(root);
+}
+
+TEST(ControlMasks3Test, LoadsSingleContributingCameraAfterCropping) {
+  const auto root =
+      std::filesystem::temp_directory_path() / ("cupano-single-camera-crop3-test-" + std::to_string(::getpid()));
+  ASSERT_TRUE(write_control_masks3_files(root, 0));
+  ControlMasks3 masks;
+  EXPECT_FALSE(masks.load(root.string()));
+  const cv::Mat unmapped(4, 8, CV_16UC1, cv::Scalar(std::numeric_limits<uint16_t>::max()));
+  for (int camera : {0, 1}) {
+    for (const char* axis : {"_x.tif", "_y.tif"}) {
+      const auto map = root / ("mapping_000" + std::to_string(camera) + axis);
+      ASSERT_TRUE(cv::imwrite(map.string(), unmapped));
+    }
+  }
+  ASSERT_TRUE(masks.load(root.string()));
+  EXPECT_EQ(masks.whole_seam_mask_image.at<uint8_t>(0, 0), 2);
+  ASSERT_TRUE(masks.scale_to_max_output_width(12));
+  EXPECT_EQ(masks.whole_seam_mask_image.at<uint8_t>(0, 0), 2);
   std::filesystem::remove_all(root);
 }
 

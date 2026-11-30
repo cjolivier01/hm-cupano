@@ -1,5 +1,6 @@
 #pragma once
 
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -7,6 +8,49 @@
 
 namespace hm {
 namespace pano {
+
+namespace detail {
+inline bool remap_has_coverage(const cv::Mat& columns, const cv::Mat& rows) {
+  if (columns.type() != CV_16UC1 || rows.type() != CV_16UC1 || columns.size() != rows.size())
+    return false;
+  constexpr uint16_t unmapped = std::numeric_limits<uint16_t>::max();
+  for (int y = 0; y < columns.rows; ++y) {
+    const auto* x_values = columns.ptr<uint16_t>(y);
+    const auto* y_values = rows.ptr<uint16_t>(y);
+    for (int x = 0; x < columns.cols; ++x) {
+      if (x_values[x] != unmapped && y_values[x] != unmapped)
+        return true;
+    }
+  }
+  return false;
+}
+
+inline bool set_single_camera_seam(
+    cv::Mat& seam,
+    const std::vector<cv::Mat>& columns,
+    const std::vector<cv::Mat>& rows,
+    bool inverted = false) {
+  if (seam.empty())
+    return false;
+  double minimum = 0, maximum = 0;
+  cv::minMaxLoc(seam, &minimum, &maximum);
+  const bool binary_grayscale = !inverted && columns.size() == 2 && minimum == 255;
+  if (minimum != maximum || (minimum >= columns.size() && !binary_grayscale))
+    return false;
+  int owner = -1;
+  for (size_t camera = 0; camera < columns.size(); ++camera) {
+    if (!remap_has_coverage(columns[camera], rows[camera]))
+      continue;
+    if (owner >= 0)
+      return false;
+    owner = static_cast<int>(camera);
+  }
+  if (owner < 0)
+    return false;
+  seam.setTo(inverted ? 1 - owner : owner);
+  return true;
+}
+} // namespace detail
 
 /**
  * @brief Structure to store the spatial positions (in some coordinate system) of TIFF images.

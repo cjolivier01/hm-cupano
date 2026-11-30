@@ -425,6 +425,8 @@ bool ControlMasksN::load(const std::string& dirIn, int n_images, int max_output_
   }
   auto uniq = get_unique_values(whole_seam_mask_indexed);
   if (uniq.empty() || static_cast<int>(uniq.size()) != n_images) {
+    if (detail::set_single_camera_seam(whole_seam_mask_indexed, img_col, img_row))
+      return true;
     std::cerr << "Seam mask classes (" << uniq.size() << ") != n_images (" << n_images << "): " << seam_filename
               << std::endl;
     clear_control_masksN(*this);
@@ -499,7 +501,8 @@ bool ControlMasksN::scale_to_max_output_width(int max_output_width) {
     positions[i] = placements[i].position;
   }
   whole_seam_mask_indexed = resize_nearest(whole_seam_mask_indexed, canvas_sizeN(placements));
-  if (!indexed_seam_has_all_classes(whole_seam_mask_indexed, static_cast<int>(img_col.size()))) {
+  if (!indexed_seam_has_all_classes(whole_seam_mask_indexed, static_cast<int>(img_col.size())) &&
+      !detail::set_single_camera_seam(whole_seam_mask_indexed, img_col, img_row)) {
     img_col.clear();
     img_row.clear();
     positions.clear();

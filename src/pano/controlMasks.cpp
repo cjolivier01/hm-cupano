@@ -423,6 +423,8 @@ std::optional<cv::Mat> load_seam_mask(const std::string& filename) {
     double minVal, maxVal;
     cv::Point minLoc, maxLoc;
     cv::minMaxLoc(seam_mask, &minVal, &maxVal, &minLoc, &maxLoc);
+    if (minVal == maxVal && minVal != 0 && minVal != 255)
+      return std::nullopt;
 
     // Create masks for min and max values
     cv::Mat minMask = (seam_mask == static_cast<int>(minVal));
@@ -435,19 +437,6 @@ std::optional<cv::Mat> load_seam_mask(const std::string& filename) {
   return seam_mask;
 }
 
-bool remap_has_coverage(const cv::Mat& columns, const cv::Mat& rows) {
-  constexpr uint16_t unmapped = std::numeric_limits<uint16_t>::max();
-  for (int y = 0; y < columns.rows; ++y) {
-    const auto* x_values = columns.ptr<uint16_t>(y);
-    const auto* y_values = rows.ptr<uint16_t>(y);
-    for (int x = 0; x < columns.cols; ++x) {
-      if (x_values[x] != unmapped && y_values[x] != unmapped)
-        return true;
-    }
-  }
-  return false;
-}
-
 bool binary_seam_has_both_classes(const cv::Mat& seam_mask) {
   if (seam_mask.empty()) {
     return false;
@@ -456,16 +445,6 @@ bool binary_seam_has_both_classes(const cv::Mat& seam_mask) {
   double max_val = 0.0;
   cv::minMaxLoc(seam_mask, &min_val, &max_val);
   return min_val == 0.0 && max_val == 1.0;
-}
-
-bool set_single_camera_seam(ControlMasks& masks) {
-  const bool first = remap_has_coverage(masks.img1_col, masks.img1_row);
-  const bool second = remap_has_coverage(masks.img2_col, masks.img2_row);
-  if (first == second)
-    return false;
-  // The loader's binary index is 1 for the first camera and 0 for the second.
-  masks.whole_seam_mask_image.setTo(first ? 1 : 0);
-  return true;
 }
 
 void clear_control_masks(ControlMasks& masks) {
@@ -514,7 +493,8 @@ bool ControlMasks::scale_to_max_output_width(int max_output_width) {
   img2_col = resize_remap_preserving_unmapped(img2_col, placements[1].size);
   img2_row = resize_remap_preserving_unmapped(img2_row, img2_col.size());
   whole_seam_mask_image = resize_mask_nearest(whole_seam_mask_image, canvas_size(placements));
-  if (!binary_seam_has_both_classes(whole_seam_mask_image) && !set_single_camera_seam(*this)) {
+  if (!binary_seam_has_both_classes(whole_seam_mask_image) &&
+      !detail::set_single_camera_seam(whole_seam_mask_image, {img1_col, img2_col}, {img1_row, img2_row}, true)) {
     clear_control_masks(*this);
     return false;
   }
@@ -640,7 +620,8 @@ bool ControlMasks::load(std::string game_dir, int max_output_width) {
     return false;
   }
   whole_seam_mask_image = std::move(*optional_whole_seam_mask_image);
-  if (!binary_seam_has_both_classes(whole_seam_mask_image) && !set_single_camera_seam(*this)) {
+  if (!binary_seam_has_both_classes(whole_seam_mask_image) &&
+      !detail::set_single_camera_seam(whole_seam_mask_image, {img1_col, img2_col}, {img1_row, img2_row}, true)) {
     std::cerr << "Seam mask lost one or more image classes: " << whole_seam_mask << std::endl;
     clear_control_masks(*this);
     return false;

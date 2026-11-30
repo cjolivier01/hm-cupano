@@ -279,18 +279,6 @@ std::optional<cv::Size> read_png_size3(const std::string& filename) {
   return cv::Size(static_cast<int>(width), static_cast<int>(height));
 }
 
-cv::Mat load_seam_mask3(const std::string& filename) {
-  // cv::Mat seam_mask = cv::imread(filename, cv::IMREAD_ANYDEPTH);
-  cv::Mat seam_mask = imreadPalettedAsIndex(filename);
-  // cv::Mat seam_mask_dest = seam_mask.clone();
-  if (!seam_mask.empty()) {
-    if (!indexed_seam_has_all_classes3(seam_mask)) {
-      throw std::runtime_error("3-image seam mask does not contain exactly labels 0, 1, and 2");
-    }
-  }
-  return seam_mask;
-}
-
 cv::Mat resize_remap_preserving_unmapped3(const cv::Mat& src, const cv::Size& size) {
   cv::Mat resized;
   cv::resize(src, resized, size, 0.0, 0.0, cv::INTER_NEAREST);
@@ -555,7 +543,7 @@ bool ControlMasks3::load(const std::string& game_dir_in, int max_output_width) {
 
   // Load the seam mask:
   try {
-    whole_seam_mask_image = load_seam_mask3(seam_filename);
+    whole_seam_mask_image = imreadPalettedAsIndex(seam_filename);
   } catch (const std::exception& e) {
     std::cerr << "Unable to load seam mask: " << seam_filename << " (" << e.what() << ")" << std::endl;
     clear_control_masks3(*this);
@@ -567,7 +555,9 @@ bool ControlMasks3::load(const std::string& game_dir_in, int max_output_width) {
     clear_control_masks3(*this);
     return false;
   }
-  if (!indexed_seam_has_all_classes3(whole_seam_mask_image)) {
+  if (!indexed_seam_has_all_classes3(whole_seam_mask_image) &&
+      !detail::set_single_camera_seam(
+          whole_seam_mask_image, {img0_col, img1_col, img2_col}, {img0_row, img1_row, img2_row})) {
     std::cerr << "Scaled 3-image seam mask lost one or more image classes: " << seam_filename << std::endl;
     clear_control_masks3(*this);
     return false;
@@ -619,7 +609,9 @@ bool ControlMasks3::scale_to_max_output_width(int max_output_width) {
   img2_col = resize_remap_preserving_unmapped3(img2_col, placements[2].size);
   img2_row = resize_remap_preserving_unmapped3(img2_row, img2_col.size());
   whole_seam_mask_image = resize_nearest3(whole_seam_mask_image, canvas_size3(placements));
-  if (!indexed_seam_has_all_classes3(whole_seam_mask_image)) {
+  if (!indexed_seam_has_all_classes3(whole_seam_mask_image) &&
+      !detail::set_single_camera_seam(
+          whole_seam_mask_image, {img0_col, img1_col, img2_col}, {img0_row, img1_row, img2_row})) {
     clear_control_masks3(*this);
     return false;
   }
