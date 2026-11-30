@@ -444,6 +444,12 @@ def test_python_loaders_accept_crop_with_one_contributing_camera(tmp_path, camer
     assert not two.load(str(tmp_path))
     assert not indexed.load(str(tmp_path), 2)
 
+    wide_seam = np.ones((4, 16), dtype=np.uint16)
+    wide_seam[0, :2] = [2, 3]
+    Image.fromarray(wide_seam).save(tmp_path / "seam_file.png")
+    assert not two.load(str(tmp_path))
+    assert not indexed.load(str(tmp_path), 2)
+
     seam[0, :2] = [0, 1]
     Image.fromarray(seam).save(tmp_path / "seam_file.png")
     assert not two.load(str(tmp_path))

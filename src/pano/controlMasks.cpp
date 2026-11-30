@@ -414,9 +414,13 @@ std::optional<cv::Mat> load_seam_mask(const std::string& filename) {
   }
   std::optional<cv::Mat> opt_seam_mask = imreadPalettedAsIndex(filename);
   const bool indexed = opt_seam_mask.has_value();
+  bool uniform_encoding_supported = indexed;
   cv::Mat seam_mask;
   if (!opt_seam_mask) {
-    seam_mask = cv::imread(filename, cv::IMREAD_GRAYSCALE);
+    seam_mask = cv::imread(filename, cv::IMREAD_UNCHANGED);
+    uniform_encoding_supported = seam_mask.type() == CV_8UC1;
+    if (!uniform_encoding_supported)
+      seam_mask = cv::imread(filename, cv::IMREAD_GRAYSCALE);
   } else {
     seam_mask = std::move(*opt_seam_mask);
   }
@@ -424,7 +428,7 @@ std::optional<cv::Mat> load_seam_mask(const std::string& filename) {
     double minVal, maxVal;
     cv::Point minLoc, maxLoc;
     cv::minMaxLoc(seam_mask, &minVal, &maxVal, &minLoc, &maxLoc);
-    if (minVal == maxVal && minVal != 0 && minVal != (indexed ? 1 : 255))
+    if (minVal == maxVal && (!uniform_encoding_supported || (minVal != 0 && minVal != (indexed ? 1 : 255))))
       return std::nullopt;
 
     // Create masks for min and max values

@@ -419,13 +419,17 @@ bool ControlMasksN::load(const std::string& dirIn, int n_images, int max_output_
   }
 
   bool indexed = true;
+  bool uniform_encoding_supported = true;
   try {
     whole_seam_mask_indexed = imreadPalettedAsIndex(seam_filename);
   } catch (const std::exception& e) {
     indexed = false;
     // Many 2-view seam masks are plain grayscale (e.g. {0,255}), not paletted PNGs.
     // Fall back to OpenCV's grayscale loader in that case.
-    whole_seam_mask_indexed = cv::imread(seam_filename, cv::IMREAD_GRAYSCALE);
+    whole_seam_mask_indexed = cv::imread(seam_filename, cv::IMREAD_UNCHANGED);
+    uniform_encoding_supported = whole_seam_mask_indexed.type() == CV_8UC1;
+    if (!uniform_encoding_supported)
+      whole_seam_mask_indexed = cv::imread(seam_filename, cv::IMREAD_GRAYSCALE);
     if (whole_seam_mask_indexed.empty()) {
       std::cerr << "Unable to load seam mask: " << seam_filename << " (" << e.what() << ")" << std::endl;
       clear_control_masksN(*this);
@@ -438,7 +442,8 @@ bool ControlMasksN::load(const std::string& dirIn, int n_images, int max_output_
     const bool supported_label = !grayscale_pair || uniq.front() == 0 || uniq.front() == 255;
     if (grayscale_pair && uniq.front() == 255)
       whole_seam_mask_indexed.setTo(1);
-    if (supported_label && detail::set_single_camera_seam(whole_seam_mask_indexed, img_col, img_row))
+    if (uniform_encoding_supported && supported_label &&
+        detail::set_single_camera_seam(whole_seam_mask_indexed, img_col, img_row))
       return true;
     std::cerr << "Seam mask classes (" << uniq.size() << ") != n_images (" << n_images << "): " << seam_filename
               << std::endl;

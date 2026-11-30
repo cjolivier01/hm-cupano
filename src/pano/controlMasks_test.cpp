@@ -241,6 +241,12 @@ TEST(ControlMasksTest, LoadsSingleContributingCameraAfterCropping) {
     ASSERT_TRUE(cv::imwrite((root / "seam_file.png").string(), uniform));
     ASSERT_TRUE(masks.load(root.string()));
     EXPECT_EQ(cv::countNonZero(masks.whole_seam_mask_image), missing_camera == 0 ? 0 : 64);
+    cv::Mat wide_seam(4, 16, CV_16UC1, cv::Scalar(1));
+    wide_seam.col(0).setTo(2);
+    wide_seam.col(1).setTo(3);
+    ASSERT_TRUE(cv::imwrite((root / "seam_file.png").string(), wide_seam));
+    EXPECT_FALSE(masks.load(root.string()));
+    EXPECT_FALSE(ControlMasksN().load(root.string(), 2));
     const cv::Mat invalid_index(4, 16, CV_8UC1, cv::Scalar(255));
     ASSERT_TRUE(write_indexed_seam(root / "seam_file.png", invalid_index));
     EXPECT_FALSE(masks.load(root.string()));

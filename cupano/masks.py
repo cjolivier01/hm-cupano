@@ -126,24 +126,27 @@ def _set_single_camera_seam(indexed: np.ndarray, columns, rows, *, inverted=Fals
 
 def _read_indexed_png_or_grayscale(
     path: str | Path, expected_shape: tuple[int, int] | None = None
-) -> tuple[np.ndarray, bool]:
+) -> tuple[np.ndarray, str]:
     with Image.open(path) as image:
         _validate_seam_image_size(path, image.width, image.height)
         if expected_shape is not None and (image.height, image.width) != expected_shape:
             raise ValueError(f"Seam PNG dimensions do not match the effective canvas in {path}")
         if image.mode == "P":
-            return np.array(image, dtype=np.uint8), True
+            return np.array(image, dtype=np.uint8), "indexed"
+        encoding = "grayscale" if image.mode in ("1", "L") else "converted"
     seam = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
     if seam is None:
         raise FileNotFoundError(path)
-    return seam.astype(np.uint8, copy=False), False
+    return seam.astype(np.uint8, copy=False), encoding
 
 
 def _load_two_image_seam(path: str | Path, expected_shape: tuple[int, int] | None = None) -> np.ndarray:
-    seam, indexed = _read_indexed_png_or_grayscale(path, expected_shape)
+    seam, encoding = _read_indexed_png_or_grayscale(path, expected_shape)
     min_val = int(seam.min())
     max_val = int(seam.max())
-    if min_val == max_val and min_val not in (0, 1 if indexed else 255):
+    if min_val == max_val and (
+        encoding == "converted" or min_val not in (0, 1 if encoding == "indexed" else 255)
+    ):
         raise ValueError("Invalid uniform two-camera seam")
     min_mask, max_mask = seam == min_val, seam == max_val
     if not np.all(min_mask | max_mask):
@@ -442,12 +445,14 @@ class ControlMasksN:
                 row = _resize_remap_preserving_unmapped(row, shapes[i])
             rows.append(row)
         try:
-            seam, indexed = _read_indexed_png_or_grayscale(base / "seam_file.png", seam_shape)
+            seam, encoding = _read_indexed_png_or_grayscale(base / "seam_file.png", seam_shape)
         except Exception:
             return False
         uniq = np.unique(seam)
         if uniq.size != n_images:
-            if uniq.size == 1 and not indexed and n_images == 2:
+            if encoding == "converted":
+                return False
+            if uniq.size == 1 and encoding == "grayscale" and n_images == 2:
                 if uniq[0] not in (0, 255):
                     return False
                 if uniq[0] == 255:
