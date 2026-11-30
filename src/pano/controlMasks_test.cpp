@@ -213,6 +213,31 @@ TEST(ControlMasksTest, ScaleToMaxOutputWidthRejectsCollapsedSeamClass) {
   EXPECT_FALSE(masks.is_valid());
 }
 
+TEST(ControlMasksTest, LoadsSingleContributingCameraAfterCropping) {
+  const auto root =
+      std::filesystem::temp_directory_path() / ("cupano-single-camera-crop-test-" + std::to_string(::getpid()));
+  ASSERT_TRUE(write_control_masks_files(root, true));
+  const cv::Mat uniform(4, 16, CV_8UC1, cv::Scalar(255));
+  ASSERT_TRUE(cv::imwrite((root / "seam_file.png").string(), uniform));
+  ControlMasks masks;
+  EXPECT_FALSE(masks.load(root.string()));
+  const cv::Mat unmapped(4, 8, CV_16UC1, cv::Scalar(std::numeric_limits<uint16_t>::max()));
+  for (int missing_camera : {0, 1}) {
+    ASSERT_TRUE(write_control_masks_files(root, true));
+    for (const char* axis : {"_x.tif", "_y.tif"}) {
+      const auto map = root / ("mapping_000" + std::to_string(missing_camera) + axis);
+      ASSERT_TRUE(cv::imwrite(map.string(), unmapped));
+    }
+    ASSERT_TRUE(cv::imwrite((root / "seam_file.png").string(), uniform));
+    ASSERT_TRUE(masks.load(root.string()));
+    EXPECT_EQ(cv::countNonZero(masks.whole_seam_mask_image), missing_camera == 0 ? 0 : 64);
+    ASSERT_TRUE(masks.scale_to_max_output_width(8));
+    EXPECT_EQ(
+        cv::countNonZero(masks.whole_seam_mask_image), missing_camera == 0 ? 0 : masks.whole_seam_mask_image.total());
+  }
+  std::filesystem::remove_all(root);
+}
+
 TEST(ControlMasksTest, FailedLoadClearsPreviousState) {
   const std::filesystem::path root =
       std::filesystem::temp_directory_path() / ("cupano-control-masks-test-" + std::to_string(::getpid()));
