@@ -104,8 +104,7 @@ def _single_camera_seam_owner(indexed: np.ndarray, columns, rows, *, inverted=Fa
     if not indexed.size:
         return None
     minimum, maximum = int(indexed.min()), int(indexed.max())
-    binary_grayscale = not inverted and len(columns) == 2 and minimum == 255
-    if minimum != maximum or (minimum >= len(columns) and not binary_grayscale):
+    if minimum != maximum or minimum >= len(columns):
         return None
     owners = [
         camera
@@ -125,28 +124,32 @@ def _set_single_camera_seam(indexed: np.ndarray, columns, rows, *, inverted=Fals
     return True
 
 
-def _read_indexed_png_or_grayscale(path: str | Path, expected_shape: tuple[int, int] | None = None) -> np.ndarray:
+def _read_indexed_png_or_grayscale(
+    path: str | Path, expected_shape: tuple[int, int] | None = None
+) -> tuple[np.ndarray, bool]:
     with Image.open(path) as image:
         _validate_seam_image_size(path, image.width, image.height)
         if expected_shape is not None and (image.height, image.width) != expected_shape:
             raise ValueError(f"Seam PNG dimensions do not match the effective canvas in {path}")
         if image.mode == "P":
-            return np.array(image, dtype=np.uint8)
+            return np.array(image, dtype=np.uint8), True
     seam = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
     if seam is None:
         raise FileNotFoundError(path)
-    return seam.astype(np.uint8, copy=False)
+    return seam.astype(np.uint8, copy=False), False
 
 
 def _load_two_image_seam(path: str | Path, expected_shape: tuple[int, int] | None = None) -> np.ndarray:
-    seam = _read_indexed_png_or_grayscale(path, expected_shape)
+    seam, indexed = _read_indexed_png_or_grayscale(path, expected_shape)
     min_val = int(seam.min())
     max_val = int(seam.max())
-    if min_val == max_val and min_val not in (0, 255):
+    if min_val == max_val and min_val not in (0, 1 if indexed else 255):
         raise ValueError("Invalid uniform two-camera seam")
-    out = seam.copy()
-    out[seam == max_val] = 0
-    out[seam == min_val] = 1
+    min_mask, max_mask = seam == min_val, seam == max_val
+    if not np.all(min_mask | max_mask):
+        raise ValueError("Two-camera seam has more than two labels")
+    out = np.zeros_like(seam)
+    out[min_mask] = 1
     return out.astype(np.uint8, copy=False)
 
 
@@ -438,12 +441,14 @@ class ControlMasksN:
         if any(x is None or x.size == 0 for x in self.img_col + self.img_row):
             return False
         try:
-            self.whole_seam_mask_indexed = _read_indexed_png_or_grayscale(base / "seam_file.png", seam_shape)
+            self.whole_seam_mask_indexed, indexed = _read_indexed_png_or_grayscale(base / "seam_file.png", seam_shape)
         except Exception:
             self.whole_seam_mask_indexed = np.empty((0, 0), dtype=np.uint8)
             return False
         uniq = np.unique(self.whole_seam_mask_indexed)
         if uniq.size != n_images:
+            if uniq.size == 1 and not indexed and n_images == 2 and uniq[0] == 255:
+                self.whole_seam_mask_indexed.fill(1)
             if not _set_single_camera_seam(self.whole_seam_mask_indexed, self.img_col, self.img_row):
                 return False
         elif uniq[0] != 0 or uniq[-1] != n_images - 1:

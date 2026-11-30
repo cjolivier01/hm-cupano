@@ -111,21 +111,7 @@ bool write_control_masks_files(const std::filesystem::path& dir, bool valid_posi
   return cv::imwrite((dir / "seam_file.png").string(), seam);
 }
 
-bool write_control_masks3_files(const std::filesystem::path& dir, std::optional<uint8_t> uniform = std::nullopt) {
-  std::filesystem::create_directories(dir);
-  if (!write_tiff(dir / "mapping_0000.tif", 8, 4, 0.0f, 0.0f) ||
-      !write_tiff(dir / "mapping_0001.tif", 8, 4, 8.0f, 0.0f) ||
-      !write_tiff(dir / "mapping_0002.tif", 8, 4, 16.0f, 0.0f)) {
-    return false;
-  }
-  for (int index = 0; index < 3; ++index) {
-    if (!cv::imwrite((dir / ("mapping_000" + std::to_string(index) + "_x.tif")).string(), remap(4, 8, 10)) ||
-        !cv::imwrite((dir / ("mapping_000" + std::to_string(index) + "_y.tif")).string(), remap(4, 8, 100))) {
-      return false;
-    }
-  }
-
-  const std::filesystem::path seam_path = dir / "seam_file.png";
+bool write_indexed_seam(const std::filesystem::path& seam_path, const cv::Mat& labels) {
   FILE* fp = fopen(seam_path.c_str(), "wb");
   if (!fp) {
     return false;
@@ -143,27 +129,43 @@ bool write_control_masks3_files(const std::filesystem::path& dir, std::optional<
   png_set_IHDR(
       png_ptr,
       info_ptr,
-      24,
-      4,
+      labels.cols,
+      labels.rows,
       8,
       PNG_COLOR_TYPE_PALETTE,
       PNG_INTERLACE_NONE,
       PNG_COMPRESSION_TYPE_DEFAULT,
       PNG_FILTER_TYPE_DEFAULT);
-  png_color palette[3] = {{0, 0, 0}, {127, 127, 127}, {255, 255, 255}};
-  png_set_PLTE(png_ptr, info_ptr, palette, 3);
+  png_color palette[256] = {{0, 0, 0}, {127, 127, 127}, {255, 255, 255}};
+  png_set_PLTE(png_ptr, info_ptr, palette, 256);
   png_write_info(png_ptr, info_ptr);
-  std::vector<uint8_t> row(24);
-  for (int x = 0; x < 24; ++x) {
-    row[x] = uniform.value_or(static_cast<uint8_t>(x / 8));
-  }
-  for (int y = 0; y < 4; ++y) {
-    png_write_row(png_ptr, row.data());
+  for (int y = 0; y < labels.rows; ++y) {
+    png_write_row(png_ptr, labels.ptr<uint8_t>(y));
   }
   png_write_end(png_ptr, info_ptr);
   png_destroy_write_struct(&png_ptr, &info_ptr);
   fclose(fp);
   return true;
+}
+
+bool write_control_masks3_files(const std::filesystem::path& dir, std::optional<uint8_t> uniform = std::nullopt) {
+  std::filesystem::create_directories(dir);
+  if (!write_tiff(dir / "mapping_0000.tif", 8, 4, 0.0f, 0.0f) ||
+      !write_tiff(dir / "mapping_0001.tif", 8, 4, 8.0f, 0.0f) ||
+      !write_tiff(dir / "mapping_0002.tif", 8, 4, 16.0f, 0.0f)) {
+    return false;
+  }
+  for (int index = 0; index < 3; ++index) {
+    if (!cv::imwrite((dir / ("mapping_000" + std::to_string(index) + "_x.tif")).string(), remap(4, 8, 10)) ||
+        !cv::imwrite((dir / ("mapping_000" + std::to_string(index) + "_y.tif")).string(), remap(4, 8, 100))) {
+      return false;
+    }
+  }
+
+  cv::Mat labels(4, 24, CV_8UC1);
+  for (int x = 0; x < labels.cols; ++x)
+    labels.col(x).setTo(uniform.value_or(static_cast<uint8_t>(x / 8)));
+  return write_indexed_seam(dir / "seam_file.png", labels);
 }
 
 bool write_text_file(const std::filesystem::path& path, const std::string& text) {
@@ -230,10 +232,18 @@ TEST(ControlMasksTest, LoadsSingleContributingCameraAfterCropping) {
     }
     cv::Mat nonbinary = uniform.clone();
     nonbinary.col(0).setTo(0);
-    nonbinary.col(1).setTo(127);
+    nonbinary.col(1).setTo(1);
     ASSERT_TRUE(cv::imwrite((root / "seam_file.png").string(), nonbinary));
     EXPECT_FALSE(masks.load(root.string()));
     ASSERT_TRUE(cv::imwrite((root / "seam_file.png").string(), uniform));
+    ASSERT_TRUE(masks.load(root.string()));
+    EXPECT_EQ(cv::countNonZero(masks.whole_seam_mask_image), missing_camera == 0 ? 0 : 64);
+    const cv::Mat invalid_index(4, 16, CV_8UC1, cv::Scalar(255));
+    ASSERT_TRUE(write_indexed_seam(root / "seam_file.png", invalid_index));
+    EXPECT_FALSE(masks.load(root.string()));
+    EXPECT_FALSE(ControlMasksN().load(root.string(), 2));
+    const cv::Mat indexed_seam(4, 16, CV_8UC1, cv::Scalar(1));
+    ASSERT_TRUE(write_indexed_seam(root / "seam_file.png", indexed_seam));
     ASSERT_TRUE(masks.load(root.string()));
     EXPECT_EQ(cv::countNonZero(masks.whole_seam_mask_image), missing_camera == 0 ? 0 : 64);
     ControlMasksN indexed;

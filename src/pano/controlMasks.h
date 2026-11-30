@@ -34,8 +34,7 @@ inline bool set_single_camera_seam(
     return false;
   double minimum = 0, maximum = 0;
   cv::minMaxLoc(seam, &minimum, &maximum);
-  const bool binary_grayscale = !inverted && columns.size() == 2 && minimum == 255;
-  if (minimum != maximum || (minimum >= columns.size() && !binary_grayscale))
+  if (minimum != maximum || minimum >= columns.size())
     return false;
   int owner = -1;
   for (size_t camera = 0; camera < columns.size(); ++camera) {

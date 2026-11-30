@@ -432,7 +432,19 @@ def test_python_loaders_accept_crop_with_one_contributing_camera(tmp_path, camer
     assert indexed.scale_to_max_output_width(8)
     assert np.all(indexed.whole_seam_mask_indexed == camera)
 
-    seam[0, :2] = [0, 127]
+    palette_seam = Image.new("P", (16, 4), 1)
+    palette_seam.putpalette([0, 0, 0, 255, 255, 255])
+    palette_seam.save(tmp_path / "seam_file.png")
+    assert two.load(str(tmp_path))
+    assert np.all(two.whole_seam_mask_image == 1 - camera)
+
+    palette_seam.putpalette([0] * 768)
+    palette_seam.paste(255, (0, 0, 16, 4))
+    palette_seam.save(tmp_path / "seam_file.png")
+    assert not two.load(str(tmp_path))
+    assert not indexed.load(str(tmp_path), 2)
+
+    seam[0, :2] = [0, 1]
     Image.fromarray(seam).save(tmp_path / "seam_file.png")
     assert not two.load(str(tmp_path))
     assert not indexed.load(str(tmp_path), 2)
