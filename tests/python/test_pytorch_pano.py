@@ -450,6 +450,26 @@ def test_python_loaders_accept_crop_with_one_contributing_camera(tmp_path, camer
     assert not indexed.load(str(tmp_path), 2)
 
 
+
+def test_failed_single_camera_mask_load_leaves_no_usable_state(tmp_path) -> None:
+    for i, xpos in enumerate((0, 8)):
+        write_identity_mapping_set(tmp_path, i, 8, 4, xpos)
+    unmapped = np.full((4, 8), 65535, dtype=np.uint16)
+    for axis in ("x", "y"):
+        tifffile.imwrite(tmp_path / f"mapping_0000_{axis}.tif", unmapped)
+
+    seam_path = tmp_path / "seam_file.png"
+    Image.new("L", (16, 4), 1).save(seam_path)
+    assert not ControlMasksN(str(tmp_path), 2).is_valid()
+
+    Image.new("L", (16, 4), 255).save(seam_path)
+    masks = ControlMasksN(str(tmp_path), 2)
+    assert masks.is_valid()
+    assert not masks.load(str(tmp_path), 257)
+    assert not masks.is_valid()
+    assert not masks.img_col and not masks.positions
+
+
 def test_python_loaders_return_false_for_missing_mapping_metadata(tmp_path) -> None:
     assert not ControlMasks().load(str(tmp_path), max_output_width=48)
     assert not ControlMasksN().load(str(tmp_path), 3, max_output_width=48)

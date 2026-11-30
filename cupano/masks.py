@@ -397,16 +397,17 @@ class ControlMasksN:
             self.load(directory, n_images, max_output_width=max_output_width)
 
     def load(self, directory: str, n_images: int, max_output_width: int = 0) -> bool:
-        if not 1 <= n_images <= 256:
-            return False
-        base = Path(directory)
         self.img_col = []
         self.img_row = []
         self.whole_seam_mask_indexed = np.empty((0, 0), dtype=np.uint8)
         self.positions = []
+        if not 1 <= n_images <= 256:
+            return False
+        base = Path(directory)
         try:
-            self.positions = [_get_geo_tiff(base / f"mapping_{i:04d}.tif") for i in range(n_images)]
-            self.positions = _normalize_positions(self.positions)
+            positions = _normalize_positions(
+                [_get_geo_tiff(base / f"mapping_{i:04d}.tif") for i in range(n_images)]
+            )
             native_position_shapes = [
                 _read_tiff_shape(base / f"mapping_{i:04d}.tif", require_uint16=False) for i in range(n_images)
             ]
@@ -416,53 +417,53 @@ class ControlMasksN:
             return False
         if native_position_shapes != native_shapes or native_shapes != native_row_shapes:
             return False
-        scaled_positions = list(self.positions)
         shapes = list(native_shapes)
-        canvas_width = _scaled_canvas_size(scaled_positions, shapes)[0]
+        canvas_width = _scaled_canvas_size(positions, shapes)[0]
         if max_output_width > 0 and canvas_width > max_output_width:
             return False
-        seam_shape = tuple(reversed(_scaled_canvas_size(scaled_positions, shapes)))
+        seam_shape = tuple(reversed(_scaled_canvas_size(positions, shapes)))
         try:
             if _read_seam_shape(base / "seam_file.png") != seam_shape:
                 return False
         except Exception:
             return False
+        columns, rows = [], []
         for i in range(n_images):
             col = cv2.imread(str(base / f"mapping_{i:04d}_x.tif"), cv2.IMREAD_ANYDEPTH)
             if col is None or col.size == 0:
                 return False
             if col.shape != shapes[i]:
                 col = _resize_remap_preserving_unmapped(col, shapes[i])
-            self.img_col.append(col)
+            columns.append(col)
             row = cv2.imread(str(base / f"mapping_{i:04d}_y.tif"), cv2.IMREAD_ANYDEPTH)
             if row is None or row.size == 0:
                 return False
             if row.shape != shapes[i]:
                 row = _resize_remap_preserving_unmapped(row, shapes[i])
-            self.img_row.append(row)
-        if any(x is None or x.size == 0 for x in self.img_col + self.img_row):
-            return False
+            rows.append(row)
         try:
-            self.whole_seam_mask_indexed, indexed = _read_indexed_png_or_grayscale(base / "seam_file.png", seam_shape)
+            seam, indexed = _read_indexed_png_or_grayscale(base / "seam_file.png", seam_shape)
         except Exception:
-            self.whole_seam_mask_indexed = np.empty((0, 0), dtype=np.uint8)
             return False
-        uniq = np.unique(self.whole_seam_mask_indexed)
+        uniq = np.unique(seam)
         if uniq.size != n_images:
             if uniq.size == 1 and not indexed and n_images == 2:
                 if uniq[0] not in (0, 255):
                     return False
                 if uniq[0] == 255:
-                    self.whole_seam_mask_indexed.fill(1)
-            if not _set_single_camera_seam(self.whole_seam_mask_indexed, self.img_col, self.img_row):
+                    seam.fill(1)
+            if not _set_single_camera_seam(seam, columns, rows):
                 return False
         elif uniq[0] != 0 or uniq[-1] != n_images - 1:
             lut = np.zeros(256, dtype=np.uint8)
             for idx, value in enumerate(uniq.tolist()):
                 lut[int(value)] = idx
-            self.whole_seam_mask_indexed = lut[self.whole_seam_mask_indexed]
-        self.positions = scaled_positions
-        return self.is_valid()
+            seam = lut[seam]
+        self.img_col = columns
+        self.img_row = rows
+        self.whole_seam_mask_indexed = seam
+        self.positions = positions
+        return True
 
     def is_valid(self) -> bool:
         return (
