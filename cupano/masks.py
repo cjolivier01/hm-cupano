@@ -101,7 +101,7 @@ def _indexed_seam_has_all_classes(indexed: np.ndarray, n_images: int) -> bool:
 
 
 def _single_camera_seam_owner(indexed: np.ndarray, columns, rows, *, inverted=False) -> int | None:
-    if not indexed.size:
+    if not indexed.size or len(columns) > 256 or len(columns) != len(rows):
         return None
     minimum, maximum = int(indexed.min()), int(indexed.max())
     if minimum != maximum or minimum >= len(columns):
@@ -397,6 +397,8 @@ class ControlMasksN:
             self.load(directory, n_images, max_output_width=max_output_width)
 
     def load(self, directory: str, n_images: int, max_output_width: int = 0) -> bool:
+        if not 1 <= n_images <= 256:
+            return False
         base = Path(directory)
         self.img_col = []
         self.img_row = []
@@ -447,8 +449,11 @@ class ControlMasksN:
             return False
         uniq = np.unique(self.whole_seam_mask_indexed)
         if uniq.size != n_images:
-            if uniq.size == 1 and not indexed and n_images == 2 and uniq[0] == 255:
-                self.whole_seam_mask_indexed.fill(1)
+            if uniq.size == 1 and not indexed and n_images == 2:
+                if uniq[0] not in (0, 255):
+                    return False
+                if uniq[0] == 255:
+                    self.whole_seam_mask_indexed.fill(1)
             if not _set_single_camera_seam(self.whole_seam_mask_indexed, self.img_col, self.img_row):
                 return False
         elif uniq[0] != 0 or uniq[-1] != n_images - 1:

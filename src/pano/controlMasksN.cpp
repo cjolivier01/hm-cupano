@@ -154,11 +154,16 @@ static cv::Mat imreadPalettedAsIndex(const std::string& filename) {
     fclose(fp);
     throw std::runtime_error("PNG dimensions exceed safety limits.");
   }
-  if (color_type != PNG_COLOR_TYPE_PALETTE || bit_depth != 8) {
+  if (color_type != PNG_COLOR_TYPE_PALETTE) {
     png_destroy_read_struct(&png_ptr, &info_ptr, (png_infopp) nullptr);
     fclose(fp);
-    throw std::runtime_error("PNG is not 8-bit paletted (indexed).");
+    throw std::runtime_error("PNG is not paletted (indexed).");
   }
+  // Preserve the raw palette labels, including sub-byte PNG encodings.
+  if (bit_depth < 8)
+    png_set_packing(png_ptr);
+  png_set_interlace_handling(png_ptr);
+  png_read_update_info(png_ptr, info_ptr);
   std::vector<png_bytep> row_ptrs(height);
   std::vector<png_byte> raw_data(width * height);
   for (png_uint_32 y = 0; y < height; y++) {
@@ -318,6 +323,8 @@ double scale_to_fit_max_widthN(
 
 bool ControlMasksN::load(const std::string& dirIn, int n_images, int max_output_width) {
   clear_control_masksN(*this);
+  if (n_images < 1 || n_images > 256)
+    return false;
   std::string dir = dirIn;
   if (!dir.empty() && dir.back() != '/')
     dir += '/';
@@ -427,9 +434,11 @@ bool ControlMasksN::load(const std::string& dirIn, int n_images, int max_output_
   }
   auto uniq = get_unique_values(whole_seam_mask_indexed);
   if (uniq.empty() || static_cast<int>(uniq.size()) != n_images) {
-    if (uniq.size() == 1 && !indexed && n_images == 2 && uniq.front() == 255)
+    const bool grayscale_pair = !indexed && n_images == 2 && uniq.size() == 1;
+    const bool supported_label = !grayscale_pair || uniq.front() == 0 || uniq.front() == 255;
+    if (grayscale_pair && uniq.front() == 255)
       whole_seam_mask_indexed.setTo(1);
-    if (detail::set_single_camera_seam(whole_seam_mask_indexed, img_col, img_row))
+    if (supported_label && detail::set_single_camera_seam(whole_seam_mask_indexed, img_col, img_row))
       return true;
     std::cerr << "Seam mask classes (" << uniq.size() << ") != n_images (" << n_images << "): " << seam_filename
               << std::endl;

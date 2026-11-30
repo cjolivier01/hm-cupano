@@ -30,7 +30,7 @@ inline bool set_single_camera_seam(
     const std::vector<cv::Mat>& columns,
     const std::vector<cv::Mat>& rows,
     bool inverted = false) {
-  if (seam.empty())
+  if (seam.empty() || columns.size() > 256 || columns.size() != rows.size())
     return false;
   double minimum = 0, maximum = 0;
   cv::minMaxLoc(seam, &minimum, &maximum);

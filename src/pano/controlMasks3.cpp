@@ -143,7 +143,7 @@ bool indexed_seam_has_all_classes3(const cv::Mat& indexed) {
  *
  * Requirements:
  *  • libpng installed, and you link with -lpng
- *  • The PNG *must* be 8-bit paletted (PNG_COLOR_TYPE_PALETTE, bit_depth=8).
+ *  • The PNG must use a palette. Packed indices are unpacked to bytes.
  *    If it is not paletted, this will error out.
  *
  * Usage:
@@ -195,7 +195,7 @@ cv::Mat imreadPalettedAsIndex(const std::string& filename) {
   // 4) Read PNG metadata (header)
   png_read_info(png_ptr, info_ptr);
 
-  // 5) Check that this PNG is 8-bit paletted (indexed) format
+  // 5) Check that this PNG uses paletted (indexed) format
   png_uint_32 width = png_get_image_width(png_ptr, info_ptr);
   png_uint_32 height = png_get_image_height(png_ptr, info_ptr);
   png_byte color_type = png_get_color_type(png_ptr, info_ptr);
@@ -208,17 +208,17 @@ cv::Mat imreadPalettedAsIndex(const std::string& filename) {
     throw std::runtime_error("PNG dimensions exceed safety limits.");
   }
 
-  if (color_type != PNG_COLOR_TYPE_PALETTE || bit_depth != 8) {
+  if (color_type != PNG_COLOR_TYPE_PALETTE) {
     png_destroy_read_struct(&png_ptr, &info_ptr, (png_infopp) nullptr);
     fclose(fp);
-    throw std::runtime_error("PNG is not 8-bit paletted (indexed).");
+    throw std::runtime_error("PNG is not paletted (indexed).");
   }
 
-  // 6) Ensure no transforms (we want raw indices). Do NOT call png_set_palette_to_rgb()
-  //    and do NOT call any transform that expands the palette. We just need the raw bytes.
-  //    So we skip any png_set_* that would expand the data.
-
-  // 7) Allocate row pointers and image buffer
+  // Preserve the raw palette labels, including sub-byte PNG encodings.
+  if (bit_depth < 8)
+    png_set_packing(png_ptr);
+  png_set_interlace_handling(png_ptr);
+  png_read_update_info(png_ptr, info_ptr);
   std::vector<png_bytep> row_ptrs(height);
   // Each row is `width` bytes, each byte is an index [0..255] into the palette
   std::vector<png_byte> raw_data(width * height);

@@ -111,7 +111,7 @@ bool write_control_masks_files(const std::filesystem::path& dir, bool valid_posi
   return cv::imwrite((dir / "seam_file.png").string(), seam);
 }
 
-bool write_indexed_seam(const std::filesystem::path& seam_path, const cv::Mat& labels) {
+bool write_indexed_seam(const std::filesystem::path& seam_path, const cv::Mat& labels, int bits = 8) {
   FILE* fp = fopen(seam_path.c_str(), "wb");
   if (!fp) {
     return false;
@@ -131,14 +131,16 @@ bool write_indexed_seam(const std::filesystem::path& seam_path, const cv::Mat& l
       info_ptr,
       labels.cols,
       labels.rows,
-      8,
+      bits,
       PNG_COLOR_TYPE_PALETTE,
       PNG_INTERLACE_NONE,
       PNG_COMPRESSION_TYPE_DEFAULT,
       PNG_FILTER_TYPE_DEFAULT);
   png_color palette[256] = {{0, 0, 0}, {127, 127, 127}, {255, 255, 255}};
-  png_set_PLTE(png_ptr, info_ptr, palette, 256);
+  png_set_PLTE(png_ptr, info_ptr, palette, 1 << bits);
   png_write_info(png_ptr, info_ptr);
+  if (bits < 8)
+    png_set_packing(png_ptr);
   for (int y = 0; y < labels.rows; ++y) {
     png_write_row(png_ptr, labels.ptr<uint8_t>(y));
   }
@@ -219,6 +221,7 @@ TEST(ControlMasksTest, LoadsSingleContributingCameraAfterCropping) {
   const auto root =
       std::filesystem::temp_directory_path() / ("cupano-single-camera-crop-test-" + std::to_string(::getpid()));
   ASSERT_TRUE(write_control_masks_files(root, true));
+  EXPECT_FALSE(ControlMasksN().load(root.string(), 257));
   const cv::Mat uniform(4, 16, CV_8UC1, cv::Scalar(255));
   ASSERT_TRUE(cv::imwrite((root / "seam_file.png").string(), uniform));
   ControlMasks masks;
@@ -242,8 +245,12 @@ TEST(ControlMasksTest, LoadsSingleContributingCameraAfterCropping) {
     ASSERT_TRUE(write_indexed_seam(root / "seam_file.png", invalid_index));
     EXPECT_FALSE(masks.load(root.string()));
     EXPECT_FALSE(ControlMasksN().load(root.string(), 2));
+    const cv::Mat invalid_packed(4, 16, CV_8UC1, cv::Scalar(3));
+    ASSERT_TRUE(write_indexed_seam(root / "seam_file.png", invalid_packed, 2));
+    EXPECT_FALSE(masks.load(root.string()));
+    EXPECT_FALSE(ControlMasksN().load(root.string(), 2));
     const cv::Mat indexed_seam(4, 16, CV_8UC1, cv::Scalar(1));
-    ASSERT_TRUE(write_indexed_seam(root / "seam_file.png", indexed_seam));
+    ASSERT_TRUE(write_indexed_seam(root / "seam_file.png", indexed_seam, 2));
     ASSERT_TRUE(masks.load(root.string()));
     EXPECT_EQ(cv::countNonZero(masks.whole_seam_mask_image), missing_camera == 0 ? 0 : 64);
     ControlMasksN indexed;
