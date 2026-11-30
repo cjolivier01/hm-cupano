@@ -467,6 +467,13 @@ def test_failed_single_camera_mask_load_leaves_no_usable_state(tmp_path) -> None
     seam_path = tmp_path / "seam_file.png"
     Image.new("L", (16, 4), 1).save(seam_path)
     assert not ControlMasksN(str(tmp_path), 2).is_valid()
+    pair = ControlMasks(str(tmp_path))
+    assert not pair.is_valid()
+    assert not pair.positions and pair.img1_col.size == 0
+
+    Image.new("L", (16, 4), 0).save(seam_path, format="TIFF")
+    assert not ControlMasks(str(tmp_path)).is_valid()
+    assert not ControlMasksN(str(tmp_path), 2).is_valid()
 
     Image.new("L", (16, 4), 255).save(seam_path)
     masks = ControlMasksN(str(tmp_path), 2)
@@ -474,6 +481,14 @@ def test_failed_single_camera_mask_load_leaves_no_usable_state(tmp_path) -> None
     assert not masks.load(str(tmp_path), 257)
     assert not masks.is_valid()
     assert not masks.img_col and not masks.positions
+
+    seam = np.zeros((4, 120), dtype=np.uint8)
+    seam[:, 59:60] = 1
+    seam[:, 60:] = 2
+    three = make_n_masks([(40, 4)] * 3, [(0, 0), (40, 0), (80, 0)], seam)
+    assert three.is_valid()
+    assert not three.scale_to_max_output_width(2)
+    assert not three.img_col and not three.positions
 
 
 def test_python_loaders_return_false_for_missing_mapping_metadata(tmp_path) -> None:

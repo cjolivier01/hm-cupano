@@ -132,8 +132,9 @@ def _read_indexed_png_or_grayscale(
         if expected_shape is not None and (image.height, image.width) != expected_shape:
             raise ValueError(f"Seam PNG dimensions do not match the effective canvas in {path}")
         if image.mode == "P":
-            return np.array(image, dtype=np.uint8), "indexed"
-        encoding = "grayscale" if image.mode in ("1", "L") else "converted"
+            encoding = "indexed" if image.format == "PNG" else "converted"
+            return np.array(image, dtype=np.uint8), encoding
+        encoding = "grayscale" if image.format == "PNG" and image.mode in ("1", "L") else "converted"
     seam = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
     if seam is None:
         raise FileNotFoundError(path)
@@ -239,23 +240,21 @@ class ControlMasks:
     positions: list[SpatialTiff] = field(default_factory=list)
 
     def __init__(self, game_dir: str | None = None, max_output_width: int = 0):
-        self.img1_col = np.empty((0, 0), dtype=np.uint16)
-        self.img1_row = np.empty((0, 0), dtype=np.uint16)
-        self.img2_col = np.empty((0, 0), dtype=np.uint16)
-        self.img2_row = np.empty((0, 0), dtype=np.uint16)
-        self.whole_seam_mask_image = np.empty((0, 0), dtype=np.uint8)
-        self.positions = []
+        self._clear()
         if game_dir is not None:
             self.load(game_dir, max_output_width=max_output_width)
 
-    def load(self, game_dir: str, max_output_width: int = 0) -> bool:
-        base = Path(game_dir)
+    def _clear(self) -> None:
         self.img1_col = np.empty((0, 0), dtype=np.uint16)
         self.img1_row = np.empty((0, 0), dtype=np.uint16)
         self.img2_col = np.empty((0, 0), dtype=np.uint16)
         self.img2_row = np.empty((0, 0), dtype=np.uint16)
         self.whole_seam_mask_image = np.empty((0, 0), dtype=np.uint8)
         self.positions = []
+
+    def load(self, game_dir: str, max_output_width: int = 0) -> bool:
+        base = Path(game_dir)
+        self._clear()
         try:
             self.positions = _normalize_positions(
                 [
@@ -314,17 +313,12 @@ class ControlMasks:
         try:
             self.whole_seam_mask_image = _load_two_image_seam(base / "seam_file.png", seam_shape)
         except Exception:
-            self.whole_seam_mask_image = np.empty((0, 0), dtype=np.uint8)
+            self._clear()
             return False
         if not _indexed_seam_has_all_classes(self.whole_seam_mask_image, 2) and not _set_single_camera_seam(
             self.whole_seam_mask_image, [self.img1_col, self.img2_col], [self.img1_row, self.img2_row], inverted=True
         ):
-            self.img1_col = np.empty((0, 0), dtype=np.uint16)
-            self.img1_row = np.empty((0, 0), dtype=np.uint16)
-            self.img2_col = np.empty((0, 0), dtype=np.uint16)
-            self.img2_row = np.empty((0, 0), dtype=np.uint16)
-            self.whole_seam_mask_image = np.empty((0, 0), dtype=np.uint8)
-            self.positions = []
+            self._clear()
             return False
         self.positions = scaled_positions
         return self.is_valid()
@@ -373,12 +367,7 @@ class ControlMasks:
         if not _indexed_seam_has_all_classes(self.whole_seam_mask_image, 2) and not _set_single_camera_seam(
             self.whole_seam_mask_image, [self.img1_col, self.img2_col], [self.img1_row, self.img2_row], inverted=True
         ):
-            self.img1_col = np.empty((0, 0), dtype=np.uint16)
-            self.img1_row = np.empty((0, 0), dtype=np.uint16)
-            self.img2_col = np.empty((0, 0), dtype=np.uint16)
-            self.img2_row = np.empty((0, 0), dtype=np.uint16)
-            self.whole_seam_mask_image = np.empty((0, 0), dtype=np.uint8)
-            self.positions = []
+            self._clear()
             return False
         self.positions = scaled_positions
         return True
@@ -392,18 +381,18 @@ class ControlMasksN:
     positions: list[SpatialTiff] = field(default_factory=list)
 
     def __init__(self, directory: str | None = None, n_images: int | None = None, max_output_width: int = 0):
-        self.img_col = []
-        self.img_row = []
-        self.whole_seam_mask_indexed = np.empty((0, 0), dtype=np.uint8)
-        self.positions = []
+        self._clear()
         if directory is not None and n_images is not None:
             self.load(directory, n_images, max_output_width=max_output_width)
 
-    def load(self, directory: str, n_images: int, max_output_width: int = 0) -> bool:
+    def _clear(self) -> None:
         self.img_col = []
         self.img_row = []
         self.whole_seam_mask_indexed = np.empty((0, 0), dtype=np.uint8)
         self.positions = []
+
+    def load(self, directory: str, n_images: int, max_output_width: int = 0) -> bool:
+        self._clear()
         if not 1 <= n_images <= 256:
             return False
         base = Path(directory)
@@ -517,6 +506,7 @@ class ControlMasksN:
         if not _indexed_seam_has_all_classes(
             self.whole_seam_mask_indexed, len(self.img_col)
         ) and not _set_single_camera_seam(self.whole_seam_mask_indexed, self.img_col, self.img_row):
+            self._clear()
             return False
         self.positions = scaled_positions
         return True
