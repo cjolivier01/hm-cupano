@@ -25,7 +25,7 @@ source "$(TOPDIR)/toolchain_env.sh"; \
 if ensure_cuda_env >/dev/null 2>&1; then \
 	ensure_rocm_env >/dev/null 2>&1 || true; \
 	ensure_cuda_bazel_archs; \
-	exec $(BAZELISK) build --config=$(1) --cpu=$(BAZEL_CPU) --repo_env=GPU_BACKEND=cuda --cuda_archs=$${CUDA_BAZEL_ARCHS} $(BAZEL_ARGS) $(BAZEL_TARGETS); \
+	exec $(BAZELISK) build --config=$(1) --cpu=$(BAZEL_CPU) --repo_env=GPU_BACKEND=cuda --strategy=CudaCompile=local --cuda_archs=$${CUDA_BAZEL_ARCHS} $(BAZEL_ARGS) $(BAZEL_TARGETS); \
 elif ensure_rocm_env >/dev/null 2>&1; then \
 	ensure_cuda_env >/dev/null 2>&1 || true; \
 	exec $(BAZELISK) build --config=$(1) --config=rocm --cpu=$(BAZEL_CPU) --repo_env=GPU_BACKEND=rocm $(BAZEL_ARGS) $(BAZEL_TARGETS); \
