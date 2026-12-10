@@ -69,7 +69,7 @@ endef
 all: print_targets
 
 .PHONY: all print_targets perf debug bld cuda rocm vulkan test test-cuda test-rocm test-vulkan clean distclean expunge
-.PHONY: benchmark benchmark-2x benchmark-3x benchmark-nx benchmark-4k benchmark-8k
+.PHONY: benchmark
 
 perf:
 	@$(call run_default_build,opt)
@@ -100,25 +100,11 @@ test-rocm:
 test-vulkan:
 	@source "$(TOPDIR)/toolchain_env.sh"; ensure_cuda_env || true; ensure_rocm_env || true; ensure_vulkan_env; exec $(BAZELISK) test --config=opt --config=vulkan --cpu=$(BAZEL_CPU) --repo_env=GPU_BACKEND=vulkan $(BAZEL_ARGS) $(BAZEL_TARGETS)
 
-benchmark benchmark-2x benchmark-3x benchmark-nx benchmark-4k benchmark-8k: \
-	BAZEL_TARGETS = //tests:test_cuda_blend //tests:test_cuda_blend3 //tests:test_cuda_blend_n
-benchmark benchmark-2x benchmark-3x benchmark-nx benchmark-4k benchmark-8k: perf
-
-benchmark-2x: BENCHMARK_CONFIGS = 2x
-benchmark-3x: BENCHMARK_CONFIGS = 3x
-benchmark-nx: BENCHMARK_CONFIGS = nx
+benchmark: BAZEL_TARGETS = //tests:test_cuda_blend //tests:test_cuda_blend3 //tests:test_cuda_blend_n
+benchmark: perf
 
 benchmark:
 	@$(call run_pano_benchmark,$(BENCHMARK_SIZES))
-
-benchmark-2x benchmark-3x benchmark-nx:
-	@$(call run_pano_benchmark,$(BENCHMARK_SIZES))
-
-benchmark-4k:
-	@$(call run_pano_benchmark,3840x2160)
-
-benchmark-8k:
-	@$(call run_pano_benchmark,7680x4320)
 
 clean:
 	$(BAZELISK) clean
@@ -149,12 +135,7 @@ print_targets:
 		'' \
 		'Benchmarks' \
 		'----------' \
-		'benchmark    Run 2x, 3x, and Nx (N=2,3,4) C++/Python benchmarks.' \
-		'benchmark-2x Run the standard sweep for two cameras.' \
-		'benchmark-3x Run the standard sweep for three cameras.' \
-		'benchmark-nx Run the standard N-camera sweep (N=2,3,4).' \
-		'benchmark-4k Run all camera configurations with 3840x2160 inputs.' \
-		'benchmark-8k Run all camera configurations with 7680x4320 inputs.' \
+		'benchmark    Run configurable 2x, 3x, and Nx C++/Python benchmarks.' \
 		'' \
 		'Maintenance & Cleanup' \
 		'---------------------' \
