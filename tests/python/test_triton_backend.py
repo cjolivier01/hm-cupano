@@ -164,7 +164,8 @@ def test_cuda_pano_triton_matches_reference(gpu_device: torch.device) -> None:
     assert_equal(out_ref, out_triton)
 
 
-def test_cuda_pano_n_triton_matches_reference(gpu_device: torch.device) -> None:
+@pytest.mark.parametrize("levels", [0, 1, 6])
+def test_cuda_pano_n_triton_matches_reference(gpu_device: torch.device, levels: int) -> None:
     width = 48
     height = 24
     seam = np.zeros((height, width), dtype=np.uint8)
@@ -174,8 +175,8 @@ def test_cuda_pano_n_triton_matches_reference(gpu_device: torch.device) -> None:
     inputs_gpu = [patterned_image(width, height, i, gpu_device) for i in range(3)]
     inputs_cpu = [image.cpu() for image in inputs_gpu]
 
-    ref_pano = CudaStitchPanoN(1, 0, masks, quiet=True, backend="auto")
-    triton_pano = CudaStitchPanoN(1, 0, masks, quiet=True, backend="triton")
+    ref_pano = CudaStitchPanoN(1, levels, masks, quiet=True, backend="auto")
+    triton_pano = CudaStitchPanoN(1, levels, masks, quiet=True, backend="triton")
     out_ref = ref_pano.process(inputs_cpu).cpu()
     out_triton = triton_pano.process(inputs_gpu).cpu()
     assert_equal(out_ref, out_triton)

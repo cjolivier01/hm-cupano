@@ -403,13 +403,15 @@ if _HAS_TRITON:
         BLOCK_W: tl.constexpr,
         BLOCK_H: tl.constexpr,
         CHANNELS: tl.constexpr,
+        CHANNELS_PADDED: tl.constexpr,
     ):
         pid_x = tl.program_id(0)
         pid_y = tl.program_id(1)
 
         offs_x = pid_x * BLOCK_W + tl.arange(0, BLOCK_W)
         offs_y = pid_y * BLOCK_H + tl.arange(0, BLOCK_H)
-        offs_c = tl.arange(0, CHANNELS)
+        offs_c = tl.arange(0, CHANNELS_PADDED)
+        channel_mask = offs_c[None, None, :] < CHANNELS
 
         out_x = offs_x[None, :, None]
         out_y = offs_y[:, None, None]
@@ -419,7 +421,7 @@ if _HAS_TRITON:
         base_in_x = 2 * out_x
         base_in_y = 2 * out_y
 
-        acc = tl.zeros((BLOCK_H, BLOCK_W, CHANNELS), dtype=tl.float32)
+        acc = tl.zeros((BLOCK_H, BLOCK_W, CHANNELS_PADDED), dtype=tl.float32)
         count = tl.zeros((BLOCK_H, BLOCK_W, 1), dtype=tl.float32)
 
         for dy in range(2):
@@ -433,7 +435,7 @@ if _HAS_TRITON:
                     + in_x * mask_stride_w
                     + offs_c[None, None, :] * mask_stride_c
                 )
-                vals = tl.load(ptrs, mask=tap_mask, other=0.0)
+                vals = tl.load(ptrs, mask=tap_mask & channel_mask, other=0.0)
                 acc += vals
                 count += tl.where(tap_mask, 1.0, 0.0)
 
@@ -444,7 +446,7 @@ if _HAS_TRITON:
             + offs_c[None, None, :] * out_stride_c
         )
         out_vals = acc / tl.maximum(count, 1.0)
-        tl.store(out_ptrs, out_vals, mask=out_mask)
+        tl.store(out_ptrs, out_vals, mask=out_mask & channel_mask)
 
     @triton.jit
     def _downsample_image_kernel(
@@ -2175,6 +2177,7 @@ def downsample_mask_triton(
         BLOCK_W=32,
         BLOCK_H=8,
         CHANNELS=mask.shape[2],
+        CHANNELS_PADDED=1 << (mask.shape[2] - 1).bit_length(),
     )
     return out
 
