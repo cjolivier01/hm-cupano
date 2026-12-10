@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -17,13 +18,28 @@ import cv2
 import numpy as np
 import torch
 import tifffile
+from PIL import Image
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from cupano import ControlMasks, CudaStitchPano  # noqa: E402
+from cupano import (
+    ControlMasks,
+    ControlMasksN,
+    CudaStitchPano,
+    CudaStitchPanoN,
+)  # noqa: E402
 from cupano.triton_ops import triton_available  # noqa: E402
+
+
+@dataclass(frozen=True)
+class BenchmarkConfig:
+    label: str
+    num_images: int
+    layout: str
+    binary_kind: str
+    generic_python: bool
 
 
 @dataclass
@@ -31,11 +47,23 @@ class BenchmarkResult:
     width: int
     height: int
     levels: int
+    configuration: str
     engine: str
     fps: float | None
     ms_per_frame: float | None
     ok: bool
     note: str = ""
+
+
+BINARY_SPECS = {
+    "two": ("test_cuda_blend", "//tests:test_cuda_blend"),
+    "three": ("test_cuda_blend3", "//tests:test_cuda_blend3"),
+    "n": ("test_cuda_blend_n", "//tests:test_cuda_blend_n"),
+}
+
+
+def two_image_config() -> BenchmarkConfig:
+    return BenchmarkConfig("2x", 2, "2x", "two", False)
 
 
 def run_capture(cmd: list[str], cwd: Path | None = None) -> str:
@@ -112,63 +140,122 @@ def write_position_tiff(
     )
 
 
+def shared_image_name(index: int) -> str:
+    if index == 0:
+        return "left.png"
+    if index == 1:
+        return "right.png"
+    return f"image{index}.png"
+
+
+def link_shared_input(source: Path, destination: Path) -> None:
+    if destination.exists() or destination.is_symlink():
+        return
+    destination.symlink_to(os.path.relpath(source, destination.parent))
+
+
+def write_indexed_seam(path: Path, seam: np.ndarray) -> None:
+    image = Image.fromarray(seam, mode="P")
+    image.putpalette(
+        [channel for index in range(256) for channel in (index, index, index)]
+    )
+    image.save(path)
+
+
 def prepare_benchmark_directory(
-    root: Path, width: int, height: int, overlap: int
+    root: Path,
+    width: int,
+    height: int,
+    overlap: int,
+    config: BenchmarkConfig | None = None,
 ) -> Path:
+    config = config or two_image_config()
     if overlap <= 0 or overlap >= width:
         raise ValueError(f"Invalid overlap={overlap} for width={width}")
-    x2 = width - overlap
-    if x2 < 128:
+    stride = width - overlap
+    if stride < 128:
         raise ValueError(
-            f"Benchmark overlap implies x2={x2}, but two-image blend requires x2 >= 128"
+            f"Benchmark overlap implies stride={stride}, but image placement requires stride >= 128"
         )
+    if config.layout == "2x" and config.num_images != 2:
+        raise ValueError("The 2x layout requires two images")
+    if config.layout == "3x" and config.num_images != 3:
+        raise ValueError("The 3x layout requires three images")
+    if config.layout not in ("2x", "3x", "nx"):
+        raise ValueError(f"Unknown benchmark layout: {config.layout}")
 
-    directory = root / f"w{width}_h{height}_ov{overlap}"
-    directory.mkdir(parents=True, exist_ok=True)
-
-    left = patterned_bgr(width, height, 0)
-    right = patterned_bgr(width, height, 1)
-    cv2.imwrite(str(directory / "left.png"), left)
-    cv2.imwrite(str(directory / "right.png"), right)
-
+    base_directory = root / f"w{width}_h{height}_ov{overlap}"
+    base_directory.mkdir(parents=True, exist_ok=True)
     map_x = identity_map_x(width, height)
     map_y = identity_map_y(width, height)
-    cv2.imwrite(str(directory / "mapping_0000_x.tif"), map_x)
-    cv2.imwrite(str(directory / "mapping_0000_y.tif"), map_y)
-    cv2.imwrite(str(directory / "mapping_0001_x.tif"), map_x)
-    cv2.imwrite(str(directory / "mapping_0001_y.tif"), map_y)
+    for index in range(config.num_images):
+        image_path = base_directory / shared_image_name(index)
+        if not image_path.exists():
+            cv2.imwrite(str(image_path), patterned_bgr(width, height, index))
+        map_x_path = base_directory / f"mapping_{index:04d}_x.tif"
+        map_y_path = base_directory / f"mapping_{index:04d}_y.tif"
+        if not map_x_path.exists():
+            cv2.imwrite(str(map_x_path), map_x)
+        if not map_y_path.exists():
+            cv2.imwrite(str(map_y_path), map_y)
+        position_path = base_directory / f"mapping_{index:04d}.tif"
+        if not position_path.exists():
+            write_position_tiff(position_path, width, height, index * stride, 0)
 
-    write_position_tiff(directory / "mapping_0000.tif", width, height, 0, 0)
-    write_position_tiff(directory / "mapping_0001.tif", width, height, x2, 0)
+    canvas_width = width + (config.num_images - 1) * stride
+    if config.layout == "2x":
+        seam = np.zeros((height, canvas_width), dtype=np.uint8)
+        seam[:, : stride + overlap // 2] = 255
+        cv2.imwrite(str(base_directory / "seam_file.png"), seam)
+        return base_directory
 
-    canvas_width = width + x2
+    directory = base_directory / (
+        "3x" if config.layout == "3x" else f"n{config.num_images}"
+    )
+    directory.mkdir(parents=True, exist_ok=True)
+    for index in range(config.num_images):
+        link_shared_input(
+            base_directory / shared_image_name(index), directory / f"image{index}.png"
+        )
+        for suffix in ("", "_x", "_y"):
+            filename = f"mapping_{index:04d}{suffix}.tif"
+            link_shared_input(base_directory / filename, directory / filename)
+
     seam = np.zeros((height, canvas_width), dtype=np.uint8)
-    boundary = x2 + overlap // 2
-    seam[:, :boundary] = 255
-    cv2.imwrite(str(directory / "seam_file.png"), seam)
+    for index in range(1, config.num_images):
+        seam[:, index * stride + overlap // 2 :] = index
+    write_indexed_seam(directory / "seam_file.png", seam)
     return directory
+
+
+def load_python_input(path: Path, device: torch.device) -> torch.Tensor:
+    image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    if image is None:
+        raise FileNotFoundError(path)
+    image_bgra = cv2.cvtColor(image, cv2.COLOR_BGR2BGRA)
+    return (
+        torch.from_numpy(np.ascontiguousarray(image_bgra))
+        .to(device=device, dtype=torch.uint8)
+        .unsqueeze(0)
+    )
 
 
 def load_python_inputs(
     directory: Path, device: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    left = cv2.imread(str(directory / "left.png"), cv2.IMREAD_COLOR)
-    right = cv2.imread(str(directory / "right.png"), cv2.IMREAD_COLOR)
-    if left is None or right is None:
-        raise FileNotFoundError(f"Missing benchmark inputs in {directory}")
-    left_bgra = cv2.cvtColor(left, cv2.COLOR_BGR2BGRA)
-    right_bgra = cv2.cvtColor(right, cv2.COLOR_BGR2BGRA)
-    left_tensor = (
-        torch.from_numpy(np.ascontiguousarray(left_bgra))
-        .to(device=device, dtype=torch.uint8)
-        .unsqueeze(0)
+    return (
+        load_python_input(directory / "left.png", device),
+        load_python_input(directory / "right.png", device),
     )
-    right_tensor = (
-        torch.from_numpy(np.ascontiguousarray(right_bgra))
-        .to(device=device, dtype=torch.uint8)
-        .unsqueeze(0)
-    )
-    return left_tensor, right_tensor
+
+
+def load_python_inputs_n(
+    directory: Path, device: torch.device, num_images: int
+) -> list[torch.Tensor]:
+    return [
+        load_python_input(directory / f"image{index}.png", device)
+        for index in range(num_images)
+    ]
 
 
 def benchmark_python(
@@ -178,45 +265,72 @@ def benchmark_python(
     iterations: int,
     warmup: int,
     enable_cuda_graphs: bool,
+    config: BenchmarkConfig | None = None,
 ) -> BenchmarkResult:
-    image = cv2.imread(str(directory / "left.png"), cv2.IMREAD_COLOR)
+    config = config or two_image_config()
+    image_path = directory / ("image0.png" if config.generic_python else "left.png")
+    image = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
     if image is None:
-        raise FileNotFoundError(directory / "left.png")
+        raise FileNotFoundError(image_path)
     width = image.shape[1]
     height = image.shape[0]
+    stitcher = None
+    inputs = None
+    masks = None
     try:
         if not triton_available():
             return BenchmarkResult(
                 width,
                 height,
                 levels,
+                config.label,
                 "python",
                 None,
                 None,
                 False,
                 "Triton not installed",
             )
-        left, right = load_python_inputs(directory, device)
-        masks = ControlMasks(str(directory))
-        if not masks.is_valid():
-            raise RuntimeError(f"Failed to load control masks from {directory}")
-        stitcher = CudaStitchPano(
-            batch_size=1,
-            num_levels=levels,
-            control_masks=masks,
-            quiet=True,
-            backend="triton",
-            enable_cuda_graphs=enable_cuda_graphs,
-        )
+        if config.generic_python:
+            inputs = load_python_inputs_n(directory, device, config.num_images)
+            masks = ControlMasksN(str(directory), config.num_images)
+            if not masks.is_valid():
+                raise RuntimeError(
+                    f"Failed to load N-image control masks from {directory}"
+                )
+            stitcher = CudaStitchPanoN(
+                batch_size=1,
+                num_levels=levels,
+                control_masks=masks,
+                quiet=True,
+                backend="triton",
+                enable_cuda_graphs=enable_cuda_graphs,
+            )
+        else:
+            inputs = load_python_inputs(directory, device)
+            masks = ControlMasks(str(directory))
+            if not masks.is_valid():
+                raise RuntimeError(f"Failed to load control masks from {directory}")
+            stitcher = CudaStitchPano(
+                batch_size=1,
+                num_levels=levels,
+                control_masks=masks,
+                quiet=True,
+                backend="triton",
+                enable_cuda_graphs=enable_cuda_graphs,
+            )
 
+        if config.generic_python:
+            process = lambda: stitcher.process(inputs)
+        else:
+            process = lambda: stitcher.process(*inputs)
         with torch.inference_mode():
             for _ in range(max(warmup, 1)):
-                _ = stitcher.process(left, right)
+                _ = process()
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
             start = time.perf_counter()
             for _ in range(iterations):
-                _ = stitcher.process(left, right)
+                _ = process()
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
         elapsed = time.perf_counter() - start
@@ -229,56 +343,77 @@ def benchmark_python(
             else "cuda_graphs=off"
         )
         return BenchmarkResult(
-            width, height, levels, "python", fps, 1000.0 / fps, True, note
+            width, height, levels, config.label, "python", fps, 1000.0 / fps, True, note
         )
     except Exception as exc:  # pragma: no cover - exercised through command execution
         return BenchmarkResult(
-            width, height, levels, "python", None, None, False, str(exc)
+            width, height, levels, config.label, "python", None, None, False, str(exc)
         )
     finally:
+        stitcher = None
+        inputs = None
+        masks = None
+        gc.collect()
         if device.type == "cuda":
             torch.cuda.empty_cache()
-        gc.collect()
 
 
-def benchmark_cpp(binary: Path, directory: Path, levels: int) -> BenchmarkResult:
-    image = cv2.imread(str(directory / "left.png"), cv2.IMREAD_COLOR)
+def benchmark_cpp(
+    binary: Path,
+    directory: Path,
+    levels: int,
+    config: BenchmarkConfig | None = None,
+) -> BenchmarkResult:
+    config = config or two_image_config()
+    image_path = directory / ("left.png" if config.layout == "2x" else "image0.png")
+    image = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
     if image is None:
-        raise FileNotFoundError(directory / "left.png")
+        raise FileNotFoundError(image_path)
     width = image.shape[1]
     height = image.shape[0]
+    command = [
+        str(binary),
+        "--perf",
+        f"--directory={directory}",
+        f"--levels={levels}",
+        "--batch-size=1",
+    ]
+    if config.binary_kind == "n":
+        command.append(f"--num-images={config.num_images}")
     try:
-        output = run_capture(
-            [
-                str(binary),
-                "--perf",
-                f"--directory={directory}",
-                f"--levels={levels}",
-                "--batch-size=1",
-            ],
-            cwd=REPO_ROOT,
-        )
+        output = run_capture(command, cwd=REPO_ROOT)
         match = re.search(r"Blend speed:\s*([0-9.]+)fps", output)
         if not match:
             raise RuntimeError(f"Unable to parse C++ benchmark output:\n{output}")
         fps = float(match.group(1))
-        return BenchmarkResult(width, height, levels, "cpp", fps, 1000.0 / fps, True)
+        return BenchmarkResult(
+            width, height, levels, config.label, "cpp", fps, 1000.0 / fps, True
+        )
     except Exception as exc:  # pragma: no cover - exercised through command execution
         return BenchmarkResult(
-            width, height, levels, "cpp", None, None, False, str(exc)
+            width, height, levels, config.label, "cpp", None, None, False, str(exc)
         )
 
 
+def configuration_sort_key(configuration: str) -> tuple[int, int]:
+    if configuration == "2x":
+        return (0, 0)
+    if configuration == "3x":
+        return (1, 0)
+    return (2, int(configuration[1:]))
+
+
 def summarize_rows(results: Iterable[BenchmarkResult]) -> list[dict[str, object]]:
-    grouped: dict[tuple[int, int, int], dict[str, object]] = {}
+    grouped: dict[tuple[int, int, int, str], dict[str, object]] = {}
     for result in results:
-        key = (result.width, result.height, result.levels)
+        key = (result.width, result.height, result.levels, result.configuration)
         row = grouped.setdefault(
             key,
             {
                 "width": result.width,
                 "height": result.height,
                 "levels": result.levels,
+                "configuration": result.configuration,
             },
         )
         row[f"{result.engine}_fps"] = result.fps
@@ -295,7 +430,12 @@ def summarize_rows(results: Iterable[BenchmarkResult]) -> list[dict[str, object]
         )
     return sorted(
         grouped.values(),
-        key=lambda item: (int(item["width"]), int(item["height"]), int(item["levels"])),
+        key=lambda item: (
+            int(item["width"]),
+            int(item["height"]),
+            int(item["levels"]),
+            configuration_sort_key(str(item["configuration"])),
+        ),
     )
 
 
@@ -311,6 +451,7 @@ def print_table(rows: list[dict[str, object]]) -> None:
     columns = [
         ("size", lambda row: f"{row['width']}x{row['height']}"),
         ("levels", lambda row: row["levels"]),
+        ("config", lambda row: row["configuration"]),
         ("cpp_fps", lambda row: row.get("cpp_fps")),
         ("python_fps", lambda row: row.get("python_fps")),
         ("cpp/python", lambda row: row.get("cpp_over_python")),
@@ -335,14 +476,14 @@ def print_table(rows: list[dict[str, object]]) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Benchmark the two-image C++ pano binary against the Python Triton backend"
+        description="Benchmark 2x, 3x, and Nx C++ pano binaries against the Python Triton backends"
     )
     parser.add_argument(
         "--sizes",
         nargs="+",
         type=parse_size,
         default=[(512, 256), (1024, 512), (2048, 1024)],
-        help="Image sizes as WIDTHxHEIGHT",
+        help="Input image sizes as WIDTHxHEIGHT",
     )
     parser.add_argument(
         "--levels",
@@ -350,6 +491,20 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=[0, 1, 6],
         help="Blend levels to benchmark",
+    )
+    parser.add_argument(
+        "--configs",
+        nargs="+",
+        choices=("2x", "3x", "nx"),
+        default=["2x", "3x", "nx"],
+        help="Camera configurations to benchmark",
+    )
+    parser.add_argument(
+        "--n-images",
+        nargs="+",
+        type=int,
+        default=[2, 3, 4],
+        help="Image counts for the nx configuration (2 through 8)",
     )
     parser.add_argument(
         "--iterations",
@@ -371,10 +526,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--build-if-needed",
         action="store_true",
-        help="Build the C++ binary if it is missing",
+        help="Build missing C++ benchmark binaries",
     )
     parser.add_argument(
         "--binary", default=None, help="Path to the C++ two-image benchmark binary"
+    )
+    parser.add_argument(
+        "--binary-3", default=None, help="Path to the C++ three-image benchmark binary"
+    )
+    parser.add_argument(
+        "--binary-n", default=None, help="Path to the C++ N-image benchmark binary"
     )
     parser.add_argument(
         "--output-json",
@@ -390,14 +551,34 @@ def parse_args() -> argparse.Namespace:
         "--overlap-fraction",
         type=float,
         default=0.5,
-        help="Fractional overlap between the two inputs",
+        help="Fractional overlap between adjacent inputs",
     )
     parser.add_argument(
         "--disable-cuda-graphs",
         action="store_true",
         help="Disable CUDA graph capture in the Python stitcher benchmark",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if any(count < 2 or count > 8 for count in args.n_images):
+        parser.error("--n-images values must be between 2 and 8")
+    return args
+
+
+def selected_configurations(
+    configs: list[str], n_images: list[int]
+) -> list[BenchmarkConfig]:
+    configurations = []
+    for config in configs:
+        if config == "2x":
+            configurations.append(two_image_config())
+        elif config == "3x":
+            configurations.append(BenchmarkConfig("3x", 3, "3x", "three", True))
+        else:
+            configurations.extend(
+                BenchmarkConfig(f"n{count}", count, "nx", "n", True)
+                for count in n_images
+            )
+    return configurations
 
 
 def main() -> int:
@@ -409,32 +590,45 @@ def main() -> int:
         else (REPO_ROOT / ".benchmarks" / "pano")
     )
     work_dir.mkdir(parents=True, exist_ok=True)
+    configurations = selected_configurations(args.configs, args.n_images)
 
-    binary = (
-        Path(args.binary).resolve()
-        if args.binary
-        else REPO_ROOT / "bazel-bin" / "tests" / "test_cuda_blend"
-    )
-    binary = ensure_binary(
-        binary, "//tests:test_cuda_blend", build_if_needed=args.build_if_needed
-    )
+    binary_args = {"two": args.binary, "three": args.binary_3, "n": args.binary_n}
+    binaries = {}
+    for kind in dict.fromkeys(config.binary_kind for config in configurations):
+        binary_name, target = BINARY_SPECS[kind]
+        binary = (
+            Path(binary_args[kind]).resolve()
+            if binary_args[kind]
+            else REPO_ROOT / "bazel-bin" / "tests" / binary_name
+        )
+        binaries[kind] = ensure_binary(
+            binary, target, build_if_needed=args.build_if_needed
+        )
 
     results: list[BenchmarkResult] = []
     for width, height in args.sizes:
         overlap = max(128, min(width - 1, int(round(width * args.overlap_fraction))))
-        directory = prepare_benchmark_directory(work_dir, width, height, overlap)
-        for levels in args.levels:
-            results.append(benchmark_cpp(binary, directory, levels))
-            results.append(
-                benchmark_python(
-                    directory,
-                    levels,
-                    device,
-                    args.iterations,
-                    args.warmup,
-                    enable_cuda_graphs=not args.disable_cuda_graphs,
-                )
+        for config in configurations:
+            directory = prepare_benchmark_directory(
+                work_dir, width, height, overlap, config
             )
+            for levels in args.levels:
+                results.append(
+                    benchmark_cpp(
+                        binaries[config.binary_kind], directory, levels, config
+                    )
+                )
+                results.append(
+                    benchmark_python(
+                        directory,
+                        levels,
+                        device,
+                        args.iterations,
+                        args.warmup,
+                        enable_cuda_graphs=not args.disable_cuda_graphs,
+                        config=config,
+                    )
+                )
 
     rows = summarize_rows(results)
     print_table(rows)

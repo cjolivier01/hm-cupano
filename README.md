@@ -285,16 +285,30 @@ This compares the Python stitcher against the existing C++ binary on the same co
 - a diff heatmap
 - JSON metrics (`max_abs`, `mean_abs`, `rmse`, `psnr`)
 
-Synthetic performance benchmark:
+Synthetic performance benchmarks:
 ```bash
-python scripts/benchmark_pano.py \
-  --sizes 768x384 1024x512 1536x768 \
-  --levels 0 1 6 \
-  --output-json /tmp/cupano_bench.json
+make benchmark        # All camera configurations at the standard input sizes
+make benchmark-2x     # Specialized two-camera path
+make benchmark-3x     # Specialized three-camera C++ path and generic Python N path
+make benchmark-nx     # Generic N-camera paths with N=2, 3, and 4
+make benchmark-4k     # All camera configurations with 3840x2160 inputs
+make benchmark-8k     # All camera configurations with 7680x4320 inputs
 ```
 
-This benchmarks the existing two-image C++ binary and the Python Triton backend on the same synthetic control directories and prints a summary table plus JSON.
-Pass `--disable-cuda-graphs` to benchmark the eager Python path instead of the CUDA-graph replay path.
+The standard input sizes are 512x256, 1024x512, and 2048x1024. Each target builds the optimized two-, three-, and N-image C++ benchmark binaries when needed. Results are labelled `2x`, `3x`, `n2`, `n3`, and `n4`, with C++ and Python FPS reported for each configuration.
+
+Override `BENCHMARK_SIZES`, `BENCHMARK_LEVELS`, `BENCHMARK_CONFIGS`, `BENCHMARK_N_IMAGES`, `BENCHMARK_ITERATIONS`, or `BENCHMARK_WARMUP` to customize a sweep, and set `BENCHMARK_OUTPUT_JSON` to save its results:
+
+```bash
+make benchmark \
+  BENCHMARK_SIZES="768x384 1024x512 1536x768" \
+  BENCHMARK_LEVELS="0 1 6" \
+  BENCHMARK_CONFIGS="2x nx" \
+  BENCHMARK_N_IMAGES="2 3 4" \
+  BENCHMARK_OUTPUT_JSON=/tmp/cupano_bench.json
+```
+
+The script generates synthetic images, identity mappings, and the appropriate grayscale or indexed seam masks, sharing common input files between configurations. Pass `BENCHMARK_ARGS=--disable-cuda-graphs` to benchmark the eager Python path instead of the CUDA-graph replay path.
 
 Note on CuTe DSL:
 - NVIDIA CuTe DSL is CUDA-only, so it cannot satisfy a single-source CUDA+ROCm requirement.
