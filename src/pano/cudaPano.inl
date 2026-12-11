@@ -450,7 +450,14 @@ CudaStatus CudaStitchPano<T_pipeline, T_compute>::dump_soft_blend_pyramid(
     return CudaStatus(cudaErrorUnknown, "Unable to create directory " + directory + ": " + ec.message());
   }
 
-  const auto& context = *stitch_context_->laplacian_blend_context;
+  auto& context = *stitch_context_->laplacian_blend_context;
+
+  // The per-frame path fuses the Laplacian into the blend and never writes d_lap1/d_lap2, so
+  // rebuild them from the Gaussian pyramid before dumping. Same kernel, same inputs, so the
+  // dumped levels are what the unfused path used to leave in those buffers.
+  CUDA_RETURN_IF_ERROR(cudaMaterializeLaplacianPyramids(context, tmp::num_channels<T_compute>(), stream));
+  CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(stream));
+
   {
     std::ofstream metadata(std::filesystem::path(directory) / "metadata.txt");
     metadata << "num_levels=" << context.numLevels << "\n";

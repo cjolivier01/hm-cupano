@@ -296,6 +296,23 @@ cudaError_t cudaBatchedLaplacianBlendWithContext(
     bool cacheMaskPyramid = true);
 
 /**
+ * @brief Recompute the per-image Laplacian pyramids into `context.d_lap1` / `context.d_lap2`.
+ *
+ * `cudaBatchedLaplacianBlendWithContext` fuses the Laplacian into the blend and never materializes
+ * these pyramids, so they hold nothing meaningful after a normal call. Diagnostic dumps call this
+ * first; the Laplacian is a pure function of the Gaussian pyramid the fused path still builds, so
+ * the result is exactly what the unfused path used to leave behind.
+ *
+ * Requires an initialized, non-`reuseInputs` context: with reused scratch the Laplacian buffers
+ * alias the Gaussian pyramid and cannot hold both.
+ */
+template <typename T, typename F_T = float>
+cudaError_t cudaMaterializeLaplacianPyramids(
+    CudaBatchLaplacianBlendContext<T>& context,
+    int channels,
+    cudaStream_t stream);
+
+/**
  * @brief Single-pass weighted alpha composite of two images.
  *
  * Level 0 of the Laplacian blend run once at full resolution: same kernel, same mask convention
