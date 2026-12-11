@@ -10,12 +10,22 @@ BAZELISK ?= bazelisk
 BAZEL_TARGETS ?= //...
 BAZEL_ARGS ?=
 
+PYTHON ?= python3
+BENCHMARK_SIZES ?= 512x256 1024x512 2048x1024
+BENCHMARK_LEVELS ?= 0 1 6
+BENCHMARK_CONFIGS ?= 2x 3x nx
+BENCHMARK_N_IMAGES ?= 2 3 4
+BENCHMARK_ITERATIONS ?= 100
+BENCHMARK_WARMUP ?= 10
+BENCHMARK_OUTPUT_JSON ?=
+BENCHMARK_ARGS ?=
+
 define run_default_build
 source "$(TOPDIR)/toolchain_env.sh"; \
 if ensure_cuda_env >/dev/null 2>&1; then \
 	ensure_rocm_env >/dev/null 2>&1 || true; \
 	ensure_cuda_bazel_archs; \
-	exec $(BAZELISK) build --config=$(1) --cpu=$(BAZEL_CPU) --repo_env=GPU_BACKEND=cuda --cuda_archs=$${CUDA_BAZEL_ARCHS} $(BAZEL_ARGS) $(BAZEL_TARGETS); \
+	exec $(BAZELISK) build --config=$(1) --cpu=$(BAZEL_CPU) --repo_env=GPU_BACKEND=cuda --strategy=CudaCompile=local --cuda_archs=$${CUDA_BAZEL_ARCHS} $(BAZEL_ARGS) $(BAZEL_TARGETS); \
 elif ensure_rocm_env >/dev/null 2>&1; then \
 	ensure_cuda_env >/dev/null 2>&1 || true; \
 	exec $(BAZELISK) build --config=$(1) --config=rocm --cpu=$(BAZEL_CPU) --repo_env=GPU_BACKEND=rocm $(BAZEL_ARGS) $(BAZEL_TARGETS); \
@@ -44,9 +54,22 @@ else \
 fi
 endef
 
+define run_pano_benchmark
+$(PYTHON) "$(TOPDIR)/scripts/benchmark_pano.py" \
+	--sizes $(1) \
+	--levels $(BENCHMARK_LEVELS) \
+	--configs $(BENCHMARK_CONFIGS) \
+	--n-images $(BENCHMARK_N_IMAGES) \
+	--iterations $(BENCHMARK_ITERATIONS) \
+	--warmup $(BENCHMARK_WARMUP) \
+	$(if $(BENCHMARK_OUTPUT_JSON),--output-json "$(BENCHMARK_OUTPUT_JSON)") \
+	$(BENCHMARK_ARGS)
+endef
+
 all: print_targets
 
 .PHONY: all print_targets perf debug bld cuda rocm vulkan test test-cuda test-rocm test-vulkan clean distclean expunge
+.PHONY: benchmark
 
 perf:
 	@$(call run_default_build,opt)
@@ -77,6 +100,12 @@ test-rocm:
 test-vulkan:
 	@source "$(TOPDIR)/toolchain_env.sh"; ensure_cuda_env || true; ensure_rocm_env || true; ensure_vulkan_env; exec $(BAZELISK) test --config=opt --config=vulkan --cpu=$(BAZEL_CPU) --repo_env=GPU_BACKEND=vulkan $(BAZEL_ARGS) $(BAZEL_TARGETS)
 
+benchmark: BAZEL_TARGETS = //tests:test_cuda_blend //tests:test_cuda_blend3 //tests:test_cuda_blend_n
+benchmark: perf
+
+benchmark:
+	@$(call run_pano_benchmark,$(BENCHMARK_SIZES))
+
 clean:
 	$(BAZELISK) clean
 
@@ -104,6 +133,10 @@ print_targets:
 		'test-rocm    Run tests with the HIP/ROCm backend.' \
 		'test-vulkan Run tests with the Vulkan backend.' \
 		'' \
+		'Benchmarks' \
+		'----------' \
+		'benchmark    Run configurable 2x, 3x, and Nx C++/Python benchmarks.' \
+		'' \
 		'Maintenance & Cleanup' \
 		'---------------------' \
 		'clean        bazel clean to drop cached outputs.' \
@@ -119,4 +152,13 @@ print_targets:
 		'BAZEL_CPU     Override auto-detected CPU ("k8" on x86_64; otherwise uname -m).' \
 		'BAZEL_TARGETS Override default build/test target set (default: //...).' \
 		'BAZEL_ARGS    Extra flags passed through to bazelisk (e.g. BAZEL_ARGS=--test_output=errors).' \
-		'CUDA_BAZEL_ARCHS Override detected rules_cuda arch list (e.g. sm_70;sm_80).'
+		'CUDA_BAZEL_ARCHS Override detected rules_cuda arch list (e.g. sm_70;sm_80).' \
+		'PYTHON        Python interpreter for benchmark targets (default: python3).' \
+		'BENCHMARK_SIZES Override benchmark input sizes (default: 512x256 1024x512 2048x1024).' \
+		'BENCHMARK_LEVELS Override blend levels (default: 0 1 6).' \
+		'BENCHMARK_CONFIGS Override camera configurations (default: 2x 3x nx).' \
+		'BENCHMARK_N_IMAGES Override N-camera counts (default: 2 3 4).' \
+		'BENCHMARK_ITERATIONS Override Python iterations per point (default: 100).' \
+		'BENCHMARK_WARMUP Override Python warm-up iterations per point (default: 10).' \
+		'BENCHMARK_OUTPUT_JSON Write benchmark results to this JSON file when set.' \
+		'BENCHMARK_ARGS Extra arguments passed to scripts/benchmark_pano.py.'

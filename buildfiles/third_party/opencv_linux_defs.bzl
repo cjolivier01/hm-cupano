@@ -48,7 +48,8 @@ def _detect_opencv():
                 lib_dir = None
                 lib_dir_abs = None
                 for lib_candidate in _candidate_lib_dirs(prefix_is_local):
-                    if native.glob([lib_candidate + "/libopencv_core.so*"], allow_empty = True):
+                    # A second OpenCV installation may provide only core in an earlier search directory.
+                    if native.glob([lib_candidate + "/libopencv_core.so*"], allow_empty = True) and not _missing_required_libs(lib_candidate, _REQUIRED_OPENCV_CPU_LIBS):
                         lib_dir = lib_candidate
                         lib_dir_abs = repo_root + "/" + lib_candidate
                         break
