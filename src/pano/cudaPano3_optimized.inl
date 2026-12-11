@@ -71,9 +71,17 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano3<T_pipeline, T
         stream));
   }
 
+  // cudaFull0 doubles as the blend destination and is rewritten end to end every frame, so it is
+  // cleared every frame. The other two are only ever written by their own remap; see
+  // scratch_needs_clear.
   CUDA_RETURN_IF_ERROR(cudaMemsetAsync(stitch_context.cudaFull0->data(), 0, stitch_context.cudaFull0->size(), stream));
-  CUDA_RETURN_IF_ERROR(cudaMemsetAsync(stitch_context.cudaFull1->data(), 0, stitch_context.cudaFull1->size(), stream));
-  CUDA_RETURN_IF_ERROR(cudaMemsetAsync(stitch_context.cudaFull2->data(), 0, stitch_context.cudaFull2->size(), stream));
+  if (stitch_context.scratch_needs_clear) {
+    CUDA_RETURN_IF_ERROR(
+        cudaMemsetAsync(stitch_context.cudaFull1->data(), 0, stitch_context.cudaFull1->size(), stream));
+    CUDA_RETURN_IF_ERROR(
+        cudaMemsetAsync(stitch_context.cudaFull2->data(), 0, stitch_context.cudaFull2->size(), stream));
+    stitch_context.scratch_needs_clear = stitch_context.compact_workspace;
+  }
   CUDA_RETURN_IF_ERROR(launchFusedRemapToFullKernel3(
       inputImage0,
       inputImage1,

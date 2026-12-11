@@ -215,8 +215,6 @@ int main(int argc, char** argv) {
 
   cudaStreamSynchronize(stream);
 
-  if (!output.empty())
-    cv::imwrite(output, canvas->download());
   if (show) {
     SHOW_SCALED(canvas, 1);
     usleep(10000);
@@ -239,6 +237,12 @@ int main(int argc, char** argv) {
     std::cout << "Blend speed: " << (1.0 / sec_per_frame) << "fps"
               << " (" << (ms / frames) << " ms/frame)" << std::endl;
   }
+
+  // Dumped after the timing loop, not before it: with --perf this writes the steady-state frame
+  // rather than the first one, which is what catches scratch a later frame inherits from an
+  // earlier one. Without --perf there is only ever one frame and nothing changes.
+  if (!output.empty())
+    cv::imwrite(output, canvas->download());
 
   cudaStreamDestroy(stream);
   return cudaSuccess;

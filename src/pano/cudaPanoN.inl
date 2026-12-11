@@ -587,11 +587,17 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPanoN<T_pipeline, T
     auto cuerr = cudaMemsetAsync(canvas->data(), 0, canvas->size(), stream);
     if (cuerr != cudaSuccess)
       return CudaStatus(cuerr);
-    // The minimized soft-seam path remaps only intersections into these reusable buffers.
-    for (int i = 0; i < stitch_context_->n_images; ++i) {
-      cuerr = cudaMemsetAsync(stitch_context_->cudaFull[i]->data(), 0, stitch_context_->cudaFull[i]->size(), stream);
-      if (cuerr != cudaSuccess)
-        return CudaStatus(cuerr);
+    // The minimized soft-seam path remaps only intersections into these reusable buffers. Their
+    // intersections are fixed by the control maps, so outside them the first clear still holds;
+    // see scratch_needs_clear. The blend writes cudaBlendOut, which aliases cudaFull[0] only in a
+    // compact workspace - and that is exactly the case the flag keeps clearing every frame.
+    if (stitch_context_->scratch_needs_clear) {
+      for (int i = 0; i < stitch_context_->n_images; ++i) {
+        cuerr = cudaMemsetAsync(stitch_context_->cudaFull[i]->data(), 0, stitch_context_->cudaFull[i]->size(), stream);
+        if (cuerr != cudaSuccess)
+          return CudaStatus(cuerr);
+      }
+      stitch_context_->scratch_needs_clear = compact_workspace_;
     }
 
     // First fill the entire canvas using a fused hard-seam remap. This gives a correct baseline outside the
@@ -679,11 +685,16 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPanoN<T_pipeline, T
   }
 
   // Soft seam: remap each input into its own full canvas buffer, then N-way blend.
-  // Remap only touches each input's projected footprint, so clear the reusable buffers first.
-  for (int i = 0; i < stitch_context_->n_images; ++i) {
-    auto cuerr = cudaMemsetAsync(stitch_context_->cudaFull[i]->data(), 0, stitch_context_->cudaFull[i]->size(), stream);
-    if (cuerr != cudaSuccess)
-      return CudaStatus(cuerr);
+  // Remap only touches each input's projected footprint, and that footprint is fixed by the
+  // control maps, so outside it the first clear still holds; see scratch_needs_clear.
+  if (stitch_context_->scratch_needs_clear) {
+    for (int i = 0; i < stitch_context_->n_images; ++i) {
+      auto cuerr =
+          cudaMemsetAsync(stitch_context_->cudaFull[i]->data(), 0, stitch_context_->cudaFull[i]->size(), stream);
+      if (cuerr != cudaSuccess)
+        return CudaStatus(cuerr);
+    }
+    stitch_context_->scratch_needs_clear = compact_workspace_;
   }
   for (int i = 0; i < stitch_context_->n_images; ++i) {
     const auto& mx = *stitch_context_->remap_x[i];

@@ -330,8 +330,12 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
   }
 
   const std::array<CudaMat<T_compute>*, 2> full = {stitch_context.cudaFull1.get(), stitch_context.cudaFull2.get()};
-  for (CudaMat<T_compute>* scratch : full) {
-    CUDA_RETURN_IF_ERROR(cudaMemsetAsync(scratch->data(), 0, scratch->size(), stream));
+  // cudaFull1 doubles as the blend destination and is rewritten end to end every frame, so it is
+  // cleared every frame. cudaFull2 is only ever written by its own remap; see scratch_needs_clear.
+  CUDA_RETURN_IF_ERROR(cudaMemsetAsync(full[0]->data(), 0, full[0]->size(), stream));
+  if (stitch_context.scratch_needs_clear) {
+    CUDA_RETURN_IF_ERROR(cudaMemsetAsync(full[1]->data(), 0, full[1]->size(), stream));
+    stitch_context.scratch_needs_clear = stitch_context.compact_workspace;
   }
   if (stitch_context.minimizes_blend) {
     CUDA_RETURN_IF_ERROR(render_hard_seam());

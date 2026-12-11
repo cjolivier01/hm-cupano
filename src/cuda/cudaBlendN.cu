@@ -304,20 +304,24 @@ __global__ void BatchedBlendKernelN(
     }
   }
 
-  // One whole-pixel load per contributor instead of CHANNELS scalar loads. The per-channel
-  // accumulation order over the contributors is unchanged, so the result is bit-identical.
+  // One whole-pixel load per contributor instead of CHANNELS scalar loads, and no load at all for
+  // a contributor whose weight is zero - its term was `0 * value`, which contributed nothing. Over
+  // most of a panorama the seam mask is one-hot, so this is where most of the loads go. The
+  // per-channel accumulation order over the surviving contributors is unchanged.
   constexpr int color_channels = (CHANNELS == 4) ? 3 : CHANNELS;
   F_T acc[color_channels] = {};
   T alpha_out = T(0);
 #pragma unroll
   for (int i = 0; i < N_IMAGES; ++i) {
+    if (w[i] == F_T(0))
+      continue;
     const Pixel<T, CHANNELS> L = load_pixel<T, CHANNELS>(laplacians[i] + base);
 #pragma unroll
     for (int c = 0; c < color_channels; ++c)
       acc[c] += w[i] * static_cast<F_T>(L[c]);
     if constexpr (CHANNELS == 4) {
       // Alpha: max of contributing alphas (typically 255 if any input is valid).
-      if (w[i] != F_T(0) && static_cast<F_T>(L[3]) > static_cast<F_T>(alpha_out)) {
+      if (static_cast<F_T>(L[3]) > static_cast<F_T>(alpha_out)) {
         alpha_out = L[3];
       }
     }
@@ -500,17 +504,22 @@ __global__ void FusedBatchedLaplacianBlendKernelN(
     }
   }
 
+  // A contributor with zero weight added `0 * value` to every channel, so its Laplacian - five
+  // pixel loads and a bilinear upsample - is never computed. Over most of a panorama the seam mask
+  // is one-hot and only one of the N contributors survives.
   constexpr int color_channels = (CHANNELS == 4) ? 3 : CHANNELS;
   F_T acc[color_channels] = {};
   T alpha_out = T(0);
 #pragma unroll
   for (int i = 0; i < N_IMAGES; ++i) {
+    if (w[i] == F_T(0))
+      continue;
     const Pixel<T, CHANNELS> lap = laplacian_of(i);
 #pragma unroll
     for (int c = 0; c < color_channels; ++c)
       acc[c] += w[i] * static_cast<F_T>(lap[c]);
     if constexpr (CHANNELS == 4) {
-      if (w[i] != F_T(0) && static_cast<F_T>(lap[3]) > static_cast<F_T>(alpha_out)) {
+      if (static_cast<F_T>(lap[3]) > static_cast<F_T>(alpha_out)) {
         alpha_out = lap[3];
       }
     }
