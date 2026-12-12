@@ -124,7 +124,8 @@ struct CudaBatchLaplacianBlendContext {
   // Gaussian, Laplacian, blend, and reconstruction values are not retained for diagnostics.
   //
   // What it writes is image 1: the blend and the reconstruction run in place over that image and
-  // its pyramid. Image 2 and its pyramid are only read.
+  // its pyramid. Image 2 and its pyramid are only read, and the stitcher counts on that to leave
+  // image 2's scratch uncleared between frames.
   const bool reuseInputs;
   /// Where each image can be non-zero at full resolution: [0] for image 1, [1] for image 2.
   ///

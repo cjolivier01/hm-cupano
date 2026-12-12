@@ -40,7 +40,8 @@ CudaStatusOr<bool> blend_soft(
     if (blend_to_canvas)
       blend_out = canvas.data_raw();
   }
-  stitch_context.blend_wrote_scratch = blend_out == blended.data_raw();
+  stitch_context.blend_wrote_scratch = blend_out == blended.data_raw() ||
+      (stitch_context.compact_workspace && stitch_context.blend().mode == BlendMode::kLaplacian);
   if (stitch_context.blend().mode == BlendMode::kAlpha) {
     CUDA_RETURN_IF_ERROR(
         cudaBatchedAlphaBlend3<BaseScalar_t<T_compute>>(
@@ -419,7 +420,7 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano3<T_pipeline, T
   // Each remap below stores to every pixel of its footprint, so a buffer only has to be cleared
   // outside it. cudaFull0 doubles as the blend destination: a frame that blended into it rewrote
   // it end to end, and the next one has to clear it. The other two are only ever written by
-  // their own remap; see scratch_needs_clear.
+  // their own remap, in a compact workspace too; see scratch_needs_clear.
   const bool clear_all_scratch = stitch_context.scratch_needs_clear;
   const bool clear_blend_destination = stitch_context.blend_wrote_scratch;
   const auto clear_stale = [&](size_t i, const cv::Rect& footprint) -> cudaError_t {
@@ -468,7 +469,7 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano3<T_pipeline, T
           stream));
     }
   }
-  stitch_context.scratch_needs_clear = stitch_context.compact_workspace;
+  stitch_context.scratch_needs_clear = false;
 
   CudaMat<T_compute>& blended = *stitch_context.cudaFull0;
   const CudaStatusOr<bool> blended_to_canvas = detail3::blend_soft(stitch_context, canvas_manager, *canvas, stream);

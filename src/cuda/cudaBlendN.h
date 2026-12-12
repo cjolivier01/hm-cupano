@@ -27,7 +27,8 @@ struct CudaBatchLaplacianBlendContextN {
   // Destructive scratch mode: writable inputs must be refilled before every call.
   //
   // What it writes is the first image: the blend and the reconstruction run in place over that
-  // image and its pyramid. The other images and their pyramids are only read.
+  // image and its pyramid. The other images and their pyramids are only read, and the stitcher
+  // counts on that to leave their scratch uncleared between frames.
   const bool reuseInputs;
   // Where each image can be non-zero at full resolution, one entry per image.
   //

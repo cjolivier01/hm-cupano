@@ -461,7 +461,8 @@ void check_image_extents_change_nothing(bool compact) {
           CUDA_CHECK(cudaStreamSynchronize(stream));
           ASSERT_EQ(std::memcmp(reference.data(), restricted.data(), bytes), 0)
               << "channels=" << channels << " levels=" << levels << " frame=" << frame << " compact=" << compact;
-          // A compact workspace writes over its first image and no other.
+          // A compact workspace writes over its first image and no other; the stitchers skip the
+          // per-frame clear of the rest on the strength of that.
           for (int camera = 1; camera < N; ++camera) {
             std::vector<T> after(values);
             CUDA_CHECK(cudaMemcpy(after.data(), device[camera], bytes, cudaMemcpyDeviceToHost));

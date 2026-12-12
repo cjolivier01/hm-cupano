@@ -74,7 +74,7 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano3<T_pipeline, T
   // The fused remap below stores to every pixel of each camera's remap grid, so a buffer only has
   // to be cleared outside it. cudaFull0 doubles as the blend destination: a frame that blended
   // into it rewrote it end to end, and the next one has to clear it. The other two are only ever
-  // written by their own remap; see scratch_needs_clear.
+  // written by their own remap, in a compact workspace too; see scratch_needs_clear.
   const cv::Point output_origin =
       stitch_context.minimizes_blend ? stitch_context.blend_roi_canvas.tl() : cv::Point(0, 0);
   const std::array<CudaMat<T_compute>*, 3> full = {
@@ -88,7 +88,7 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano3<T_pipeline, T
       CUDA_RETURN_IF_ERROR(full[i]->clear_outside(footprint, stream));
     }
   }
-  stitch_context.scratch_needs_clear = stitch_context.compact_workspace;
+  stitch_context.scratch_needs_clear = false;
   CUDA_RETURN_IF_ERROR(launchFusedRemapToFullKernel3(
       inputImage0,
       inputImage1,

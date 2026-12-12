@@ -44,7 +44,7 @@ Low-level blend contexts expose `reuseInputs`. Their input images must be writab
 
 They also expose `imageExtents`, one rectangle per image, for a caller that knows an image is zero outside it on every call. The context then builds that image's Gaussian levels only inside the rectangle, halved level by level: a 2x2 block of zeros averages to the zero the level buffer was allocated with, so the result is bit-identical and the downsample skips the rest. The stitchers pass each camera's remap footprint, which on a four-camera rig is 40% of the canvas. Set the extents before the first blend; they default to the whole image.
 
-A compact context writes over its first image and nothing else: the blend and the reconstruction run in place over that image and its pyramid, and the other images and their pyramids are only read. So the first image's levels are built whole whatever its extent.
+A compact context writes over its first image and nothing else: the blend and the reconstruction run in place over that image and its pyramid, and the other images and their pyramids are only read. So the first image's levels are built whole whatever its extent, and the stitchers clear only that image's scratch between frames, outside its footprint. The other buffers keep the zeros their first clear left.
 
 ## Validation
 
