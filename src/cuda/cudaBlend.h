@@ -300,8 +300,12 @@ cudaError_t cudaBatchedLaplacianBlendWithContext(
  *
  * `cudaBatchedLaplacianBlendWithContext` fuses the Laplacian into the blend and never materializes
  * these pyramids, so they hold nothing meaningful after a normal call. Diagnostic dumps call this
- * first; the Laplacian is a pure function of the Gaussian pyramid the fused path still builds, so
- * the result is exactly what the unfused path used to leave behind.
+ * first. The Laplacian is a pure function of the Gaussian pyramid, which the fused path still
+ * builds, so every level reproduces what the unfused path used to leave behind — with one
+ * exception. A caller that passes the same buffer as `d_image1` and `d_output` has overwritten
+ * `context.d_gauss1[0]`, which aliases it, with the reconstructed result; `d_lap1[0]` and
+ * `d_blend[0]` are then rebuilt from that result rather than from image 1. `CudaStitchPano` does
+ * alias the two, so its dump carries the caveat at level 0 and nowhere else.
  *
  * Requires an initialized, non-`reuseInputs` context: with reused scratch the Laplacian buffers
  * alias the Gaussian pyramid and cannot hold both.

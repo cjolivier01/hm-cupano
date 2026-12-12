@@ -737,7 +737,7 @@ cudaError_t batched_remap_kernel_ex_offset_with_dest_map(
       dest_image_map);
 }
 
-template <typename T>
+template <typename T, typename T_out>
 cudaError_t batched_remap_hard_seam_kernel_n(
     const CudaSurface<T>* d_inputs,
     const unsigned short* const* d_mapX_ptrs,
@@ -746,7 +746,7 @@ cudaError_t batched_remap_hard_seam_kernel_n(
     const int2* d_sizes,
     int n_images,
     const unsigned char* dest_image_map,
-    CudaSurface<T> dest,
+    CudaSurface<T_out> dest,
     int batchSize,
     cudaStream_t) {
   if (!d_inputs || !d_mapX_ptrs || !d_mapY_ptrs || !d_offsets || !d_sizes || !dest_image_map || !dest.d_ptr) {
@@ -755,25 +755,87 @@ cudaError_t batched_remap_hard_seam_kernel_n(
 
   for (int y = 0; y < static_cast<int>(dest.height); ++y) {
     for (int x = 0; x < static_cast<int>(dest.width); ++x) {
+      // Every destination pixel is written, black where the owning image has no valid source.
+      // Callers do not pre-clear the canvas, so leaving one alone would keep stale content.
       const int idx = static_cast<int>(dest_image_map[y * static_cast<int>(dest.width) + x]);
-      if (idx < 0 || idx >= n_images) {
-        continue;
-      }
-      const int local_x = x - d_offsets[idx].x;
-      const int local_y = y - d_offsets[idx].y;
-      if (local_x < 0 || local_y < 0 || local_x >= d_sizes[idx].x || local_y >= d_sizes[idx].y) {
-        continue;
-      }
-
-      const unsigned short sx = d_mapX_ptrs[idx][local_y * d_sizes[idx].x + local_x];
-      const unsigned short sy = d_mapY_ptrs[idx][local_y * d_sizes[idx].x + local_x];
-      const CudaSurface<T>& src = d_inputs[idx];
-      if (sx >= src.width || sy >= src.height) {
-        continue;
+      bool mapped = false;
+      int srcX = 0;
+      int srcY = 0;
+      if (idx >= 0 && idx < n_images) {
+        const int local_x = x - d_offsets[idx].x;
+        const int local_y = y - d_offsets[idx].y;
+        if (local_x >= 0 && local_y >= 0 && local_x < d_sizes[idx].x && local_y < d_sizes[idx].y) {
+          const unsigned short sx = d_mapX_ptrs[idx][local_y * d_sizes[idx].x + local_x];
+          const unsigned short sy = d_mapY_ptrs[idx][local_y * d_sizes[idx].x + local_x];
+          const CudaSurface<T>& src = d_inputs[idx];
+          if (sx < src.width && sy < src.height) {
+            mapped = true;
+            srcX = static_cast<int>(sx);
+            srcY = static_cast<int>(sy);
+          }
+        }
       }
 
       for (int b = 0; b < batchSize; ++b) {
-        *surface_ptr_mut(dest, b, x, y) = *surface_ptr_const(src, b, static_cast<int>(sx), static_cast<int>(sy));
+        *surface_ptr_mut(dest, b, x, y) =
+            mapped ? pixel_cast<T_out>(*surface_ptr_const(d_inputs[idx], b, srcX, srcY)) : T_out{};
+      }
+    }
+  }
+
+  return cudaSuccess;
+}
+
+template <typename T, typename T_out>
+cudaError_t batched_remap_hard_seam_kernel_2(
+    const HardSeamSource<T>& image0,
+    const HardSeamSource<T>& image1,
+    T deflt,
+    const unsigned char* dest_image_map,
+    CudaSurface<T_out> dest,
+    int batchSize,
+    cudaStream_t) {
+  if (!image0.src.d_ptr || !image1.src.d_ptr || !image0.mapX || !image0.mapY || !image1.mapX || !image1.mapY ||
+      !dest_image_map || !dest.d_ptr) {
+    return cudaErrorInvalidDevicePointer;
+  }
+
+  const HardSeamSource<T>* const candidates[2] = {&image0, &image1};
+
+  for (int y = 0; y < static_cast<int>(dest.height); ++y) {
+    for (int x = 0; x < static_cast<int>(dest.width); ++x) {
+      // As with the N-image form: every destination pixel is written, `deflt` where the owning
+      // camera has no valid sample and where no camera owns the pixel at all.
+      const unsigned char label = dest_image_map[y * static_cast<int>(dest.width) + x];
+      const HardSeamSource<T>* source = nullptr;
+      for (const HardSeamSource<T>* candidate : candidates) {
+        if (candidate->label == label) {
+          source = candidate;
+          break;
+        }
+      }
+
+      bool mapped = false;
+      int srcX = 0;
+      int srcY = 0;
+      if (source) {
+        const int rx = x - source->offsetX;
+        const int ry = y - source->offsetY;
+        if (rx >= 0 && ry >= 0 && rx < source->remapW && ry < source->remapH) {
+          const int mapIdx = ry * source->remapW + rx;
+          const unsigned short sx = source->mapX[mapIdx];
+          const unsigned short sy = source->mapY[mapIdx];
+          if (sx < source->src.width && sy < source->src.height) {
+            mapped = true;
+            srcX = static_cast<int>(sx);
+            srcY = static_cast<int>(sy);
+          }
+        }
+      }
+
+      for (int b = 0; b < batchSize; ++b) {
+        *surface_ptr_mut(dest, b, x, y) =
+            mapped ? pixel_cast<T_out>(*surface_ptr_const(source->src, b, srcX, srcY)) : pixel_cast<T_out>(deflt);
       }
     }
   }
@@ -819,6 +881,14 @@ cudaError_t cudaBatchedLaplacianBlend(
     cudaStream_t stream) {
   CudaBatchLaplacianBlendContext<T> context(imageWidth, imageHeight, numLevels, batchSize);
   return cudaBatchedLaplacianBlendWithContext<T, F_T>(h_image1, h_image2, h_mask, h_output, context, channels, stream);
+}
+
+template <typename T, typename F_T>
+cudaError_t cudaMaterializeLaplacianPyramids(CudaBatchLaplacianBlendContext<T>&, int, cudaStream_t) {
+  // This backend blends at full resolution and never builds a pyramid, so every `d_gauss*`,
+  // `d_lap*` and `d_blend` pointer in the context is still null. There is nothing to rebuild
+  // the Laplacian levels from; report that rather than hand the caller a pyramid of nulls.
+  return cudaErrorNotSupported;
 }
 
 template <typename T, typename F_T>
@@ -1092,6 +1162,19 @@ CudaStatus launchFusedRemapHardSeam3(
     const CanvasManager3& canvas_manager,
     cudaStream_t stream) {
   const T_pipeline dflt{};
+
+  // The CUDA kernel this mirrors writes every canvas pixel, black where no camera owns it, so the
+  // caller no longer clears the canvas. The three per-camera remaps below only visit pixels inside
+  // their own remap grids, so clear here to keep that contract.
+  const CudaSurface<T_pipeline> canvas_surface = canvas.surface();
+  for (int b = 0; b < canvas.batch_size(); ++b) {
+    for (int y = 0; y < static_cast<int>(canvas_surface.height); ++y) {
+      for (int x = 0; x < static_cast<int>(canvas_surface.width); ++x) {
+        *surface_ptr_mut(canvas_surface, b, x, y) = T_pipeline{};
+      }
+    }
+  }
+
   const auto remap_one = [&](const CudaMat<T_pipeline>& input,
                              const CudaMat<uint16_t>& mx,
                              const CudaMat<uint16_t>& my,
@@ -1808,50 +1891,27 @@ template cudaError_t batched_remap_kernel_ex_offset_with_dest_map<uchar4, uchar4
     int,
     cudaStream_t);
 
-template cudaError_t batched_remap_hard_seam_kernel_n<uchar3>(
-    const CudaSurface<uchar3>*,
-    const unsigned short* const*,
-    const unsigned short* const*,
-    const int2*,
-    const int2*,
-    int,
-    const unsigned char*,
-    CudaSurface<uchar3>,
-    int,
-    cudaStream_t);
-template cudaError_t batched_remap_hard_seam_kernel_n<uchar4>(
-    const CudaSurface<uchar4>*,
-    const unsigned short* const*,
-    const unsigned short* const*,
-    const int2*,
-    const int2*,
-    int,
-    const unsigned char*,
-    CudaSurface<uchar4>,
-    int,
-    cudaStream_t);
-template cudaError_t batched_remap_hard_seam_kernel_n<float3>(
-    const CudaSurface<float3>*,
-    const unsigned short* const*,
-    const unsigned short* const*,
-    const int2*,
-    const int2*,
-    int,
-    const unsigned char*,
-    CudaSurface<float3>,
-    int,
-    cudaStream_t);
-template cudaError_t batched_remap_hard_seam_kernel_n<float4>(
-    const CudaSurface<float4>*,
-    const unsigned short* const*,
-    const unsigned short* const*,
-    const int2*,
-    const int2*,
-    int,
-    const unsigned char*,
-    CudaSurface<float4>,
-    int,
-    cudaStream_t);
+#define INSTANTIATE_BATCHED_REMAP_HARD_SEAM(T)                 \
+  template cudaError_t batched_remap_hard_seam_kernel_n<T, T>( \
+      const CudaSurface<T>*,                                   \
+      const unsigned short* const*,                            \
+      const unsigned short* const*,                            \
+      const int2*,                                             \
+      const int2*,                                             \
+      int,                                                     \
+      const unsigned char*,                                    \
+      CudaSurface<T>,                                          \
+      int,                                                     \
+      cudaStream_t);                                           \
+  template cudaError_t batched_remap_hard_seam_kernel_2<T, T>( \
+      const HardSeamSource<T>&, const HardSeamSource<T>&, T, const unsigned char*, CudaSurface<T>, int, cudaStream_t);
+
+INSTANTIATE_BATCHED_REMAP_HARD_SEAM(uchar3)
+INSTANTIATE_BATCHED_REMAP_HARD_SEAM(uchar4)
+INSTANTIATE_BATCHED_REMAP_HARD_SEAM(float3)
+INSTANTIATE_BATCHED_REMAP_HARD_SEAM(float4)
+
+#undef INSTANTIATE_BATCHED_REMAP_HARD_SEAM
 
 template cudaError_t cudaBatchedLaplacianBlend<float, float>(
     const float*,
@@ -1893,6 +1953,15 @@ template cudaError_t cudaBatchedLaplacianBlendWithContext<unsigned char, float>(
     int,
     cudaStream_t,
     bool);
+
+template cudaError_t cudaMaterializeLaplacianPyramids<float, float>(
+    CudaBatchLaplacianBlendContext<float>&,
+    int,
+    cudaStream_t);
+template cudaError_t cudaMaterializeLaplacianPyramids<unsigned char, float>(
+    CudaBatchLaplacianBlendContext<unsigned char>&,
+    int,
+    cudaStream_t);
 
 template cudaError_t cudaBatchedLaplacianBlend3<float, float>(
     const float*,

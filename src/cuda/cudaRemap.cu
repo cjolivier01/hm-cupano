@@ -644,6 +644,11 @@ INSTANTIATE_BATCHED_REMAP_HARD_SEAM_2(uchar4)
 INSTANTIATE_BATCHED_REMAP_HARD_SEAM_2(float3)
 INSTANTIATE_BATCHED_REMAP_HARD_SEAM_2(float4)
 INSTANTIATE_BATCHED_REMAP_HARD_SEAM_2(half4)
+// The two-camera hard seam used to run one batched_remap_kernel_ex_offset_with_dest_map per
+// camera, so every type that has an instantiation there needs one here too.
+INSTANTIATE_BATCHED_REMAP_HARD_SEAM_2(float1)
+INSTANTIATE_BATCHED_REMAP_HARD_SEAM_2(uchar1)
+INSTANTIATE_BATCHED_REMAP_HARD_SEAM_2(__half)
 
 #define INSTANTIATE_BATCHED_REMAP_HARD_SEAM_N(T)         \
   template cudaError_t batched_remap_hard_seam_kernel_n( \

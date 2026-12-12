@@ -921,8 +921,8 @@ __global__ void FusedBatchedLaplacianBlendReconstructKernel3(
 
 // The pyramid kernels take the channel count as a template parameter. The downsample and
 // Laplacian launches below already spelled the 3-vs-4 choice out by hand; this macro does the
-// same for the blend and reconstruction launches. Only 3 and 4 are supported, as before — every
-// entry point rejects anything else up front.
+// same for the blend and reconstruction launches. Only 3 and 4 are supported, as before — the
+// two pyramid entry points reject anything else up front, so the default arm is unreachable.
 #define DISPATCH_CHANNELS_3_4(channels_, LAUNCH_) \
   do {                                            \
     if ((channels_) == 3) {                       \
@@ -931,6 +931,24 @@ __global__ void FusedBatchedLaplacianBlendReconstructKernel3(
       LAUNCH_(4);                                 \
     }                                             \
   } while (0)
+
+// The single-pass alpha composite has no pyramid and has always accepted [1, 4]; it validates the
+// range itself, so the default arm here is unreachable too.
+#define DISPATCH_CHANNELS_1_4(channels_, LAUNCH_) \
+  switch (channels_) {                            \
+    case 1:                                       \
+      LAUNCH_(1);                                 \
+      break;                                      \
+    case 2:                                       \
+      LAUNCH_(2);                                 \
+      break;                                      \
+    case 3:                                       \
+      LAUNCH_(3);                                 \
+      break;                                      \
+    default:                                      \
+      LAUNCH_(4);                                 \
+      break;                                      \
+  }
 
 // =============================================================================
 // Templated Host Functions: Batched Laplacian Blending for THREE images
@@ -950,6 +968,10 @@ cudaError_t cudaBatchedLaplacianBlend3(
     int batchSize,
     cudaStream_t stream) {
   if (maxLevels < 1) {
+    return cudaErrorInvalidValue;
+  }
+  // The pyramid launches below are templated on 3 or 4 channels only.
+  if (channels < 3 || channels > 4) {
     return cudaErrorInvalidValue;
   }
 
@@ -1200,6 +1222,11 @@ cudaError_t cudaBatchedLaplacianBlendWithContext3(
     int channels,
     cudaStream_t stream,
     bool cacheMaskPyramid) {
+  // The pyramid launches below are templated on 3 or 4 channels only.
+  if (channels < 3 || channels > 4) {
+    return cudaErrorInvalidValue;
+  }
+
   CUDA_CHECK(context.completion.initialize());
   hm::gpu::CudaStreamFence::RecordOnExit record_completion(context.completion, stream);
 
@@ -1616,9 +1643,7 @@ cudaError_t cudaBatchedAlphaBlend3(
     cudaStream_t stream) {
   if (!d_image1 || !d_image2 || !d_image3 || !d_mask || !d_output)
     return cudaErrorInvalidValue;
-  // 3 and 4 only: that is all the pyramid kernels in this file have ever supported, since their
-  // 3-vs-4 launch dispatch predates this change.
-  if (imageWidth <= 0 || imageHeight <= 0 || batchSize <= 0 || channels < 3 || channels > 4)
+  if (imageWidth <= 0 || imageHeight <= 0 || batchSize <= 0 || channels < 1 || channels > 4)
     return cudaErrorInvalidValue;
 
   dim3 block(32, 4);
@@ -1626,7 +1651,7 @@ cudaError_t cudaBatchedAlphaBlend3(
 #define LAUNCH_ALPHA_BLEND3(C)                               \
   BatchedBlendKernel3<T, F_T, C><<<grid, block, 0, stream>>>( \
       d_image1, d_image2, d_image3, d_mask, d_output, imageWidth, imageHeight, batchSize)
-  DISPATCH_CHANNELS_3_4(channels, LAUNCH_ALPHA_BLEND3);
+  DISPATCH_CHANNELS_1_4(channels, LAUNCH_ALPHA_BLEND3);
 #undef LAUNCH_ALPHA_BLEND3
   CUDA_CHECK(cudaGetLastError());
   return cudaSuccess;
