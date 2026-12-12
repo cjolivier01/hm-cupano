@@ -443,6 +443,12 @@ cudaError_t cudaBatchedLaplacianBlendOptimized3(
 
   if (context.reuseInputs)
     return cudaErrorInvalidValue;
+  // The launches below dispatch `channels == 3 ? <3> : <4>`, so anything else runs the 4-channel
+  // kernels over buffers sized for the count the caller gave, reading and writing past every one
+  // of them including d_output. The same [3, 4] contract the other two three-image entry points
+  // enforce.
+  if (channels < 3 || channels > 4)
+    return cudaErrorInvalidValue;
   // Initialize context if needed
   if (!context.initialized) {
     int maxLevels = context.numLevels;
@@ -483,18 +489,26 @@ cudaError_t cudaBatchedLaplacianBlendOptimized3(
         CUDA_CHECK(cudaMallocAsync((void**)&context.d_gauss2[level], sizeImg, stream));
         CUDA_CHECK(cudaMallocAsync((void**)&context.d_gauss3[level], sizeImg, stream));
         CUDA_CHECK(cudaMallocAsync((void**)&context.d_reconstruct[level], sizeImg, stream));
-      } else {
-        // Level 0 uses input pointers
-        context.d_maskPyr[0] = const_cast<T*>(d_mask);
-        context.d_gauss1[0] = const_cast<T*>(d_image1);
-        context.d_gauss2[0] = const_cast<T*>(d_image2);
-        context.d_gauss3[0] = const_cast<T*>(d_image3);
-        context.d_reconstruct[0] = d_output;
       }
     }
 
     context.initialized = true;
   }
+
+  // Level 0 is the caller's own memory, so bind it every call rather than only on the first one,
+  // the way cudaBatchedLaplacianBlendWithContextN() does. Binding it once was wrong twice over:
+  // a context the reference blender initialized kept that call's pointers, so this one read the
+  // previous call's images and wrote the previous call's output; and with numLevels == 1 the
+  // reconstruct loop does not run, leaving the memcpy to d_reconstruct[0] as the only write to
+  // the output, which then landed on the first call's buffer forever. On a fresh context, and on
+  // any repeat call that passes the same pointers, this assigns the values that were already
+  // there. (The reference blender, cudaBatchedLaplacianBlendWithContext3(), takes the other
+  // route and asserts the pointers have not changed.)
+  context.d_maskPyr[0] = const_cast<T*>(d_mask);
+  context.d_gauss1[0] = const_cast<T*>(d_image1);
+  context.d_gauss2[0] = const_cast<T*>(d_image2);
+  context.d_gauss3[0] = const_cast<T*>(d_image3);
+  context.d_reconstruct[0] = d_output;
 
   // The Laplacian pyramids and the finer blended levels are allocated here rather than in the
   // block above, because `initialized` no longer implies they exist. The reference blender,

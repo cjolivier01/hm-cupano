@@ -698,7 +698,9 @@ TEST(CudaBlend3SmallTest, RejectsUnsupportedChannelCounts) {
   constexpr int w = 8, h = 6, batch = 1, levels = 2, channels = 4;
   const size_t values = static_cast<size_t>(w) * h * batch * channels;
   // Opaque alpha, so the diagnostic build's PRINT_STRANGE_ALPHAS has nothing to say about this.
-  std::vector<float> host(values, 1.0f), host_mask(static_cast<size_t>(w) * h, 0.5f), host_out(values, 0.0f);
+  // The three-image API takes a 3-channel seam mask laid out [H x W x 3], not a single-channel
+  // one; sizing this w * h reads 2/3 of it out of bounds on both the device and the host side.
+  std::vector<float> host(values, 1.0f), host_mask(static_cast<size_t>(w) * h * 3, 1.0f / 3.0f), host_out(values, 0.0f);
   for (size_t i = channels - 1; i < values; i += channels)
     host[i] = 255.0f;
   float *d_image = nullptr, *d_mask = nullptr, *d_out = nullptr;
@@ -715,6 +717,12 @@ TEST(CudaBlend3SmallTest, RejectsUnsupportedChannelCounts) {
     EXPECT_EQ(
         (cudaBatchedLaplacianBlendWithContext3<float, float>(
             d_image, d_image, d_image, d_mask, d_out, context, bad, stream, false)),
+        cudaErrorInvalidValue)
+        << "channels=" << bad;
+    CudaBatchLaplacianBlendContext3<float> optimized_context(w, h, levels, batch);
+    EXPECT_EQ(
+        (cudaBatchedLaplacianBlendOptimized3<float, float>(
+            d_image, d_image, d_image, d_mask, d_out, optimized_context, bad, stream)),
         cudaErrorInvalidValue)
         << "channels=" << bad;
     EXPECT_EQ(
@@ -753,10 +761,92 @@ TEST(CudaBlend3SmallTest, RejectsUnsupportedChannelCounts) {
           batch,
           stream)),
       cudaSuccess);
+  CudaBatchLaplacianBlendContext3<float> optimized_context(w, h, levels, batch);
+  EXPECT_EQ(
+      (cudaBatchedLaplacianBlendOptimized3<float, float>(
+          d_image, d_image, d_image, d_mask, d_out, optimized_context, channels, stream)),
+      cudaSuccess);
   CUDA_CHECK(cudaStreamSynchronize(stream));
 
   CUDA_CHECK(cudaFree(d_image));
   CUDA_CHECK(cudaFree(d_mask));
   CUDA_CHECK(cudaFree(d_out));
+  CUDA_CHECK(cudaStreamDestroy(stream));
+}
+
+// cudaBatchedLaplacianBlendOptimized3() binds level 0 - the caller's images, mask and output - on
+// every call. It used to bind them only when it was the call that initialized the context, which
+// left two ways to get a successful call that ignores its own arguments.
+TEST(CudaBlend3SmallTest, OptimizedBlenderBindsLevelZeroOnEveryCall) {
+  constexpr int w = 9, h = 7, batch = 1, channels = 4;
+  const size_t values = static_cast<size_t>(w) * h * batch * channels;
+  const size_t mask_values = static_cast<size_t>(w) * h * 3;
+
+  auto make = [&](float base) {
+    std::vector<float> v(values);
+    for (size_t i = 0; i < values; ++i)
+      v[i] = (i % channels == channels - 1) ? 255.0f : base + static_cast<float>(i % 23);
+    return v;
+  };
+  const std::vector<float> host_a = make(1.0f), host_b = make(97.0f);
+  const std::vector<float> host_mask(mask_values, 1.0f / 3.0f);
+
+  cudaStream_t stream;
+  CUDA_CHECK(cudaStreamCreate(&stream));
+  float *d_a = nullptr, *d_b = nullptr, *d_mask = nullptr, *d_out = nullptr, *d_ref = nullptr;
+  CUDA_CHECK(cudaMalloc(&d_a, values * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&d_b, values * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&d_mask, mask_values * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&d_out, values * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&d_ref, values * sizeof(float)));
+  CUDA_CHECK(cudaMemcpy(d_a, host_a.data(), values * sizeof(float), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(d_b, host_b.data(), values * sizeof(float), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(d_mask, host_mask.data(), mask_values * sizeof(float), cudaMemcpyHostToDevice));
+
+  // Not CUDA_CHECK: it expands to a bare `return`, which cannot deduce this lambda's type.
+  auto download = [&](const float* d) {
+    std::vector<float> v(values);
+    EXPECT_EQ(cudaMemcpy(v.data(), d, values * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+    return v;
+  };
+
+  // Two levels, so the reconstruct loop runs and the level-0 reconstruct writes d_out directly:
+  // this isolates the stale input bindings. The reference blender initializes the context with
+  // image A, then the optimized blender runs on the same context with image B.
+  {
+    CudaBatchLaplacianBlendContext3<float> fresh(w, h, 2, batch);
+    CUDA_CHECK(
+        (cudaBatchedLaplacianBlendOptimized3<float, float>(d_b, d_b, d_b, d_mask, d_ref, fresh, channels, stream)));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+  }
+  {
+    CudaBatchLaplacianBlendContext3<float> shared(w, h, 2, batch);
+    CUDA_CHECK((cudaBatchedLaplacianBlendWithContext3<float, float>(
+        d_a, d_a, d_a, d_mask, d_out, shared, channels, stream, false)));
+    CUDA_CHECK(
+        (cudaBatchedLaplacianBlendOptimized3<float, float>(d_b, d_b, d_b, d_mask, d_out, shared, channels, stream)));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+  }
+  EXPECT_EQ(download(d_out), download(d_ref)) << "optimized blend on a shared context ignored its own images";
+
+  // One level: the reconstruct loop does not run, so the memcpy to d_reconstruct[0] is the only
+  // write to the output. A second call on the same context has to land on the second output.
+  CUDA_CHECK(cudaMemset(d_out, 0, values * sizeof(float)));
+  {
+    CudaBatchLaplacianBlendContext3<float> shared(w, h, 1, batch);
+    CUDA_CHECK(
+        (cudaBatchedLaplacianBlendOptimized3<float, float>(d_a, d_a, d_a, d_mask, d_ref, shared, channels, stream)));
+    CUDA_CHECK(
+        (cudaBatchedLaplacianBlendOptimized3<float, float>(d_b, d_b, d_b, d_mask, d_out, shared, channels, stream)));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+  }
+  const std::vector<float> single_level = download(d_out);
+  EXPECT_NE(single_level, std::vector<float>(values, 0.0f)) << "second single-level call never wrote its output";
+
+  CUDA_CHECK(cudaFree(d_a));
+  CUDA_CHECK(cudaFree(d_b));
+  CUDA_CHECK(cudaFree(d_mask));
+  CUDA_CHECK(cudaFree(d_out));
+  CUDA_CHECK(cudaFree(d_ref));
   CUDA_CHECK(cudaStreamDestroy(stream));
 }
