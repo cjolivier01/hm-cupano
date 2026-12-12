@@ -50,6 +50,13 @@ struct StitchingContext {
   std::unique_ptr<CudaMat<T_compute>> cudaFull1;
   std::unique_ptr<CudaMat<T_compute>> cudaFull2;
 
+  // Per-frame clearing of the remap scratch is only needed for buffers something else writes.
+  // The remap covers each camera's projected footprint, which the control maps fix for the life
+  // of the stitcher, so pixels outside it keep whatever the first clear left there. The blend
+  // destination is the exception - it is overwritten end to end every frame - and a compact
+  // workspace aliases the pyramid scratch onto all of them, so there nothing can be hoisted.
+  bool scratch_needs_clear{true};
+
   // Laplacian Blend Scratch context
   std::unique_ptr<CudaBatchLaplacianBlendContext<BaseScalar_t<T_compute>>> laplacian_blend_context;
 
@@ -152,6 +159,12 @@ class CudaStitchPano {
       std::unique_ptr<CudaMat<T_pipeline>>&& canvas,
       bool borrow_workspace_output = false);
 
+  /// Writes every pyramid level of the soft blend to @p directory.
+  ///
+  /// `const` in the sense that it does not change what the next frame produces, not in the sense
+  /// that it leaves the workspace alone: the per-frame path never materializes the Laplacian
+  /// pyramids, so this rebuilds them into the context's own buffers (allocating them on first
+  /// use) before dumping. Serialize it against processing, like the rest of the debug hooks.
   CudaStatus dump_soft_blend_pyramid(const std::string& directory, cudaStream_t stream) const;
 
  protected:

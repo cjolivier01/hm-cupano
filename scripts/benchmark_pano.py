@@ -204,8 +204,12 @@ def prepare_benchmark_directory(
 
     canvas_width = width + (config.num_images - 1) * stride
     if config.layout == "2x":
+        # ControlMasks::load inverts a grayscale seam: the darkest value becomes label 1 (image 1,
+        # placed at x=0) and the brightest becomes label 0 (image 2, placed at x=stride). Writing
+        # 255 on the left would therefore hand the left edge of the canvas to the camera that does
+        # not cover it, leaving two thirds of the panorama black and disabling minimize_blend.
         seam = np.zeros((height, canvas_width), dtype=np.uint8)
-        seam[:, : stride + overlap // 2] = 255
+        seam[:, stride + overlap // 2 :] = 255
         cv2.imwrite(str(base_directory / "seam_file.png"), seam)
         return base_directory
 
@@ -302,6 +306,7 @@ def benchmark_python(
                 num_levels=levels,
                 control_masks=masks,
                 quiet=True,
+                minimize_blend=False,  # match the C++ side; see benchmark_cpp
                 backend="triton",
                 enable_cuda_graphs=enable_cuda_graphs,
             )
@@ -315,6 +320,7 @@ def benchmark_python(
                 num_levels=levels,
                 control_masks=masks,
                 quiet=True,
+                minimize_blend=False,  # match the C++ side; see benchmark_cpp
                 backend="triton",
                 enable_cuda_graphs=enable_cuda_graphs,
             )
@@ -377,6 +383,11 @@ def benchmark_cpp(
         f"--directory={directory}",
         f"--levels={levels}",
         "--batch-size=1",
+        # Both engines default this on, which makes a soft-blend frame mostly a full-canvas
+        # hard-seam baseline with the blend confined to a band around the seam. That hides the
+        # blend path being measured: at 2048x1024 with one level, the baseline remap is ~64% of
+        # the frame and the blend kernel ~14%. Benchmark the full-canvas blend instead.
+        "--minimize=0",
     ]
     if config.binary_kind == "n":
         command.append(f"--num-images={config.num_images}")

@@ -105,11 +105,50 @@ cudaError_t batched_remap_kernel_ex_offset_with_dest_map(
     cudaStream_t stream);
 
 /**
+ * @brief One camera's contribution to a fused hard-seam remap.
+ *
+ * `label` is the value this camera owns in the destination seam map; `offsetX`/`offsetY` place its
+ * remap grid on the destination canvas, and `remapW`/`remapH` are that grid's dimensions.
+ */
+template <typename T>
+struct HardSeamSource {
+  CudaSurface<T> src;
+  const unsigned short* mapX;
+  const unsigned short* mapY;
+  int offsetX;
+  int offsetY;
+  int remapW;
+  int remapH;
+  unsigned char label;
+};
+
+/**
+ * @brief Fused hard-seam remap for two images.
+ *
+ * One launch over the whole destination instead of one per camera over that camera's remap grid,
+ * which is both fewer destination pixels in total and a single pass. Every destination pixel is
+ * written: `deflt` where the owning camera's sample is unmapped or out of range, and where no
+ * camera owns the pixel at all. Callers must not pre-clear the destination and must not assume it
+ * is preserved anywhere. The per-camera launches this replaces left unowned pixels to a separate
+ * clear, so a caller that wants those black must pass a zero `deflt`.
+ */
+template <typename T, typename T_out = T>
+cudaError_t batched_remap_hard_seam_kernel_2(
+    const HardSeamSource<T>& image0,
+    const HardSeamSource<T>& image1,
+    T deflt,
+    const unsigned char* dest_image_map,
+    CudaSurface<T_out> dest,
+    int batchSize,
+    cudaStream_t stream);
+
+/**
  * @brief Fused hard-seam remap for N images.
  *
  * For each output pixel, selects the contributing image from `dest_image_map`, then applies that image's
- * remap to sample from the corresponding input surface. Pixels with unmapped/invalid coordinates are
- * left unchanged, so callers typically `cudaMemsetAsync()` the destination to 0 before invoking.
+ * remap to sample from the corresponding input surface. Every destination pixel is written, black
+ * where the owning image has no valid source, so callers must not pre-clear the destination and
+ * must not assume it is preserved anywhere.
  *
  * All pointer arrays (`d_inputs`, `d_mapX_ptrs`, `d_mapY_ptrs`, `d_offsets`, `d_sizes`) must live in
  * device memory and have length `n_images`.

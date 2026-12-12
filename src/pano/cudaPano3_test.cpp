@@ -1333,3 +1333,103 @@ TEST(CudaPano3AlphaTest, CompactManagedOutputWorks) {
   ASSERT_EQ(a.total() * a.elemSize(), b.total() * b.elemSize());
   EXPECT_EQ(std::memcmp(a.data, b.data, a.total() * a.elemSize()), 0);
 }
+
+// `fused` is a per-call argument, and the two soft-seam remap routes write different pixel sets:
+// FusedRemapToFullKernel3 leaves a pixel with no valid source alone, the reference route fills it
+// with a default.
+// The per-frame clear of cudaFull1/cudaFull2 is hoisted to the first frame, which is only sound
+// while the written footprint stays the same, so a route change has to clear again. Alternate the
+// routes on one stitcher and require each frame to match a stitcher that only ever used that
+// route. The unmapped hole is what makes the two footprints differ at all.
+TEST(CudaStitchPano3_Workspace, AlternatingRemapRoutesMatchDedicatedStitchers) {
+  constexpr int W = 256;
+  constexpr int H = 128;
+  constexpr int LEVELS = 3;
+  constexpr uint16_t UNMAPPED = 65535;
+  const std::array<cv::Size, 3> sizes = {cv::Size(W, H), cv::Size(W, H), cv::Size(W, H)};
+  const std::array<cv::Point, 3> positions = {cv::Point(0, 0), cv::Point(0, 0), cv::Point(0, 0)};
+
+  cv::Mat seam(H, W, CV_8U, cv::Scalar(0));
+  seam.colRange(W / 3, 2 * W / 3).setTo(1);
+  seam.colRange(2 * W / 3, W).setTo(2);
+  ControlMasks3 masks = make_masks3(sizes, positions, seam);
+  const cv::Rect hole(W / 2 - 8, H / 2 - 8, 16, 16);
+  masks.img1_col(hole).setTo(UNMAPPED);
+  masks.img1_row(hole).setTo(UNMAPPED);
+  // An unmapped sample is not enough on its own: the reference route writes transparent black
+  // there, which is what the clear left anyway. A sample that is merely out of range gets opaque
+  // black instead, and that is the value the fused route would inherit.
+  const cv::Rect out_of_range(W / 2 + 16, H / 2 - 8, 16, 16);
+  masks.img1_col(out_of_range).setTo(static_cast<uint16_t>(W + 1000));
+  masks.img1_row(out_of_range).setTo(static_cast<uint16_t>(H + 1000));
+
+  const std::array<cv::Mat, 3> host_inputs = {
+      make_pattern_image(W, H, 0), make_pattern_image(W, H, 1), make_pattern_image(W, H, 2)};
+  const cv::Mat only_legacy = run_pano3(masks, host_inputs, LEVELS, /*minimize_blend=*/false, /*fused=*/false);
+  const cv::Mat only_fused = run_pano3(masks, host_inputs, LEVELS, /*minimize_blend=*/false, /*fused=*/true);
+  ASSERT_FALSE(only_legacy.empty());
+  ASSERT_FALSE(only_fused.empty());
+
+  std::array<std::unique_ptr<hm::CudaMat<float4>>, 3> inputs = {
+      std::make_unique<hm::CudaMat<float4>>(host_inputs[0]),
+      std::make_unique<hm::CudaMat<float4>>(host_inputs[1]),
+      std::make_unique<hm::CudaMat<float4>>(host_inputs[2])};
+  hm::pano::cuda::CudaStitchPano3<float4, float4> pano(
+      /*batch_size=*/1, LEVELS, masks, /*quiet=*/true, /*max_output_width=*/0, /*minimize_blend=*/false);
+  ASSERT_TRUE(pano.status().ok()) << pano.status().message();
+
+  for (const bool fused : {false, true, false, true}) {
+    SCOPED_TRACE(fused ? "fused" : "legacy");
+    cv::Mat stale_canvas(pano.canvas_height(), pano.canvas_width(), CV_32FC4, cv::Scalar(7, 11, 13, 17));
+    auto canvas = std::make_unique<hm::CudaMat<float4>>(stale_canvas);
+    auto result = pano.process(*inputs[0], *inputs[1], *inputs[2], /*stream=*/0, std::move(canvas), fused);
+    ASSERT_TRUE(result.ok()) << result.status().message();
+    CUDA_CHECK(cudaDeviceSynchronize());
+    expect_mats_near(fused ? only_fused : only_legacy, result.ConsumeValueOrDie()->download());
+  }
+}
+
+// Counterpart to CudaPanoHardSeamTest.UnmappedSamplesComeOutBlackWithoutACanvasClear and its
+// N-camera twin. The three-camera hard seam lost the same full-canvas memset on the fused route,
+// so FusedRemapHardSeam3 owes black to a pixel it cannot source. Every other seam in this file is
+// a total partition with resolvable remap tables, so a kernel that handed that pixel back whatever
+// the canvas arrived with would still pass. Punch an unmapped hole to make the case exist, and run
+// it on both routes: the reference route gets its black from a memset, the fused one from the
+// store itself, and both owe the same answer.
+TEST(CudaStitchPano3_HardSeam, UnmappedSamplesComeOutBlackWithoutACanvasClear) {
+  constexpr int W = 192;
+  constexpr int H = 64;
+  constexpr uint16_t kUnmapped = 65535;
+  const std::array<cv::Size, 3> sizes = {cv::Size(W, H), cv::Size(W, H), cv::Size(W, H)};
+  const std::array<cv::Point, 3> positions = {cv::Point(0, 0), cv::Point(0, 0), cv::Point(0, 0)};
+
+  cv::Mat seam(H, W, CV_8U, cv::Scalar(0));
+  seam.colRange(W / 3, 2 * W / 3).setTo(1);
+  seam.colRange(2 * W / 3, W).setTo(2);
+  ControlMasks3 masks = make_masks3(sizes, positions, seam);
+  // Inside label 1's half-open span, so image 1 owns these pixels and no other camera can cover
+  // for it.
+  const cv::Rect hole(W / 3 + 8, 8, 16, 16);
+  masks.img1_col(hole).setTo(kUnmapped);
+  masks.img1_row(hole).setTo(kUnmapped);
+
+  const std::array<cv::Mat, 3> host_inputs = {
+      make_pattern_image(W, H, 0), make_pattern_image(W, H, 1), make_pattern_image(W, H, 2)};
+
+  for (const bool fused : {false, true}) {
+    SCOPED_TRACE(fused ? "fused" : "reference");
+    const cv::Mat out = run_pano3(masks, host_inputs, /*num_levels=*/0, /*minimize_blend=*/false, fused);
+    ASSERT_FALSE(out.empty());
+    ASSERT_EQ(out.type(), CV_32FC4);
+    ASSERT_EQ(out.cols, W);
+
+    for (int y = hole.y; y < hole.y + hole.height; ++y) {
+      for (int x = hole.x; x < hole.x + hole.width; ++x) {
+        const cv::Vec4f pixel = out.at<cv::Vec4f>(y, x);
+        ASSERT_EQ(pixel, cv::Vec4f(0.0f, 0.0f, 0.0f, 0.0f)) << "unmapped pixel kept at (" << x << "," << y << ")";
+      }
+    }
+    // And the rest of the canvas is real content, not the poison run_pano3 seeded it with.
+    EXPECT_NE(out.at<cv::Vec4f>(hole.y, hole.x + hole.width + 1), cv::Vec4f(0.0f, 0.0f, 0.0f, 0.0f));
+  }
+}

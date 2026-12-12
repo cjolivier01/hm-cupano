@@ -19,6 +19,20 @@ reported local storage remains zero and its diagnostic stack remains 8 bytes.
 This removes the register limit on theoretical occupancy for that kernel; it
 does not guarantee 100% achieved occupancy or whole-program SM activity.
 
+The bound is on `BatchedReconstructKernel{,1,N}`. A standard workspace no
+longer launches the first two, and nothing launches `BatchedReconstructKernelN`
+at all - the N-camera path reconstructs with `BatchedReconstructKernel1` over
+its single blended pyramid. The standard workspace reconstructs inside
+`FusedBatchedLaplacianBlendReconstructKernel{,3,N}` instead, and compact
+workspaces keep the two-pass route. The fused kernels carry no bound. They also
+compute the Laplacian and the blend, so they need more registers - with CUDA
+13.2 at `sm_120`, worst instantiation, 49 for two cameras against 38, 56 for
+three against 38, and 53 for N against 34 - and the twelve-block budget is 42.
+Forcing the bound on the two-camera kernel does bring it to 40, but at
+`<float, float, 4>` its stack frame goes from 8 bytes to 32 and it spills 16
+bytes each way, which it does not without the bound. Measuring that trade needs
+an SM 12.0 part.
+
 In hstream's `gse-16a` Program path, the 14,468-by-4,190 panorama already supplies
 ample blocks without temporal batching. Matching native Blackwell builds gave:
 

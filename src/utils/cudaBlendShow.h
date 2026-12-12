@@ -17,18 +17,6 @@
 #include <opencv2/imgproc.hpp>
 
 namespace {
-/**
- * @brief Context structure for batched Laplacian blending on images.
- *
- * This templated structure stores the parameters and device pointers required for
- * batched Laplacian blending. It maintains device memory for Gaussian and Laplacian
- * pyramid levels, as well as for intermediate blend and reconstruction results.
- *
- * Note that the level-0 device pointers (for the original full-resolution images and mask)
- * are expected to be managed externally (by the caller) and are not freed in the destructor.
- *
- * @tparam T The data type for the images (e.g. float, unsigned char, __half, __nv_bfloat16).
- */
 // Helper to determine an OpenCV type from the pixel type T and number of channels.
 // (This version works for uchar (8-bit) or float pixel data.)
 template <typename T>
@@ -176,6 +164,24 @@ inline void CudaBatchLaplacianBlendContext<T>::displayPyramids(int channels, flo
     return;
   }
 
+  // The per-frame path fuses the Laplacian into the blend and the blend into the reconstruction,
+  // so it neither allocates nor writes d_lap1/d_lap2 or the finer d_blend levels. Rebuild them
+  // from the Gaussian pyramid, the same way dump_soft_blend_pyramid() does, or there is nothing
+  // to show. The const_cast is what this costs: the display is a debug hook, it has always had
+  // to be serialized against processing, and the buffers it fills belong to the context either
+  // way. Note d_lap1[0] and d_blend[0] reflect the reconstruction when the caller aliased the
+  // blend output onto image 1; see cudaMaterializeLaplacianPyramids().
+  const cudaError_t materialized = cudaMaterializeLaplacianPyramids<T>(
+      const_cast<CudaBatchLaplacianBlendContext<T>&>(*this), channels, /*stream=*/nullptr);
+  if (materialized != cudaSuccess) {
+    printf("Could not rebuild the Laplacian pyramids: %s\n", cudaGetErrorString(materialized));
+    return;
+  }
+  if (cudaStreamSynchronize(nullptr) != cudaSuccess) {
+    printf("Could not synchronize before displaying the pyramids.\n");
+    return;
+  }
+
   // Display different pyramids. (Adjust which ones you want to show.)
   displayPyramid("Gaussian 1", d_gauss1, widths, heights, channels, scale);
   // displayPyramid("Gaussian 2", d_gauss2, widths, heights, channels, scale);
@@ -206,11 +212,13 @@ inline void CudaBatchLaplacianBlendContext3<T>::displayPyramids(int channels, fl
   // Display different pyramids. (Adjust which ones you want to show.)
   displayPyramid("Gaussian 1", d_gauss1, widths, heights, channels, scale);
   displayPyramid("Gaussian 2", d_gauss2, widths, heights, channels, scale);
-  displayPyramid("Gaussian 3", d_gauss3, widths, heights, channels, scale);
+  displayPyramid("Gaussian 3", d_gauss3, widths, heights, channels, scale, -1, wait);
   // displayPyramid("Mask Pyramid", d_maskPyr, widths, heights, 1, scale); // assuming mask is single channel
-  displayPyramid("Laplacian 1", d_lap1, widths, heights, channels, scale);
-  displayPyramid("Laplacian 2", d_lap2, widths, heights, channels, scale);
-  displayPyramid("Laplacian 3", d_lap3, widths, heights, channels, scale, -1, wait);
-  // displayPyramid("Blended Pyramid", d_blend, widths, heights, channels, scale);
+  //
+  // No Laplacian panes: the three-image path fuses the Laplacian into the blend, so d_lap1/2/3
+  // are neither allocated nor written outside a compact workspace. There is no three-image
+  // counterpart to cudaMaterializeLaplacianPyramids() to rebuild them with, because nothing
+  // else needs one - CudaStitchPano3 has no pyramid dump.
+  printf("Laplacian pyramids are not materialized by the fused three-image blend.\n");
   // Optionally, you could also display the reconstructed images from d_resonstruct if desired.
 }

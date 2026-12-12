@@ -443,6 +443,12 @@ cudaError_t cudaBatchedLaplacianBlendOptimized3(
 
   if (context.reuseInputs)
     return cudaErrorInvalidValue;
+  // The launches below dispatch `channels == 3 ? <3> : <4>`, so anything else runs the 4-channel
+  // kernels over buffers sized for the count the caller gave, reading and writing past every one
+  // of them including d_output. The same [3, 4] contract the other two three-image entry points
+  // enforce.
+  if (channels < 3 || channels > 4)
+    return cudaErrorInvalidValue;
   // Initialize context if needed
   if (!context.initialized) {
     int maxLevels = context.numLevels;
@@ -477,29 +483,62 @@ cudaError_t cudaBatchedLaplacianBlendOptimized3(
       size_t sizeImg = static_cast<size_t>(w) * h * channels * context.batchSize * sizeof(T);
       size_t sizeMask = static_cast<size_t>(w) * h * 3 * sizeof(T);
 
-      // Allocate Laplacian and blend buffers
-      CUDA_CHECK(cudaMallocAsync((void**)&context.d_lap1[level], sizeImg, stream));
-      CUDA_CHECK(cudaMallocAsync((void**)&context.d_lap2[level], sizeImg, stream));
-      CUDA_CHECK(cudaMallocAsync((void**)&context.d_lap3[level], sizeImg, stream));
-      CUDA_CHECK(cudaMallocAsync((void**)&context.d_blend[level], sizeImg, stream));
-
       if (level > 0) {
         CUDA_CHECK(cudaMallocAsync((void**)&context.d_maskPyr[level], sizeMask, stream));
         CUDA_CHECK(cudaMallocAsync((void**)&context.d_gauss1[level], sizeImg, stream));
         CUDA_CHECK(cudaMallocAsync((void**)&context.d_gauss2[level], sizeImg, stream));
         CUDA_CHECK(cudaMallocAsync((void**)&context.d_gauss3[level], sizeImg, stream));
         CUDA_CHECK(cudaMallocAsync((void**)&context.d_reconstruct[level], sizeImg, stream));
-      } else {
-        // Level 0 uses input pointers
-        context.d_maskPyr[0] = const_cast<T*>(d_mask);
-        context.d_gauss1[0] = const_cast<T*>(d_image1);
-        context.d_gauss2[0] = const_cast<T*>(d_image2);
-        context.d_gauss3[0] = const_cast<T*>(d_image3);
-        context.d_reconstruct[0] = d_output;
       }
     }
 
     context.initialized = true;
+  }
+
+  // Level 0 is the caller's own memory, so bind it every call rather than only on the first one,
+  // the way cudaBatchedLaplacianBlendWithContextN() does. Binding it once was wrong twice over:
+  // a context the reference blender initialized kept that call's pointers, so this one read the
+  // previous call's images and wrote the previous call's output; and with numLevels == 1 the
+  // reconstruct loop does not run, leaving the memcpy to d_reconstruct[0] as the only write to
+  // the output, which then landed on the first call's buffer forever. On a fresh context, and on
+  // any repeat call that passes the same pointers, this assigns the values that were already
+  // there. (The reference blender, cudaBatchedLaplacianBlendWithContext3(), takes the other
+  // route and asserts the pointers have not changed.)
+  //
+  // That split leaves the reverse order unfixed: once this has rebound level 0, a later
+  // reference call on the same context builds from these images rather than its own, because it
+  // never re-reads its arguments. With asserts on it aborts there, which is how a test build
+  // sees it. Closing that properly means giving the reference blenders the same rebind, which
+  // also means moving their mask-pyramid cache check ahead of it the way
+  // cudaBatchedLaplacianBlendWithContextN() does - a change to the two hot paths, not worth
+  // folding into this one.
+  context.d_maskPyr[0] = const_cast<T*>(d_mask);
+  context.d_gauss1[0] = const_cast<T*>(d_image1);
+  context.d_gauss2[0] = const_cast<T*>(d_image2);
+  context.d_gauss3[0] = const_cast<T*>(d_image3);
+  context.d_reconstruct[0] = d_output;
+
+  // The Laplacian pyramids and the finer blended levels are allocated here rather than in the
+  // block above, because `initialized` no longer implies they exist. The reference blender,
+  // cudaBatchedLaplacianBlendWithContext3(), sets that flag too, and in a standard workspace it
+  // produces those values in registers and allocates only d_blend[numLevels - 1]. This path still
+  // materializes them, so take whatever the other blender left unallocated. The level dimensions
+  // are already set either way, and `if (*buffer)` keeps repeat calls free.
+  //
+  // This counts what it allocates, unlike the block above. On a context the reference blender
+  // initialized, allocation_size arrives accurate and these buffers are a real addition to it;
+  // leaving them out would understate it by most of three pyramids. The block above is only
+  // reached on a context nothing else touched, where the field was already being left at zero.
+  for (int level = 0; level < context.numLevels; level++) {
+    const size_t sizeImg =
+        static_cast<size_t>(context.widths[level]) * context.heights[level] * channels * context.batchSize * sizeof(T);
+    for (T** buffer :
+         {&context.d_lap1[level], &context.d_lap2[level], &context.d_lap3[level], &context.d_blend[level]}) {
+      if (*buffer)
+        continue;
+      CUDA_CHECK(cudaMallocAsync(reinterpret_cast<void**>(buffer), sizeImg, stream));
+      context.allocation_size += sizeImg;
+    }
   }
 
   // Configure kernel launch parameters

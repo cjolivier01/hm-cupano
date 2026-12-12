@@ -33,6 +33,16 @@ namespace {
 
 constexpr float kTol = 1e-4f;
 
+// cudaMalloc hands back zeroed pages often enough that a canvas nothing wrote looks exactly like
+// one the hard seam blacked out. The remap kernels owe every destination pixel a store now that
+// the full-canvas memset is gone, so start from a value that is not black.
+template <typename T>
+std::unique_ptr<CudaMat<T>> make_stale_canvas(int width, int height) {
+  auto canvas = std::make_unique<CudaMat<T>>(1, width, height);
+  EXPECT_EQ(cudaMemset(canvas->data(), 0x5a, canvas->size()), cudaSuccess);
+  return canvas;
+}
+
 cv::Mat make_identity_map_x(int w, int h) {
   cv::Mat mx(h, w, CV_16U);
   for (int y = 0; y < h; ++y) {
@@ -187,7 +197,7 @@ cv::Mat run_pano(
     return {};
   }
 
-  auto canvas = std::make_unique<CudaMat<float4>>(/*batch_size=*/1, pano.canvas_width(), pano.canvas_height());
+  auto canvas = make_stale_canvas<float4>(pano.canvas_width(), pano.canvas_height());
   auto out_or = pano.process(inputs, /*stream=*/0, std::move(canvas));
   if (!out_or.ok()) {
     ADD_FAILURE() << out_or.status().message();
@@ -850,4 +860,92 @@ TEST(CudaPanoNAlphaTest, RejectsOutOfRangeFeather) {
   const ControlMasksN masks = make_strip_masks(w, h, n, 32);
   hm::pano::cuda::CudaStitchPanoN<float4, float4> pano(1, BlendSettings::Alpha(-0.5f), masks, false, true);
   EXPECT_FALSE(pano.status().ok());
+}
+
+// Counterpart to CudaPanoHardSeamTest.UnmappedSamplesComeOutBlackWithoutACanvasClear. The
+// N-camera hard seam lost the same full-canvas memset, and every other seam in this file is a
+// total partition with resolvable remap tables, so a kernel that skipped the store for a pixel
+// it could not source would go unnoticed. Punch an unmapped hole to make the case exist.
+TEST(CudaPanoNHardSeamTest, UnmappedSamplesComeOutBlackWithoutACanvasClear) {
+  constexpr int W = 96;
+  constexpr int H = 48;
+  constexpr uint16_t kUnmapped = 65535;
+  const cv::Rect hole(8, 8, 12, 12);
+
+  const std::vector<cv::Size> sizes = {cv::Size(W, H), cv::Size(W, H)};
+  const std::vector<cv::Point> pos = {cv::Point(0, 0), cv::Point(0, 0)};
+  cv::Mat seam(H, W, CV_8U, cv::Scalar(0));
+  seam.colRange(W / 2, W).setTo(1);
+
+  ControlMasksN masks = make_masks(sizes, pos, seam);
+  masks.img_col[0](hole).setTo(kUnmapped);
+  masks.img_row[0](hole).setTo(kUnmapped);
+
+  std::vector<cv::Mat> imgs = {make_pattern_image_f4(W, H, 0), make_pattern_image_f4(W, H, 1)};
+  auto up = upload_inputs(imgs);
+
+  const cv::Mat out = run_pano(masks, up.ptrs, hm::pano::BlendSettings::HardSeam(), /*minimize_blend=*/false);
+  ASSERT_FALSE(out.empty());
+  ASSERT_EQ(out.type(), CV_32FC4);
+
+  for (int y = hole.y; y < hole.y + hole.height; ++y) {
+    for (int x = hole.x; x < hole.x + hole.width; ++x) {
+      const cv::Vec4f pixel = out.at<cv::Vec4f>(y, x);
+      ASSERT_EQ(pixel, cv::Vec4f(0.0f, 0.0f, 0.0f, 0.0f)) << "unmapped pixel kept at (" << x << "," << y << ")";
+    }
+  }
+  EXPECT_NE(out.at<cv::Vec4f>(hole.y, hole.x + hole.width + 1), cv::Vec4f(0.0f, 0.0f, 0.0f, 0.0f));
+}
+
+// A compact workspace aliases the blend output onto cudaFull[0], so its per-frame clear cannot be
+// hoisted to the first frame the way a standard workspace hoists it: on the next frame everything
+// outside camera 0's remap footprint would arrive holding the last frame's panorama instead of
+// zero. Nothing else here notices, because every other fixture keeps each label region well inside
+// its owner's footprint and no pyramid level reaches past it. Put label 0's edge one pixel inside
+// camera 0's, feed the same frame repeatedly, and require every frame to match a standard
+// workspace, which does not alias and so is right to hoist.
+TEST(CudaPanoNCompactTest, ScratchIsClearedEveryFrame) {
+  constexpr int w = 97, h = 35, n = 4, stride = 24, levels = 4;
+  constexpr int canvas_width = w + stride * (n - 1);
+  // Camera i covers [i * stride, i * stride + w). Every label region sits inside its owner's, and
+  // label 0 ends at camera 0's last column, so the Gaussian pyramid reaches across the edge.
+  const std::array<int, n> label_end = {w - 1, 121, 145, canvas_width};
+  cv::Mat seam(h, canvas_width, CV_8U, cv::Scalar(0));
+  for (int i = 0, x0 = 0; i < n; x0 = label_end[i], ++i) {
+    ASSERT_GE(x0, i * stride);
+    ASSERT_LE(label_end[i], i * stride + w);
+    seam.colRange(x0, label_end[i]).setTo(i);
+  }
+  const auto masks =
+      make_masks({{w, h}, {w, h}, {w, h}, {w, h}}, {{0, 0}, {stride, 0}, {2 * stride, 0}, {3 * stride, 0}}, seam);
+
+  hm::pano::cuda::CudaStitchPanoN<float4, float4> reference(1, levels, masks, false, true, 0, false);
+  hm::pano::cuda::CudaStitchPanoN<float4, float4> compact(1, levels, masks, false, true, 0, true);
+  ASSERT_TRUE(reference.status().ok()) << reference.status().message();
+  ASSERT_TRUE(compact.status().ok()) << compact.status().message();
+
+  std::vector<cv::Mat> imgs;
+  for (int i = 0; i < n; ++i)
+    imgs.push_back(make_pattern_image_f4(w, h, i));
+  auto up = upload_inputs(imgs);
+
+  cv::Mat expected;
+  for (int frame = 0; frame < 3; ++frame) {
+    SCOPED_TRACE("frame " + std::to_string(frame));
+    auto reference_out = reference.process(up.ptrs, /*stream=*/0, nullptr);
+    ASSERT_TRUE(reference_out.ok()) << reference_out.status().message();
+    auto compact_out = compact.process(up.ptrs, /*stream=*/0, nullptr);
+    ASSERT_TRUE(compact_out.ok()) << compact_out.status().message();
+    CUDA_CHECK(cudaDeviceSynchronize());
+    // Download before the next call: a compact result is a view onto scratch that call reuses.
+    const cv::Mat a = reference_out.ConsumeValueOrDie()->download();
+    const cv::Mat b = compact_out.ConsumeValueOrDie()->download();
+    expect_bytes_equal(a, b, canvas_width, h, "compact vs standard");
+    // And the standard workspace is itself frame-independent, so one expectation covers both.
+    if (frame == 0) {
+      expected = a.clone();
+    } else {
+      expect_bytes_equal(expected, a, canvas_width, h, "standard workspace across frames");
+    }
+  }
 }

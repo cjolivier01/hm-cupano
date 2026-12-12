@@ -297,31 +297,31 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
   const std::array<const CudaMat<uint16_t>*, 2> remap_y = {
       stitch_context.remap_1_y.get(), stitch_context.remap_2_y.get()};
 
-  if (stitch_context.is_hard_seam() || stitch_context.minimizes_blend) {
-    CUDA_RETURN_IF_ERROR(cudaMemsetAsync(canvas->data(), 0, canvas->size(), stream));
-  }
-
+  // No canvas clear: the fused hard-seam remap writes every canvas pixel, including the ones no
+  // camera owns. Running it as one launch over the canvas rather than one per camera over that
+  // camera's remap grid also visits fewer pixels in total, because the grids overlap.
   const auto render_hard_seam = [&]() -> CudaStatus {
-    constexpr std::array<int, 2> kSeamLabels = {1, 0};
+    constexpr std::array<unsigned char, 2> kSeamLabels = {1, 0};
+    std::array<HardSeamSource<T_input>, 2> sources{};
     for (size_t i = 0; i < inputs.size(); ++i) {
-      CudaStatus status = batched_remap_kernel_ex_offset_with_dest_map(
-          inputs[i]->surface(),
-          canvas->surface(),
-          remap_x[i]->data(),
-          remap_y[i]->data(),
-          default_pixel,
-          kSeamLabels[i],
-          stitch_context.cudaBlendHardSeam->data(),
-          stitch_context.batch_size(),
-          remap_x[i]->width(),
-          remap_x[i]->height(),
-          canvas_manager.canvas_positions()[i].x,
-          canvas_manager.canvas_positions()[i].y,
-          stream);
-      if (!status.ok())
-        return status;
+      sources[i].src = inputs[i]->surface();
+      sources[i].mapX = remap_x[i]->data();
+      sources[i].mapY = remap_y[i]->data();
+      sources[i].offsetX = canvas_manager.canvas_positions()[i].x;
+      sources[i].offsetY = canvas_manager.canvas_positions()[i].y;
+      sources[i].remapW = remap_x[i]->width();
+      sources[i].remapH = remap_x[i]->height();
+      sources[i].label = kSeamLabels[i];
     }
-    return CudaStatus::OkStatus();
+    const cudaError_t cuerr = batched_remap_hard_seam_kernel_2<T_input, T_pipeline>(
+        sources[0],
+        sources[1],
+        default_pixel,
+        stitch_context.cudaBlendHardSeam->data(),
+        canvas->surface(),
+        stitch_context.batch_size(),
+        stream);
+    return CudaStatus(cuerr);
   };
 
   if (stitch_context.is_hard_seam()) {
@@ -330,8 +330,12 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
   }
 
   const std::array<CudaMat<T_compute>*, 2> full = {stitch_context.cudaFull1.get(), stitch_context.cudaFull2.get()};
-  for (CudaMat<T_compute>* scratch : full) {
-    CUDA_RETURN_IF_ERROR(cudaMemsetAsync(scratch->data(), 0, scratch->size(), stream));
+  // cudaFull1 doubles as the blend destination and is rewritten end to end every frame, so it is
+  // cleared every frame. cudaFull2 is only ever written by its own remap; see scratch_needs_clear.
+  CUDA_RETURN_IF_ERROR(cudaMemsetAsync(full[0]->data(), 0, full[0]->size(), stream));
+  if (stitch_context.scratch_needs_clear) {
+    CUDA_RETURN_IF_ERROR(cudaMemsetAsync(full[1]->data(), 0, full[1]->size(), stream));
+    stitch_context.scratch_needs_clear = stitch_context.compact_workspace;
   }
   if (stitch_context.minimizes_blend) {
     CUDA_RETURN_IF_ERROR(render_hard_seam());
@@ -450,7 +454,25 @@ CudaStatus CudaStitchPano<T_pipeline, T_compute>::dump_soft_blend_pyramid(
     return CudaStatus(cudaErrorUnknown, "Unable to create directory " + directory + ": " + ec.message());
   }
 
-  const auto& context = *stitch_context_->laplacian_blend_context;
+  auto& context = *stitch_context_->laplacian_blend_context;
+
+  // The per-frame path fuses the Laplacian into the blend and never writes d_lap1/d_lap2, so
+  // rebuild them from the Gaussian pyramid before dumping. Two caveats, both diagnostic-only:
+  //
+  //  - At level 0, d_gauss1[0] is cudaFull1, which the blend also used as its output. lap1 and
+  //    blend at level 0 are therefore rebuilt from the panorama, not from image 1.
+  //  - The blend levels are rebuilt with FusedBatchedLaplacianBlendKernel, which substitutes a
+  //    zero pixel for a contributor the mask gave no weight. The unfused path ran the Laplacian
+  //    and the blend separately and multiplied the real value by zero, so where the product is a
+  //    negative zero the two differ in that sign. Nothing else differs.
+  //
+  // The Laplacian levels themselves run the same kernel on the same inputs as the unfused path.
+  //
+  // The buffers this allocates belong to the context and are freed with it, so a single dump
+  // permanently gives back the memory the fusion reclaimed.
+  CUDA_RETURN_IF_ERROR(cudaMaterializeLaplacianPyramids(context, tmp::num_channels<T_compute>(), stream));
+  CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(stream));
+
   {
     std::ofstream metadata(std::filesystem::path(directory) / "metadata.txt");
     metadata << "num_levels=" << context.numLevels << "\n";
