@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 
 namespace hm {
 namespace cupano {
@@ -104,6 +105,43 @@ inline __device__ bool is_zero(const T& v) {
   } else {
     return v == static_cast<T>(0);
   }
+}
+
+// What a weighted sum makes of `value` when it is the only term: `1 * value` added to the +0.0
+// that the zero-weight terms come to. That is `value` itself, except that -0.0 becomes +0.0.
+// The one-hot shortcuts in the blend kernels use this so that skipping the sum cannot change a
+// bit of its result.
+template <typename T, typename F_T>
+__device__ __forceinline__ T sole_term(const T& value) {
+  return static_cast<T>(static_cast<F_T>(value) + static_cast<F_T>(0));
+}
+
+// Whether two pixels are the same bits. Not ==, which calls -0.0 and +0.0 equal and a NaN
+// unequal to itself: this is the test for "storing `a` over `b` would change nothing".
+template <typename T, int CHANNELS>
+__device__ __forceinline__ bool same_bits(const Pixel<T, CHANNELS>& a, const Pixel<T, CHANNELS>& b) {
+  bool same = true;
+#pragma unroll
+  for (int i = 0; i < CHANNELS; ++i) {
+    if constexpr (sizeof(T) == 4) {
+      uint32_t x, y;
+      memcpy(&x, &a.c[i], sizeof(x));
+      memcpy(&y, &b.c[i], sizeof(y));
+      same = same && x == y;
+    } else if constexpr (sizeof(T) == 2) {
+      uint16_t x, y;
+      memcpy(&x, &a.c[i], sizeof(x));
+      memcpy(&y, &b.c[i], sizeof(y));
+      same = same && x == y;
+    } else {
+      static_assert(sizeof(T) == 1, "same_bits() handles 1-, 2- and 4-byte scalars");
+      uint8_t x, y;
+      memcpy(&x, &a.c[i], sizeof(x));
+      memcpy(&y, &b.c[i], sizeof(y));
+      same = same && x == y;
+    }
+  }
+  return same;
 }
 
 #pragma GCC diagnostic pop

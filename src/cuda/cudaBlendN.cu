@@ -17,6 +17,8 @@ namespace {
 
 using hm::cupano::cuda::load_pixel;
 using hm::cupano::cuda::Pixel;
+using hm::cupano::cuda::same_bits;
+using hm::cupano::cuda::sole_term;
 using hm::cupano::cuda::store_pixel;
 
 // -----------------------------------------------------------------------------
@@ -267,12 +269,61 @@ __global__ void BatchedBlendKernelN(
     w[i] = static_cast<F_T>(maskPix[i]);
     sumW += w[i];
   }
+
+  int base = b * (width * height * CHANNELS) + pix * CHANNELS;
+
+  // One contributor with all the weight - most of a canvas, and all of it outside the seam bands.
+  // Everything below would divide that weight by itself, and at four channels the 1 that leaves
+  // by itself again, the other N_IMAGES - 1 zeros along with it each time, and then accumulate
+  // `1 * value` into +0.0, carrying that contributor's alpha: up to 2 * N_IMAGES divides to hand
+  // back the pixel it loaded. sole_term() is that sum, so this returns the same bits without
+  // doing the work.
+  //
+  // The weight does not have to be 1. Any finite positive weight divided by itself is exactly 1,
+  // so this is the general path's answer for all of them. An infinite one divides to NaN there
+  // instead; a mask is a set of finite weights and never holds one.
+  //
+  // Only for an alpha above zero. Zero means the contributor is invalid here and the fallback
+  // below has to pick another; a negative one never beats the zero the alpha scan starts from.
+  //
+  // Blending in place over that contributor - a compact workspace does, over contributor 0 - the
+  // result is almost always the pixel already there, and storing the same bits again would only
+  // cost the write.
+  //
+  // The weight is carried in a scalar of its own: w[only] would index the array by a value known
+  // only at run time, and that takes it out of registers and into the thread's stack frame.
+  int only = -1;
+  int contributors = 0;
+  F_T only_weight = F_T(0);
+#pragma unroll
+  for (int i = 0; i < N_IMAGES; ++i) {
+    if (w[i] != F_T(0)) {
+      only = i;
+      only_weight = w[i];
+      ++contributors;
+    }
+  }
+  if (contributors == 1 && only_weight > F_T(0)) {
+    const T* image = laplacians[only];
+    const Pixel<T, CHANNELS> L = load_pixel<T, CHANNELS>(image + base);
+    bool whole = true;
+    if constexpr (CHANNELS == 4)
+      whole = static_cast<F_T>(L[3]) > F_T(0);
+    if (whole) {
+      Pixel<T, CHANNELS> outPix = L;
+#pragma unroll
+      for (int c = 0; c < ((CHANNELS == 4) ? 3 : CHANNELS); ++c)
+        outPix[c] = sole_term<T, F_T>(L[c]);
+      if (image != out || !same_bits(outPix, L))
+        store_pixel<T, CHANNELS>(out + base, outPix);
+      return;
+    }
+  }
+
   if (sumW > 0)
 #pragma unroll
     for (int i = 0; i < N_IMAGES; ++i)
       w[i] /= sumW;
-
-  int base = b * (width * height * CHANNELS) + pix * CHANNELS;
 
   // Alpha-aware weight renormalization: if an input pixel has alpha==0, ignore it.
   // This prevents darkening from blending in zero-valued pixels outside a remapped region.
@@ -368,7 +419,8 @@ __global__ void BatchedBlendKernelN(
 // write and one full-size read per contributor per level. The per-channel accumulation order over
 // the contributors, the sumW/sumW2 normalizations, the alpha-keep logic and the max-alpha fallback
 // are copied verbatim from the split kernels, and the Laplacian is rounded back to T before it is
-// weighted, so the output is bit-identical.
+// weighted, so the output is bit-identical - apart from the sign of a zero where one contributor
+// has all the weight, which the lone-contributor shortcut below leaves as it comes and explains.
 //
 // Neither `gaussHigh` nor `out` is __restrict__: in compact mode `out` aliases `gaussHigh[0]`.
 // Every load of a given pixel precedes the single store to it, which is what makes the aliasing
@@ -394,10 +446,6 @@ __device__ __forceinline__ Pixel<T, CHANNELS> blend_laplacian_pixel_n(
     w[i] = static_cast<F_T>(maskPix[i]);
     sumW += w[i];
   }
-  if (sumW > 0)
-#pragma unroll
-    for (int i = 0; i < N_IMAGES; ++i)
-      w[i] /= sumW;
 
   // Upsample geometry, shared by every contributor (from BatchedComputeLaplacianKernelN).
   const int gxi = x >> 1;
@@ -487,6 +535,46 @@ __device__ __forceinline__ Pixel<T, CHANNELS> blend_laplacian_pixel_n(
     }
     return lap;
   };
+
+  // One contributor with all the weight: the same shortcut as BatchedBlendKernelN, for the same
+  // reason and under the same conditions. Everything below would divide that weight down to 1
+  // and accumulate `1 * laplacian` into +0.0, carrying that contributor's alpha, and up to 2 *
+  // N_IMAGES divides are not spent on most of a canvas. Alpha at or below zero takes the general
+  // path, as there.
+  //
+  // That sum is the Laplacian itself for every value but -0.0, which it returns as +0.0.
+  // BatchedBlendKernelN spends a sole_term() to match it; this does not, because nothing
+  // downstream can see the difference. A half Laplacian can round to -0.0, so the case is real,
+  // but the pixel goes into the reconstruction, which adds it to an upsample that is never -0.0
+  // and so returns the same bits for either zero, and no other reader of a blended Laplacian
+  // exists. Normalizing the zero would cost three conversions each way per pixel in the widest
+  // kernel of the blend for nothing, so the Laplacian is returned as it comes.
+  //
+  // The weight is carried in a scalar of its own: w[only] would index the array by a value known
+  // only at run time, and that takes it out of registers and into the thread's stack frame.
+  int only = -1;
+  int contributors = 0;
+  F_T only_weight = F_T(0);
+#pragma unroll
+  for (int i = 0; i < N_IMAGES; ++i) {
+    if (w[i] != F_T(0)) {
+      only = i;
+      only_weight = w[i];
+      ++contributors;
+    }
+  }
+  if (contributors == 1 && only_weight > F_T(0)) {
+    bool whole = true;
+    if constexpr (CHANNELS == 4)
+      whole = static_cast<F_T>(gaussHigh[only][baseH + 3]) > F_T(0);
+    if (whole)
+      return laplacian_of(only);
+  }
+
+  if (sumW > 0)
+#pragma unroll
+    for (int i = 0; i < N_IMAGES; ++i)
+      w[i] /= sumW;
 
   // Alpha-aware weight renormalization. The Laplacian copies alpha straight through
   // (lap[3] == H[3]), so this needs only the high-level alpha, not a full Laplacian - and only

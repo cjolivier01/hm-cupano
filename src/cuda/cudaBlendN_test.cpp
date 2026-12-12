@@ -9,6 +9,12 @@
 
 #include "cudaBlendN.h"
 
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <string>
 #include <vector>
 
 #define CUDA_CHECK(call)                                                                                      \
@@ -517,4 +523,185 @@ TEST(CudaBlendNBatchTest, SlicesAreIndependentHalf) {
   check_slices_are_independent<__half, 4, 4>();
   check_slices_are_independent<__half, 4, 3>();
   check_slices_are_independent<__half, 3, 4>();
+}
+
+namespace {
+
+template <typename T>
+bool same_bits(const T& a, const T& b) {
+  return std::memcmp(&a, &b, sizeof(T)) == 0;
+}
+
+// One row of pixels through cudaBatchedAlphaBlendN, as the bits it stored. `in_place` blends over
+// image 0, which is what a compact N-camera workspace does.
+template <typename T, int N, int C>
+std::vector<T> alpha_blend_row_n(
+    const std::vector<std::vector<float>>& images,
+    const std::vector<float>& mask,
+    bool in_place) {
+  const int width = static_cast<int>(mask.size() / N);
+  const std::vector<T> host_mask = narrow<T>(mask);
+  const size_t bytes = images[0].size() * sizeof(T);
+  // An output that was never stored must not pass for an answer.
+  const std::vector<T> stale(images[0].size(), static_cast<T>(-77.0f));
+  std::vector<T*> d(N, nullptr);
+  for (int i = 0; i < N; ++i) {
+    const std::vector<T> host = narrow<T>(images[i]);
+    EXPECT_EQ(cudaMalloc(&d[i], bytes), cudaSuccess);
+    EXPECT_EQ(cudaMemcpy(d[i], host.data(), bytes, cudaMemcpyHostToDevice), cudaSuccess);
+  }
+  // The entry point takes its image pointers as a device array.
+  T** d_table = nullptr;
+  T *dm = nullptr, *dout = nullptr;
+  EXPECT_EQ(cudaMalloc(&d_table, N * sizeof(T*)), cudaSuccess);
+  EXPECT_EQ(cudaMemcpy(d_table, d.data(), N * sizeof(T*), cudaMemcpyHostToDevice), cudaSuccess);
+  EXPECT_EQ(cudaMalloc(&dm, host_mask.size() * sizeof(T)), cudaSuccess);
+  EXPECT_EQ(cudaMalloc(&dout, bytes), cudaSuccess);
+  EXPECT_EQ(cudaMemcpy(dm, host_mask.data(), host_mask.size() * sizeof(T), cudaMemcpyHostToDevice), cudaSuccess);
+  EXPECT_EQ(cudaMemcpy(dout, stale.data(), bytes, cudaMemcpyHostToDevice), cudaSuccess);
+
+  T* destination = in_place ? d[0] : dout;
+  EXPECT_EQ(
+      (cudaBatchedAlphaBlendN<T, float, N, C>(d_table, dm, destination, width, /*height=*/1, /*batch=*/1, 0)),
+      cudaSuccess);
+  EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+  std::vector<T> out(images[0].size());
+  EXPECT_EQ(cudaMemcpy(out.data(), destination, bytes, cudaMemcpyDeviceToHost), cudaSuccess);
+  for (T* pointer : d)
+    cudaFree(pointer);
+  cudaFree(d_table);
+  cudaFree(dm);
+  cudaFree(dout);
+  return out;
+}
+
+// Where the mask gives one image all the weight there is, of whatever size, the weights normalize
+// to that image alone and the result is its term of the sum: `1 * value + 0.0`, the value itself
+// except that -0.0 comes out +0.0, with that image's alpha. The others are not consulted, so
+// neither a negative nor a NaN in them can show.
+template <typename T, int N, int C>
+void check_lone_weight_is_that_image_n() {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  constexpr float kWeightedAlpha = 128.0f;
+  constexpr float kOtherAlpha = 255.0f;
+  for (bool in_place : {false, true}) {
+    std::vector<std::vector<float>> images(N);
+    std::vector<float> mask, expected;
+    for (int owner = 0; owner < N; ++owner) {
+      for (float weight : {1.0f, 0.5f, 2.0f, 0.25f}) {
+        for (float weighted : {-0.0f, 0.0f, 7.5f, -2.0f}) {
+          for (float other : {5.0f, -5.0f, -0.0f, nan}) {
+            for (int image = 0; image < N; ++image) {
+              for (int c = 0; c < C; ++c) {
+                const bool alpha = C == 4 && c == 3;
+                if (image == owner) {
+                  images[image].push_back(alpha ? kWeightedAlpha : weighted);
+                } else {
+                  images[image].push_back(alpha ? kOtherAlpha : other);
+                }
+              }
+              mask.push_back(image == owner ? weight : 0.0f);
+            }
+            for (int c = 0; c < C; ++c) {
+              const bool alpha = C == 4 && c == 3;
+              expected.push_back(alpha ? kWeightedAlpha : weighted + 0.0f);
+            }
+          }
+        }
+      }
+    }
+    const std::vector<T> out = alpha_blend_row_n<T, N, C>(images, mask, in_place);
+    const std::vector<T> want = narrow<T>(expected);
+    ASSERT_EQ(out.size(), want.size());
+    for (size_t i = 0; i < out.size(); ++i) {
+      EXPECT_TRUE(same_bits(out[i], want[i]))
+          << "N=" << N << " C=" << C << " in_place=" << in_place << " pixel " << i / C << " channel " << i % C
+          << ": got " << widen(out[i]) << ", want " << widen(want[i]);
+    }
+  }
+}
+
+// An image has no say where the mask gives it no weight at any pyramid level: filling it with NaN
+// there must leave every output bit where it was. That is what lets the kernels skip reading it,
+// and a NaN is the value that shows if one of them multiplies it by zero instead. Each image is
+// poisoned right through the seams it takes no part in, where the weight is split between others.
+template <typename T, int C>
+void check_unweighted_image_has_no_say_n() {
+  constexpr int n = 4, w = 224, h = 24;
+  constexpr std::array<int, n + 1> edges = {0, 53, 107, 163, w};
+  // No pyramid here reads an image further than this from where it last has weight: the coarsest
+  // of four levels has 8-pixel cells and the upsample reaches one cell further.
+  constexpr int margin = 32;
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+
+  std::vector<std::vector<float>> clean(n), poisoned(n);
+  for (int image = 0; image < n; ++image) {
+    clean[image] = make_batch_slice(w, h, C, 3 + 5 * image);
+    poisoned[image] = clean[image];
+    for (int y = 0; y < h; ++y) {
+      for (int x = 0; x < w; ++x) {
+        const bool unweighted =
+            (image > 0 && x < edges[image] - margin) || (image < n - 1 && x >= edges[image + 1] + margin);
+        if (!unweighted)
+          continue;
+        for (int c = 0; c < 3; ++c)
+          poisoned[image][(static_cast<size_t>(y) * w + x) * C + c] = nan;
+      }
+    }
+  }
+  // The feathered ramps are 16 pixels wide, which keeps them inside the margin.
+  std::vector<float> hard(static_cast<size_t>(w) * h * n), feathered(hard.size());
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; ++x) {
+      const size_t i = (static_cast<size_t>(y) * w + x) * n;
+      for (int image = 0; image < n; ++image) {
+        hard[i + image] = (x >= edges[image] && x < edges[image + 1]) ? 1.0f : 0.0f;
+        // Up across the image's left seam, down across its right one.
+        const float rise = image == 0 ? 1.0f : std::clamp((x - (edges[image] - 8)) / 16.0f, 0.0f, 1.0f);
+        const float fall = image == n - 1 ? 1.0f : std::clamp((edges[image + 1] + 8 - x) / 16.0f, 0.0f, 1.0f);
+        feathered[i + image] = std::min(rise, fall);
+      }
+    }
+  }
+
+  for (int levels : {1, 4}) {
+    for (bool reuse_inputs : {false, true}) {
+      for (const std::vector<float>* mask : {&hard, &feathered}) {
+        SCOPED_TRACE(
+            "channels=" + std::to_string(C) + " levels=" + std::to_string(levels) +
+            " reuse_inputs=" + std::to_string(reuse_inputs) + (mask == &hard ? " hard" : " feathered"));
+        const std::vector<float> want = run_blend_n<T, n, C>(clean, *mask, w, h, levels, 1, reuse_inputs);
+        const std::vector<float> got = run_blend_n<T, n, C>(poisoned, *mask, w, h, levels, 1, reuse_inputs);
+        ASSERT_EQ(got.size(), want.size());
+        for (size_t i = 0; i < want.size(); ++i) {
+          ASSERT_FALSE(std::isnan(want[i])) << "the fixture is not supposed to produce NaN, element " << i;
+          ASSERT_TRUE(same_bits(got[i], want[i]))
+              << "pixel (" << (i / C) % w << "," << (i / C) / w << ") channel " << i % C << ": " << got[i]
+              << " with the unweighted images poisoned, " << want[i] << " without";
+        }
+      }
+    }
+  }
+}
+
+} // namespace
+
+TEST(CudaBlendNAlphaTest, LoneWeightIsThatImageWhateverItsSize) {
+  check_lone_weight_is_that_image_n<float, 2, 4>();
+  check_lone_weight_is_that_image_n<float, 3, 3>();
+  check_lone_weight_is_that_image_n<float, 4, 4>();
+}
+TEST(CudaBlendNAlphaTest, LoneWeightIsThatImageWhateverItsSizeHalf) {
+  check_lone_weight_is_that_image_n<__half, 2, 4>();
+  check_lone_weight_is_that_image_n<__half, 3, 3>();
+  check_lone_weight_is_that_image_n<__half, 4, 4>();
+}
+TEST(CudaBlendNWeightTest, UnweightedImageHasNoSay) {
+  check_unweighted_image_has_no_say_n<float, 3>();
+  check_unweighted_image_has_no_say_n<float, 4>();
+}
+TEST(CudaBlendNWeightTest, UnweightedImageHasNoSayHalf) {
+  check_unweighted_image_has_no_say_n<__half, 3>();
+  check_unweighted_image_has_no_say_n<__half, 4>();
 }

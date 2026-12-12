@@ -15,8 +15,13 @@
 #include <gtest/gtest.h>
 #include "cudaBlend3.h"
 
+#include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
+#include <cstring>
+#include <limits>
+#include <string>
 #include <vector>
 
 // Helper macro to check CUDA calls
@@ -643,51 +648,248 @@ TEST(CudaBlend3BatchTest, SlicesAreIndependentHalf) {
   check_slices_are_independent<__half>();
 }
 
-// `0 * value` is -0.0 when the value is negative, and BatchedBlendKernel3 sums its three
-// products as one expression with no +0.0 seed, so a blended pixel that comes out zero keeps
-// that sign. Substituting zero for a contributor the mask gave no weight would turn it into
-// +0.0 - different bits for float and half outputs, and reachable through this entry point
-// with any caller-supplied mask. Pin master's answer.
-TEST(CudaBlend3AlphaTest, ZeroWeightNegativeContributorKeepsTheSignOfZero) {
-  constexpr int kWidth = 1;
-  constexpr int kHeight = 1;
-  constexpr int kChannels = 3;
+namespace {
 
-  // Weights 0, 0, 1. The surviving contributor is -0.0, so every product is -0.0 and so is the
-  // sum. Had the zero-weight images been skipped, the two skipped products would be +0.0.
-  const std::vector<float> image1{-5.0f, -5.0f, -5.0f};
-  const std::vector<float> image2{-3.0f, -3.0f, -3.0f};
-  const std::vector<float> image3{-0.0f, -0.0f, -0.0f};
-  const std::vector<float> mask{0.0f, 0.0f, 1.0f};
+template <typename T>
+bool same_bits(const T& a, const T& b) {
+  return std::memcmp(&a, &b, sizeof(T)) == 0;
+}
 
-  float *d1 = nullptr, *d2 = nullptr, *d3 = nullptr, *dmask = nullptr, *dout = nullptr;
-  const size_t bytes = image1.size() * sizeof(float);
-  CUDA_CHECK(cudaMalloc(&d1, bytes));
-  CUDA_CHECK(cudaMalloc(&d2, bytes));
-  CUDA_CHECK(cudaMalloc(&d3, bytes));
-  CUDA_CHECK(cudaMalloc(&dmask, mask.size() * sizeof(float)));
-  CUDA_CHECK(cudaMalloc(&dout, bytes));
-  CUDA_CHECK(cudaMemcpy(d1, image1.data(), bytes, cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaMemcpy(d2, image2.data(), bytes, cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaMemcpy(d3, image3.data(), bytes, cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaMemcpy(dmask, mask.data(), mask.size() * sizeof(float), cudaMemcpyHostToDevice));
-
-  CUDA_CHECK((cudaBatchedAlphaBlend3<float, float>(
-      d1, d2, d3, dmask, dout, kWidth, kHeight, kChannels, /*batchSize=*/1, /*stream=*/0)));
-  CUDA_CHECK(cudaDeviceSynchronize());
-
-  std::vector<float> out(image1.size(), 1.0f);
-  CUDA_CHECK(cudaMemcpy(out.data(), dout, bytes, cudaMemcpyDeviceToHost));
-  for (int c = 0; c < kChannels; ++c) {
-    EXPECT_EQ(out[c], 0.0f) << "channel " << c;
-    EXPECT_TRUE(std::signbit(out[c])) << "channel " << c << " lost the negative zero";
+// One row of pixels through cudaBatchedAlphaBlend3, as the bits it stored. `in_place` blends over
+// image 1, which is how the three-camera stitcher calls it.
+template <typename T>
+std::vector<T> alpha_blend_row_3(
+    const std::array<std::vector<float>, 3>& images,
+    const std::vector<float>& mask,
+    int channels,
+    bool in_place) {
+  const int width = static_cast<int>(mask.size() / 3);
+  const std::vector<T> host_mask = narrow<T>(mask);
+  const size_t bytes = images[0].size() * sizeof(T);
+  // An output that was never stored must not pass for an answer.
+  const std::vector<T> stale(images[0].size(), static_cast<T>(-77.0f));
+  std::array<T*, 3> d = {nullptr, nullptr, nullptr};
+  T *dm = nullptr, *dout = nullptr;
+  for (int i = 0; i < 3; ++i) {
+    const std::vector<T> host = narrow<T>(images[i]);
+    EXPECT_EQ(cudaMalloc(&d[i], bytes), cudaSuccess);
+    EXPECT_EQ(cudaMemcpy(d[i], host.data(), bytes, cudaMemcpyHostToDevice), cudaSuccess);
   }
+  EXPECT_EQ(cudaMalloc(&dm, host_mask.size() * sizeof(T)), cudaSuccess);
+  EXPECT_EQ(cudaMalloc(&dout, bytes), cudaSuccess);
+  EXPECT_EQ(cudaMemcpy(dm, host_mask.data(), host_mask.size() * sizeof(T), cudaMemcpyHostToDevice), cudaSuccess);
+  EXPECT_EQ(cudaMemcpy(dout, stale.data(), bytes, cudaMemcpyHostToDevice), cudaSuccess);
 
-  CUDA_CHECK(cudaFree(d1));
-  CUDA_CHECK(cudaFree(d2));
-  CUDA_CHECK(cudaFree(d3));
-  CUDA_CHECK(cudaFree(dmask));
-  CUDA_CHECK(cudaFree(dout));
+  T* destination = in_place ? d[0] : dout;
+  EXPECT_EQ(
+      (cudaBatchedAlphaBlend3<T, float>(d[0], d[1], d[2], dm, destination, width, /*height=*/1, channels, 1, 0)),
+      cudaSuccess);
+  EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+  std::vector<T> out(images[0].size());
+  EXPECT_EQ(cudaMemcpy(out.data(), destination, bytes, cudaMemcpyDeviceToHost), cudaSuccess);
+  for (T* pointer : d)
+    cudaFree(pointer);
+  cudaFree(dm);
+  cudaFree(dout);
+  return out;
+}
+
+// Where the mask gives one image everything, the result is that image's term of the weighted sum
+// and nothing else: `1 * value + 0.0`. That is the value itself, except that -0.0 comes out +0.0,
+// and it carries that image's alpha. The other two are not consulted, so nothing they hold - a
+// negative, whose `0 * value` used to be -0.0, or a NaN - can show in it. BatchedBlendKernelN
+// gives the same answer.
+template <typename T>
+void check_sole_weighted_image_is_its_own_sum_3() {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  constexpr float kWeightedAlpha = 128.0f;
+  constexpr float kOtherAlpha = 255.0f;
+  for (int channels : {3, 4}) {
+    for (bool in_place : {false, true}) {
+      std::array<std::vector<float>, 3> images;
+      std::vector<float> mask, expected;
+      for (int owner = 0; owner < 3; ++owner) {
+        for (float weighted : {-0.0f, 0.0f, 7.5f, -2.0f}) {
+          for (float other : {5.0f, -5.0f, -0.0f, nan}) {
+            for (int image = 0; image < 3; ++image) {
+              for (int c = 0; c < channels; ++c) {
+                const bool alpha = channels == 4 && c == 3;
+                if (image == owner) {
+                  images[image].push_back(alpha ? kWeightedAlpha : weighted);
+                } else {
+                  images[image].push_back(alpha ? kOtherAlpha : other);
+                }
+              }
+              mask.push_back(image == owner ? 1.0f : 0.0f);
+            }
+            for (int c = 0; c < channels; ++c) {
+              const bool alpha = channels == 4 && c == 3;
+              expected.push_back(alpha ? kWeightedAlpha : weighted + 0.0f);
+            }
+          }
+        }
+      }
+      const std::vector<T> out = alpha_blend_row_3<T>(images, mask, channels, in_place);
+      const std::vector<T> want = narrow<T>(expected);
+      ASSERT_EQ(out.size(), want.size());
+      for (size_t i = 0; i < out.size(); ++i) {
+        EXPECT_TRUE(same_bits(out[i], want[i]))
+            << "channels=" << channels << " in_place=" << in_place << " pixel " << i / channels << " channel "
+            << i % channels << ": got " << widen(out[i]) << ", want " << widen(want[i]);
+      }
+    }
+  }
+}
+
+// The same holds with the weight split between two images: the third is not read, so a pixel that
+// sums to zero no longer takes its sign from it.
+template <typename T>
+void check_unweighted_image_cannot_sign_a_zero_3() {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  constexpr int channels = 3;
+  for (int unweighted = 0; unweighted < 3; ++unweighted) {
+    std::vector<T> first;
+    for (float other : {-5.0f, 5.0f, -0.0f, nan}) {
+      std::array<std::vector<float>, 3> images;
+      std::vector<float> mask;
+      for (int image = 0; image < 3; ++image) {
+        images[image].assign(channels, image == unweighted ? other : -0.0f);
+        mask.push_back(image == unweighted ? 0.0f : 0.5f);
+      }
+      const std::vector<T> out = alpha_blend_row_3<T>(images, mask, channels, /*in_place=*/false);
+      if (first.empty())
+        first = out;
+      ASSERT_EQ(out.size(), first.size());
+      for (size_t i = 0; i < out.size(); ++i) {
+        EXPECT_EQ(widen(out[i]), 0.0f) << "unweighted=" << unweighted << " other=" << other << " channel " << i;
+        EXPECT_TRUE(same_bits(out[i], first[i])) << "unweighted=" << unweighted << " other=" << other << " channel "
+                                                 << i << ": the image with no weight changed the result";
+      }
+    }
+  }
+}
+
+// The shortcut is for an image that can supply the pixel. One that is transparent there loses its
+// weight, and with nothing else weighted the pixel goes to the most opaque image there is.
+template <typename T>
+void check_transparent_weighted_image_hands_over_3() {
+  constexpr int channels = 4;
+  for (bool in_place : {false, true}) {
+    for (int owner = 0; owner < 3; ++owner) {
+      std::array<std::vector<float>, 3> images;
+      std::vector<float> mask;
+      const int heir = (owner + 1) % 3, bystander = (owner + 2) % 3;
+      images[owner] = {9.0f, 8.0f, 7.0f, 0.0f};
+      images[heir] = {-4.0f, -0.0f, 6.0f, 255.0f};
+      images[bystander] = {1.0f, 2.0f, 3.0f, 128.0f};
+      for (int image = 0; image < 3; ++image)
+        mask.push_back(image == owner ? 1.0f : 0.0f);
+      const std::vector<T> out = alpha_blend_row_3<T>(images, mask, channels, in_place);
+      const std::vector<T> want = narrow<T>(images[heir]);
+      ASSERT_EQ(out.size(), want.size());
+      for (size_t i = 0; i < out.size(); ++i) {
+        EXPECT_TRUE(same_bits(out[i], want[i])) << "in_place=" << in_place << " owner=" << owner << " channel " << i
+                                                << ": got " << widen(out[i]) << ", want " << widen(want[i]);
+      }
+    }
+  }
+}
+
+// An image has no say where the mask gives it no weight at any pyramid level: filling it with NaN
+// there must leave every output bit where it was. That is what lets the kernels skip reading it,
+// and a NaN is the value that shows if one of them multiplies it by zero instead. Image 3 is
+// poisoned right through the seam between images 1 and 2, where the weight is split.
+template <typename T>
+void check_unweighted_image_has_no_say_3() {
+  constexpr int w = 160, h = 24;
+  constexpr std::array<int, 2> seams = {53, 107};
+  // No pyramid here reads an image further than this from where it last has weight: the coarsest
+  // of four levels has 8-pixel cells and the upsample reaches one cell further.
+  constexpr int margin = 32;
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const auto unweighted = [&](int image, int x) {
+    const int begin = image == 0 ? 0 : seams[image - 1];
+    const int end = image == 2 ? w : seams[image];
+    return x < begin - margin || x >= end + margin;
+  };
+
+  for (int channels : {3, 4}) {
+    std::array<std::vector<float>, 3> clean, poisoned;
+    for (int image = 0; image < 3; ++image) {
+      clean[image] = make_batch_slice(w, h, channels, 3 + 5 * image);
+      poisoned[image] = clean[image];
+      for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+          if (!unweighted(image, x))
+            continue;
+          for (int c = 0; c < 3; ++c)
+            poisoned[image][(static_cast<size_t>(y) * w + x) * channels + c] = nan;
+        }
+      }
+    }
+    // The feathered ramps are 16 pixels wide, which keeps them inside the margin.
+    std::vector<float> hard(static_cast<size_t>(w) * h * 3), feathered(hard.size());
+    for (int y = 0; y < h; ++y) {
+      for (int x = 0; x < w; ++x) {
+        const size_t i = (static_cast<size_t>(y) * w + x) * 3;
+        const int owner = x < seams[0] ? 0 : (x < seams[1] ? 1 : 2);
+        for (int image = 0; image < 3; ++image)
+          hard[i + image] = image == owner ? 1.0f : 0.0f;
+        feathered[i] = std::clamp((seams[0] + 8 - x) / 16.0f, 0.0f, 1.0f);
+        feathered[i + 2] = std::clamp((x - (seams[1] - 8)) / 16.0f, 0.0f, 1.0f);
+        feathered[i + 1] = 1.0f - feathered[i] - feathered[i + 2];
+      }
+    }
+
+    for (int levels : {1, 4}) {
+      for (bool reuse_inputs : {false, true}) {
+        for (const std::vector<float>* mask : {&hard, &feathered}) {
+          SCOPED_TRACE(
+              "channels=" + std::to_string(channels) + " levels=" + std::to_string(levels) +
+              " reuse_inputs=" + std::to_string(reuse_inputs) + (mask == &hard ? " hard" : " feathered"));
+          const std::vector<float> want =
+              run_blend_3<T>(clean[0], clean[1], clean[2], *mask, w, h, channels, levels, 1, reuse_inputs);
+          const std::vector<float> got =
+              run_blend_3<T>(poisoned[0], poisoned[1], poisoned[2], *mask, w, h, channels, levels, 1, reuse_inputs);
+          ASSERT_EQ(got.size(), want.size());
+          for (size_t i = 0; i < want.size(); ++i) {
+            ASSERT_FALSE(std::isnan(want[i])) << "the fixture is not supposed to produce NaN, element " << i;
+            ASSERT_TRUE(same_bits(got[i], want[i]))
+                << "pixel (" << (i / channels) % w << "," << (i / channels) / w << ") channel " << i % channels << ": "
+                << got[i] << " with the unweighted images poisoned, " << want[i] << " without";
+          }
+        }
+      }
+    }
+  }
+}
+
+} // namespace
+
+TEST(CudaBlend3AlphaTest, SoleWeightedImageIsItsOwnWeightedSum) {
+  check_sole_weighted_image_is_its_own_sum_3<float>();
+}
+TEST(CudaBlend3AlphaTest, SoleWeightedImageIsItsOwnWeightedSumHalf) {
+  check_sole_weighted_image_is_its_own_sum_3<__half>();
+}
+TEST(CudaBlend3AlphaTest, UnweightedImageCannotSignAZero) {
+  check_unweighted_image_cannot_sign_a_zero_3<float>();
+}
+TEST(CudaBlend3AlphaTest, UnweightedImageCannotSignAZeroHalf) {
+  check_unweighted_image_cannot_sign_a_zero_3<__half>();
+}
+TEST(CudaBlend3AlphaTest, TransparentWeightedImageHandsThePixelOver) {
+  check_transparent_weighted_image_hands_over_3<float>();
+}
+TEST(CudaBlend3AlphaTest, TransparentWeightedImageHandsThePixelOverHalf) {
+  check_transparent_weighted_image_hands_over_3<__half>();
+}
+TEST(CudaBlend3WeightTest, UnweightedImageHasNoSay) {
+  check_unweighted_image_has_no_say_3<float>();
+}
+TEST(CudaBlend3WeightTest, UnweightedImageHasNoSayHalf) {
+  check_unweighted_image_has_no_say_3<__half>();
 }
 
 // The three-image pyramid launches are instantiated for 3 and 4 channels only. A count outside
