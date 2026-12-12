@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <vector>
 
 #define CUDA_CHECK(call)                                                                                      \
@@ -428,7 +429,9 @@ TEST(CudaBlendLifetime, ContextCleanupAfterCallerStreamDestruction) {
   CUDA_CHECK(cudaMemcpy(d_input, input.data(), input.size() * sizeof(float), cudaMemcpyHostToDevice));
   CUDA_CHECK(cudaMemcpy(d_mask, mask.data(), mask.size() * sizeof(float), cudaMemcpyHostToDevice));
 
-  for (int variant = 0; variant < 4; ++variant) {
+  // Variant 4 is cudaMaterializeLaplacianPyramids(), which allocates context-owned buffers and
+  // launches on the caller's stream like the blenders do, and so owes the same completion event.
+  for (int variant = 0; variant < 5; ++variant) {
     std::vector<float> reference;
     for (bool wait_before_destroy : {true, false}) {
       cudaStream_t stream;
@@ -446,9 +449,16 @@ TEST(CudaBlendLifetime, ContextCleanupAfterCallerStreamDestruction) {
         } else if (variant == 2) {
           CUDA_CHECK((cudaBatchedLaplacianBlendWithContextN<float, float, 3, 3>(
               {d_input, d_input, d_input}, d_mask, d_output, many, stream)));
-        } else {
+        } else if (variant == 3) {
           CUDA_CHECK((cudaBatchedLaplacianBlendOptimized3<float, float>(
               d_input, d_input, d_input, d_mask, d_output, three, 3, stream)));
+        } else {
+          CUDA_CHECK(
+              (cudaBatchedLaplacianBlendWithContext<float, float>(d_input, d_input, d_mask, d_output, two, 3, stream)));
+          // Allocates and launches again, on the same stream, after the blend already recorded
+          // the context's event. Without its own record the destructor's frees are ordered
+          // against the blend, not against this, and the stream is gone before they run.
+          CUDA_CHECK((cudaMaterializeLaplacianPyramids<float, float>(two, 3, stream)));
         }
         // Destroying a stream does not wait for its kernels. The contexts must
         // retain a dependency on that work without accessing the destroyed handle.
@@ -464,7 +474,7 @@ TEST(CudaBlendLifetime, ContextCleanupAfterCallerStreamDestruction) {
       } else {
         EXPECT_EQ(output, reference) << "variant=" << variant;
       }
-      if (variant < 3) {
+      if (variant != 3) {
         for (float value : output)
           ASSERT_NEAR(value, 7.0f, 1e-4f) << "variant=" << variant;
       }
@@ -797,6 +807,48 @@ TEST(CudaBlendBatchTest, SlicesAreIndependent) {
 }
 TEST(CudaBlendBatchTest, SlicesAreIndependentHalf) {
   check_slices_are_independent<__half>();
+}
+
+// The two-camera twin of CudaBlend3AlphaTest.ZeroWeightNegativeContributorKeepsTheSignOfZero.
+// BatchedBlendKernel is in the same position as BatchedBlendKernel3: its result is stored as it
+// stands, never passing through reconstruct_pixel()'s +0.0-seeded sum, so substituting a zero
+// pixel for a contributor the mask gave no weight would be visible in the sign of the result.
+TEST(CudaBlendAlphaTest, ZeroWeightNegativeContributorKeepsTheSignOfZero) {
+  constexpr int kWidth = 1;
+  constexpr int kHeight = 1;
+  constexpr int kChannels = 3;
+
+  // Weight 0 on image 1, so its product is -0.0 rather than the +0.0 a skip would give, and the
+  // surviving contributor is -0.0 too: -0.0 + -0.0 is -0.0, but +0.0 + -0.0 is +0.0.
+  const std::vector<float> image1{-5.0f, -5.0f, -5.0f};
+  const std::vector<float> image2{-0.0f, -0.0f, -0.0f};
+  const std::vector<float> mask{0.0f};
+
+  float *d1 = nullptr, *d2 = nullptr, *dmask = nullptr, *dout = nullptr;
+  const size_t bytes = image1.size() * sizeof(float);
+  CUDA_CHECK(cudaMalloc(&d1, bytes));
+  CUDA_CHECK(cudaMalloc(&d2, bytes));
+  CUDA_CHECK(cudaMalloc(&dmask, mask.size() * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&dout, bytes));
+  CUDA_CHECK(cudaMemcpy(d1, image1.data(), bytes, cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(d2, image2.data(), bytes, cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(dmask, mask.data(), mask.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+  CUDA_CHECK((cudaBatchedAlphaBlend<float, float>(
+      d1, d2, dmask, dout, kWidth, kHeight, kChannels, /*batchSize=*/1, /*stream=*/0)));
+  CUDA_CHECK(cudaDeviceSynchronize());
+
+  std::vector<float> out(image1.size(), 1.0f);
+  CUDA_CHECK(cudaMemcpy(out.data(), dout, bytes, cudaMemcpyDeviceToHost));
+  for (int c = 0; c < kChannels; ++c) {
+    EXPECT_EQ(out[c], 0.0f) << "channel " << c;
+    EXPECT_TRUE(std::signbit(out[c])) << "channel " << c << " lost the negative zero";
+  }
+
+  CUDA_CHECK(cudaFree(d1));
+  CUDA_CHECK(cudaFree(d2));
+  CUDA_CHECK(cudaFree(dmask));
+  CUDA_CHECK(cudaFree(dout));
 }
 
 // The pyramid launches dispatch on a channel count in [1, 4]. Anything else used to fall through
