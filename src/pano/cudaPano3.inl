@@ -388,8 +388,15 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano3<T_pipeline, T
 
   const std::array<CudaMat<T_compute>*, 3> full = {
       stitch_context.cudaFull0.get(), stitch_context.cudaFull1.get(), stitch_context.cudaFull2.get()};
-  for (CudaMat<T_compute>* scratch : full) {
-    CUDA_RETURN_IF_ERROR(cudaMemsetAsync(scratch->data(), 0, scratch->size(), stream));
+  // cudaFull0 doubles as the blend destination and is rewritten end to end every frame, so it is
+  // cleared every frame. The other two are only ever written by their own remap; see
+  // scratch_needs_clear.
+  CUDA_RETURN_IF_ERROR(cudaMemsetAsync(full[0]->data(), 0, full[0]->size(), stream));
+  if (stitch_context.scratch_needs_clear) {
+    for (size_t i = 1; i < full.size(); ++i) {
+      CUDA_RETURN_IF_ERROR(cudaMemsetAsync(full[i]->data(), 0, full[i]->size(), stream));
+    }
+    stitch_context.scratch_needs_clear = stitch_context.compact_workspace;
   }
   if (stitch_context.minimizes_blend) {
     CUDA_RETURN_IF_ERROR(render_hard_seam());
@@ -464,6 +471,7 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano3<T_pipeline, T
     const CudaMat<T_input>& inputImage2,
     cudaStream_t stream,
     std::unique_ptr<CudaMat<T_pipeline>>&& canvas) {
+  latch_remap_route(/*fused=*/false);
   return process_impl(
       inputImage0, inputImage1, inputImage2, *stitch_context_, *canvas_manager_, stream, std::move(canvas));
 }
@@ -502,6 +510,7 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano3<T_pipeline, T
     if (!canvas->is_valid())
       return CudaStatus(cudaErrorMemoryAllocation, "Could not allocate panorama output");
   }
+
   if (fused)
     return process_optimized(inputImage0, inputImage1, inputImage2, stream, std::move(canvas));
 

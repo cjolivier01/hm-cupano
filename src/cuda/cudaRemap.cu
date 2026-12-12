@@ -246,6 +246,64 @@ __global__ void BatchedRemapKernelExOffsetWithDestMap(
 }
 
 //------------------------------------------------------------------------------
+// Fused hard-seam remap for two images (select per-pixel input by dest map)
+//------------------------------------------------------------------------------
+
+// Gathers one pixel from `source`, leaving `out_pixel` alone when the pixel falls outside the
+// camera's remap grid or maps outside its frame. Taking the address of a kernel parameter (a
+// pointer or reference to the winning HardSeamSource) would force both parameter structs out of
+// parameter space into local memory, so the caller branches and passes each one directly instead.
+template <typename T, typename T_out>
+__device__ __forceinline__ void gather_hard_seam_pixel(
+    const HardSeamSource<T>& source,
+    int b,
+    int x,
+    int y,
+    T_out& out_pixel) {
+  const int rx = x - source.offsetX;
+  const int ry = y - source.offsetY;
+  if (rx < 0 || ry < 0 || rx >= source.remapW || ry >= source.remapH)
+    return;
+  const int mapIdx = ry * source.remapW + rx;
+  const int srcX = static_cast<int>(source.mapX[mapIdx]);
+  const int srcY = static_cast<int>(source.mapY[mapIdx]);
+  if (srcX < static_cast<int>(source.src.width) && srcY < static_cast<int>(source.src.height)) {
+    out_pixel = perform_cast<T_out>(*surface_ptr(source.src, b, srcX, srcY));
+  }
+}
+
+template <typename T, typename T_out>
+__global__ void BatchedRemapHardSeamKernel2(
+    const HardSeamSource<T> image0,
+    const HardSeamSource<T> image1,
+    T deflt,
+    const unsigned char* __restrict__ dest_image_map,
+    CudaSurface<T_out> dest,
+    int batchSize) {
+  int b = blockIdx.z;
+  if (b >= batchSize)
+    return;
+
+  int x = blockIdx.x * blockDim.x + threadIdx.x;
+  int y = blockIdx.y * blockDim.y + threadIdx.y;
+  if (x >= static_cast<int>(dest.width) || y >= static_cast<int>(dest.height))
+    return;
+
+  // Every destination pixel is written. The per-camera launches this replaces skipped the pixels
+  // they did not own, leaving those to a separate full-canvas clear; writing the default here
+  // produces the same value and retires the clear.
+  T_out out_pixel = remap_default<T_out>(deflt);
+
+  const unsigned char label = dest_image_map[y * static_cast<int>(dest.width) + x];
+  if (label == image0.label) {
+    gather_hard_seam_pixel(image0, b, x, y, out_pixel);
+  } else if (label == image1.label) {
+    gather_hard_seam_pixel(image1, b, x, y, out_pixel);
+  }
+  *surface_ptr(dest, b, x, y) = out_pixel;
+}
+
+//------------------------------------------------------------------------------
 // NEW: Fused hard-seam remap for N images (select per-pixel input by dest map)
 //------------------------------------------------------------------------------
 template <typename T, typename T_out>
@@ -268,29 +326,31 @@ __global__ void BatchedRemapHardSeamKernelN(
   if (x >= static_cast<int>(dest.width) || y >= static_cast<int>(dest.height))
     return;
 
+  // Every destination pixel is written, including the ones with no valid source. Those used to
+  // be left alone for a separate full-canvas cudaMemsetAsync to have blacked out beforehand;
+  // writing the black here costs nothing (the store happens either way) and removes a whole
+  // canvas-sized write pass from every frame. Callers must not assume the destination is
+  // preserved where a pixel has no source.
+  T_out out_pixel = T_out{};
+
   const int maskIdx = y * static_cast<int>(dest.width) + x;
   const int imageIndex = static_cast<int>(dest_image_map[maskIdx]);
-  if (imageIndex < 0 || imageIndex >= n_images)
-    return;
-
-  const int2 off = offsets[imageIndex];
-  const int2 sz = sizes[imageIndex];
-  const int rx = x - off.x;
-  const int ry = y - off.y;
-  if (rx < 0 || ry < 0 || rx >= sz.x || ry >= sz.y)
-    return;
-
-  const int mapIdx = ry * sz.x + rx;
-  const int srcX = static_cast<int>(mapX_ptrs[imageIndex][mapIdx]);
-  const int srcY = static_cast<int>(mapY_ptrs[imageIndex][mapIdx]);
-
-  if (srcX == kUnmappedPositionValue)
-    return;
-
-  const CudaSurface<T> src = inputs[imageIndex];
-  if (srcX < static_cast<int>(src.width) && srcY < static_cast<int>(src.height)) {
-    *surface_ptr(dest, b, x, y) = perform_cast<T_out>(*surface_ptr(src, b, srcX, srcY));
+  if (imageIndex >= 0 && imageIndex < n_images) {
+    const int2 off = offsets[imageIndex];
+    const int2 sz = sizes[imageIndex];
+    const int rx = x - off.x;
+    const int ry = y - off.y;
+    if (rx >= 0 && ry >= 0 && rx < sz.x && ry < sz.y) {
+      const int mapIdx = ry * sz.x + rx;
+      const int srcX = static_cast<int>(mapX_ptrs[imageIndex][mapIdx]);
+      const int srcY = static_cast<int>(mapY_ptrs[imageIndex][mapIdx]);
+      const CudaSurface<T> src = inputs[imageIndex];
+      if (srcX != kUnmappedPositionValue && srcX < static_cast<int>(src.width) && srcY < static_cast<int>(src.height)) {
+        out_pixel = perform_cast<T_out>(*surface_ptr(src, b, srcX, srcY));
+      }
+    }
   }
+  *surface_ptr(dest, b, x, y) = out_pixel;
 }
 
 } // anonymous namespace
@@ -311,7 +371,7 @@ cudaError_t batched_remap_kernel_ex(
     T_in deflt,
     int batchSize,
     cudaStream_t stream) {
-  dim3 blockDim(16, 16, 1);
+  dim3 blockDim(32, 8, 1);
   dim3 gridDim((destW + blockDim.x - 1) / blockDim.x, (destH + blockDim.y - 1) / blockDim.y, batchSize);
   BatchedRemapKernelEx<T_in, T_out>
       <<<gridDim, blockDim, 0, stream>>>(d_src, srcW, srcH, d_dest, destW, destH, d_mapX, d_mapY, deflt, batchSize);
@@ -336,7 +396,7 @@ cudaError_t batched_remap_kernel_ex_offset(
     int offsetY,
     bool no_unmapped_write,
     cudaStream_t stream) {
-  dim3 blockDim(16, 16, 1);
+  dim3 blockDim(32, 8, 1);
   dim3 gridDim((remapW + blockDim.x - 1) / blockDim.x, (remapH + blockDim.y - 1) / blockDim.y, batchSize);
   BatchedRemapKernelExOffset<T_in, T_out><<<gridDim, blockDim, 0, stream>>>(
       src, dest, d_mapX, d_mapY, deflt, batchSize, remapW, remapH, offsetX, offsetY, no_unmapped_write);
@@ -368,7 +428,7 @@ cudaError_t batched_remap_kernel_ex_offset_roi(
   if (roiX + roiW > remapW || roiY + roiH > remapH)
     return cudaErrorInvalidValue;
 
-  dim3 blockDim(16, 16, 1);
+  dim3 blockDim(32, 8, 1);
   dim3 gridDim((roiW + blockDim.x - 1) / blockDim.x, (roiH + blockDim.y - 1) / blockDim.y, batchSize);
   BatchedRemapKernelExOffsetROI<T_in, T_out><<<gridDim, blockDim, 0, stream>>>(
       src,
@@ -407,10 +467,29 @@ cudaError_t batched_remap_kernel_ex_offset_with_dest_map(
     int offsetX,
     int offsetY,
     cudaStream_t stream) {
-  dim3 blockDim(16, 16, 1);
+  dim3 blockDim(32, 8, 1);
   dim3 gridDim((remapW + blockDim.x - 1) / blockDim.x, (remapH + blockDim.y - 1) / blockDim.y, batchSize);
   BatchedRemapKernelExOffsetWithDestMap<T_in, T_out><<<gridDim, blockDim, 0, stream>>>(
       src, dest, d_mapX, d_mapY, deflt, this_image_index, dest_image_map, batchSize, remapW, remapH, offsetX, offsetY);
+  return cudaGetLastError();
+}
+
+template <typename T, typename T_out>
+cudaError_t batched_remap_hard_seam_kernel_2(
+    const HardSeamSource<T>& image0,
+    const HardSeamSource<T>& image1,
+    T deflt,
+    const unsigned char* dest_image_map,
+    CudaSurface<T_out> dest,
+    int batchSize,
+    cudaStream_t stream) {
+  dim3 blockDim(32, 8, 1);
+  dim3 gridDim(
+      (static_cast<int>(dest.width) + blockDim.x - 1) / blockDim.x,
+      (static_cast<int>(dest.height) + blockDim.y - 1) / blockDim.y,
+      batchSize);
+  BatchedRemapHardSeamKernel2<T, T_out>
+      <<<gridDim, blockDim, 0, stream>>>(image0, image1, deflt, dest_image_map, dest, batchSize);
   return cudaGetLastError();
 }
 
@@ -426,7 +505,7 @@ cudaError_t batched_remap_hard_seam_kernel_n(
     CudaSurface<T_out> dest,
     int batchSize,
     cudaStream_t stream) {
-  dim3 blockDim(16, 16, 1);
+  dim3 blockDim(32, 8, 1);
   dim3 gridDim(
       (static_cast<int>(dest.width) + blockDim.x - 1) / blockDim.x,
       (static_cast<int>(dest.height) + blockDim.y - 1) / blockDim.y,
@@ -554,6 +633,21 @@ INSTANTIATE_BATCHED_REMAP_KERNEL_EX_OFFSET_WITH_DEST_MAP(half4, half4)
 // Instantiate for __half input and __half output:
 INSTANTIATE_BATCHED_REMAP_KERNEL_EX_OFFSET_WITH_DEST_MAP(__half, __half)
 
+#define INSTANTIATE_BATCHED_REMAP_HARD_SEAM_2(T)         \
+  template cudaError_t batched_remap_hard_seam_kernel_2( \
+      const HardSeamSource<T>&, const HardSeamSource<T>&, T, const unsigned char*, CudaSurface<T>, int, cudaStream_t);
+
+INSTANTIATE_BATCHED_REMAP_HARD_SEAM_2(uchar3)
+INSTANTIATE_BATCHED_REMAP_HARD_SEAM_2(uchar4)
+INSTANTIATE_BATCHED_REMAP_HARD_SEAM_2(float3)
+INSTANTIATE_BATCHED_REMAP_HARD_SEAM_2(float4)
+INSTANTIATE_BATCHED_REMAP_HARD_SEAM_2(half4)
+// The two-camera hard seam used to run one batched_remap_kernel_ex_offset_with_dest_map per
+// camera, so every type that has an instantiation there needs one here too.
+INSTANTIATE_BATCHED_REMAP_HARD_SEAM_2(float1)
+INSTANTIATE_BATCHED_REMAP_HARD_SEAM_2(uchar1)
+INSTANTIATE_BATCHED_REMAP_HARD_SEAM_2(__half)
+
 #define INSTANTIATE_BATCHED_REMAP_HARD_SEAM_N(T)         \
   template cudaError_t batched_remap_hard_seam_kernel_n( \
       const CudaSurface<T>*,                             \
@@ -576,6 +670,14 @@ INSTANTIATE_BATCHED_REMAP_HARD_SEAM_N(half4)
 INSTANTIATE_BATCHED_REMAP_KERNEL_EX_OFFSET(Rgb10A2, half4)
 INSTANTIATE_BATCHED_REMAP_KERNEL_EX_OFFSET_ROI(Rgb10A2, half4)
 INSTANTIATE_BATCHED_REMAP_KERNEL_EX_OFFSET_WITH_DEST_MAP(Rgb10A2, half4)
+template cudaError_t batched_remap_hard_seam_kernel_2<Rgb10A2, half4>(
+    const HardSeamSource<Rgb10A2>&,
+    const HardSeamSource<Rgb10A2>&,
+    Rgb10A2,
+    const unsigned char*,
+    CudaSurface<half4>,
+    int,
+    cudaStream_t);
 template cudaError_t batched_remap_hard_seam_kernel_n<Rgb10A2, half4>(
     const CudaSurface<Rgb10A2>*,
     const unsigned short* const*,

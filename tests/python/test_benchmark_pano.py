@@ -43,9 +43,15 @@ def test_generated_inputs_have_valid_seam_ownership(tmp_path: Path) -> None:
             seam = np.array(seam_image)
 
         assert seam.shape == (height, width + (config.num_images - 1) * stride)
+        if config.layout == "2x":
+            # Pin the two values the generator writes before reading labels out of them, so a
+            # generator that changed them fails here rather than on an empty column search below.
+            assert set(np.unique(seam).tolist()) == {0, 255}
         for index in range(config.num_images):
+            # A 2x seam is grayscale, and ControlMasks::load inverts it: the darkest value
+            # becomes label 1, which is the camera at x=0. So image 0 owns the black side.
             expected_label = (
-                (255 if index == 0 else 0) if config.layout == "2x" else index
+                (0 if index == 0 else 255) if config.layout == "2x" else index
             )
             columns = np.flatnonzero(np.any(seam == expected_label, axis=0))
             assert columns.size > 0

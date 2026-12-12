@@ -36,6 +36,13 @@ struct StitchingContextN {
 
   // Soft seam: N compute buffers and N-channel mask
   std::vector<std::unique_ptr<CudaMat<T_compute>>> cudaFull; // size N
+
+  // Per-frame clearing of the remap scratch is only needed for buffers something else writes.
+  // The remap covers each camera's projected footprint, which the control maps fix for the life
+  // of the stitcher, so pixels outside it keep whatever the first clear left there. The blend
+  // destination is the exception - it is overwritten end to end every frame - and a compact
+  // workspace aliases the pyramid scratch onto all of them, so there nothing can be hoisted.
+  bool scratch_needs_clear{true};
   // Cached raw pointers to cudaFull buffers for blending (length N).
   std::vector<const BaseScalar_t<T_compute>*> cudaFull_raw;
   // Soft seam output; compact mode borrows the first remapped input after its last use.

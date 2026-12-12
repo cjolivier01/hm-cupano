@@ -501,3 +501,352 @@ TEST(CudaBlend3SmallTest, DisabledMaskPyramidCacheTracksInPlaceUpdates) {
     EXPECT_NEAR(value, 100.0f, kEpsilon);
   }
 }
+
+namespace {
+
+// Deterministic, per-slice-distinct test content. The slice index has to change the pixels or a
+// kernel that ignored it would still produce the right answer.
+std::vector<float> make_batch_slice(int w, int h, int channels, int seed) {
+  std::vector<float> v(static_cast<size_t>(w) * h * channels);
+  for (size_t i = 0; i < v.size(); ++i) {
+    const int c = static_cast<int>(i % channels);
+    v[i] = (channels == 4 && c == 3) ? 255.0f : static_cast<float>((i * 37 + seed * 101) % 251);
+  }
+  return v;
+}
+
+float widen(float v) {
+  return v;
+}
+float widen(__half v) {
+  return __half2float(v);
+}
+
+template <typename T>
+std::vector<T> narrow(const std::vector<float>& values) {
+  std::vector<T> out(values.size());
+  for (size_t i = 0; i < values.size(); ++i)
+    out[i] = static_cast<T>(values[i]);
+  return out;
+}
+
+// Returns the blend widened back to float. The conversion is exact in that direction, so the
+// comparison stays bit for bit whatever T is.
+template <typename T>
+std::vector<float> run_blend_3(
+    const std::vector<float>& img1,
+    const std::vector<float>& img2,
+    const std::vector<float>& img3,
+    const std::vector<float>& mask,
+    int w,
+    int h,
+    int channels,
+    int levels,
+    int batch,
+    bool reuse_inputs) {
+  const std::vector<T> h1 = narrow<T>(img1), h2 = narrow<T>(img2), h3 = narrow<T>(img3), hm = narrow<T>(mask);
+  const size_t pixels = static_cast<size_t>(w) * h * channels * batch;
+  T *d1 = nullptr, *d2 = nullptr, *d3 = nullptr, *dm = nullptr, *dout = nullptr;
+  EXPECT_EQ(cudaMalloc(&d1, h1.size() * sizeof(T)), cudaSuccess);
+  EXPECT_EQ(cudaMalloc(&d2, h2.size() * sizeof(T)), cudaSuccess);
+  EXPECT_EQ(cudaMalloc(&d3, h3.size() * sizeof(T)), cudaSuccess);
+  EXPECT_EQ(cudaMalloc(&dm, hm.size() * sizeof(T)), cudaSuccess);
+  EXPECT_EQ(cudaMalloc(&dout, pixels * sizeof(T)), cudaSuccess);
+  EXPECT_EQ(cudaMemcpy(d1, h1.data(), h1.size() * sizeof(T), cudaMemcpyHostToDevice), cudaSuccess);
+  EXPECT_EQ(cudaMemcpy(d2, h2.data(), h2.size() * sizeof(T), cudaMemcpyHostToDevice), cudaSuccess);
+  EXPECT_EQ(cudaMemcpy(d3, h3.data(), h3.size() * sizeof(T), cudaMemcpyHostToDevice), cudaSuccess);
+  EXPECT_EQ(cudaMemcpy(dm, hm.data(), hm.size() * sizeof(T), cudaMemcpyHostToDevice), cudaSuccess);
+  EXPECT_EQ(cudaMemset(dout, 0, pixels * sizeof(T)), cudaSuccess);
+
+  {
+    CudaBatchLaplacianBlendContext3<T> ctx(w, h, levels, batch, reuse_inputs);
+    EXPECT_EQ((cudaBatchedLaplacianBlendWithContext3<T, float>(d1, d2, d3, dm, dout, ctx, channels, 0)), cudaSuccess);
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  }
+
+  std::vector<T> raw(pixels);
+  EXPECT_EQ(cudaMemcpy(raw.data(), dout, pixels * sizeof(T), cudaMemcpyDeviceToHost), cudaSuccess);
+  cudaFree(d1);
+  cudaFree(d2);
+  cudaFree(d3);
+  cudaFree(dm);
+  cudaFree(dout);
+  std::vector<float> out(pixels);
+  for (size_t i = 0; i < pixels; ++i)
+    out[i] = widen(raw[i]);
+  return out;
+}
+
+template <typename T>
+void check_slices_are_independent() {
+  constexpr int w = 20;
+  constexpr int h = 14;
+
+  // The three weights differ from each other and from their neighbours in both axes, so swapping
+  // two images, or reading a pixel from the wrong row, changes the answer. Periods 7 and 11 are
+  // coprime with w = 20 and with each other, so no two rows and no two columns repeat.
+  std::vector<float> mask(static_cast<size_t>(w) * h * 3);
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; ++x) {
+      const size_t i = (static_cast<size_t>(y) * w + x) * 3;
+      const float m1 = static_cast<float>((x * 3 + y) % 7) / 6.0f;
+      const float m2 = (1.0f - m1) * (static_cast<float>((x + y * 5) % 11) / 10.0f);
+      mask[i] = m1;
+      mask[i + 1] = m2;
+      mask[i + 2] = 1.0f - m1 - m2;
+    }
+  }
+
+  for (int channels : {3, 4}) {
+    std::vector<std::vector<float>> a, b, batched;
+    for (int i = 0; i < 3; ++i) {
+      a.push_back(make_batch_slice(w, h, channels, i + 1));
+      b.push_back(make_batch_slice(w, h, channels, i + 11));
+      std::vector<float> both = a.back();
+      both.insert(both.end(), b.back().begin(), b.back().end());
+      batched.push_back(std::move(both));
+    }
+
+    // A single-level pyramid skips the Gaussian, Laplacian and reconstruction launches entirely
+    // and runs only the blend, so it indexes slices through a different set of kernels.
+    for (int levels : {1, 3}) {
+      for (bool reuse_inputs : {false, true}) {
+        const std::vector<float> ref_a =
+            run_blend_3<T>(a[0], a[1], a[2], mask, w, h, channels, levels, 1, reuse_inputs);
+        const std::vector<float> ref_b =
+            run_blend_3<T>(b[0], b[1], b[2], mask, w, h, channels, levels, 1, reuse_inputs);
+        const std::vector<float> out =
+            run_blend_3<T>(batched[0], batched[1], batched[2], mask, w, h, channels, levels, 2, reuse_inputs);
+
+        SCOPED_TRACE(
+            "channels=" + std::to_string(channels) + " levels=" + std::to_string(levels) +
+            " reuse_inputs=" + std::to_string(reuse_inputs));
+        ASSERT_EQ(out.size(), ref_a.size() + ref_b.size());
+        for (size_t i = 0; i < ref_a.size(); ++i) {
+          ASSERT_EQ(out[i], ref_a[i]) << "slice 0 element " << i;
+          ASSERT_EQ(out[ref_a.size() + i], ref_b[i]) << "slice 1 element " << i;
+        }
+      }
+    }
+  }
+}
+
+} // namespace
+
+// Every pyramid kernel indexes its buffers by blockIdx.z, and nothing else in this suite runs with
+// more than one slice. Blending two distinct slices together must give each slice exactly what it
+// would have got on its own - bit for bit, since the arithmetic is identical either way.
+TEST(CudaBlend3BatchTest, SlicesAreIndependent) {
+  check_slices_are_independent<float>();
+}
+TEST(CudaBlend3BatchTest, SlicesAreIndependentHalf) {
+  check_slices_are_independent<__half>();
+}
+
+// `0 * value` is -0.0 when the value is negative, and BatchedBlendKernel3 sums its three
+// products as one expression with no +0.0 seed, so a blended pixel that comes out zero keeps
+// that sign. Substituting zero for a contributor the mask gave no weight would turn it into
+// +0.0 - different bits for float and half outputs, and reachable through this entry point
+// with any caller-supplied mask. Pin master's answer.
+TEST(CudaBlend3AlphaTest, ZeroWeightNegativeContributorKeepsTheSignOfZero) {
+  constexpr int kWidth = 1;
+  constexpr int kHeight = 1;
+  constexpr int kChannels = 3;
+
+  // Weights 0, 0, 1. The surviving contributor is -0.0, so every product is -0.0 and so is the
+  // sum. Had the zero-weight images been skipped, the two skipped products would be +0.0.
+  const std::vector<float> image1{-5.0f, -5.0f, -5.0f};
+  const std::vector<float> image2{-3.0f, -3.0f, -3.0f};
+  const std::vector<float> image3{-0.0f, -0.0f, -0.0f};
+  const std::vector<float> mask{0.0f, 0.0f, 1.0f};
+
+  float *d1 = nullptr, *d2 = nullptr, *d3 = nullptr, *dmask = nullptr, *dout = nullptr;
+  const size_t bytes = image1.size() * sizeof(float);
+  CUDA_CHECK(cudaMalloc(&d1, bytes));
+  CUDA_CHECK(cudaMalloc(&d2, bytes));
+  CUDA_CHECK(cudaMalloc(&d3, bytes));
+  CUDA_CHECK(cudaMalloc(&dmask, mask.size() * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&dout, bytes));
+  CUDA_CHECK(cudaMemcpy(d1, image1.data(), bytes, cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(d2, image2.data(), bytes, cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(d3, image3.data(), bytes, cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(dmask, mask.data(), mask.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+  CUDA_CHECK((cudaBatchedAlphaBlend3<float, float>(
+      d1, d2, d3, dmask, dout, kWidth, kHeight, kChannels, /*batchSize=*/1, /*stream=*/0)));
+  CUDA_CHECK(cudaDeviceSynchronize());
+
+  std::vector<float> out(image1.size(), 1.0f);
+  CUDA_CHECK(cudaMemcpy(out.data(), dout, bytes, cudaMemcpyDeviceToHost));
+  for (int c = 0; c < kChannels; ++c) {
+    EXPECT_EQ(out[c], 0.0f) << "channel " << c;
+    EXPECT_TRUE(std::signbit(out[c])) << "channel " << c << " lost the negative zero";
+  }
+
+  CUDA_CHECK(cudaFree(d1));
+  CUDA_CHECK(cudaFree(d2));
+  CUDA_CHECK(cudaFree(d3));
+  CUDA_CHECK(cudaFree(dmask));
+  CUDA_CHECK(cudaFree(dout));
+}
+
+// The three-image pyramid launches are instantiated for 3 and 4 channels only. A count outside
+// that range used to fall through the dispatch, launch nothing and report success, handing the
+// caller an untouched output buffer and an ok status. The rejection is only worth anything if a
+// supported count still goes all the way through, so check that too.
+TEST(CudaBlend3SmallTest, RejectsUnsupportedChannelCounts) {
+  constexpr int w = 8, h = 6, batch = 1, levels = 2, channels = 4;
+  const size_t values = static_cast<size_t>(w) * h * batch * channels;
+  // Opaque alpha, so the diagnostic build's PRINT_STRANGE_ALPHAS has nothing to say about this.
+  // The three-image API takes a 3-channel seam mask laid out [H x W x 3], not a single-channel
+  // one; sizing this w * h reads 2/3 of it out of bounds on both the device and the host side.
+  std::vector<float> host(values, 1.0f), host_mask(static_cast<size_t>(w) * h * 3, 1.0f / 3.0f), host_out(values, 0.0f);
+  for (size_t i = channels - 1; i < values; i += channels)
+    host[i] = 255.0f;
+  float *d_image = nullptr, *d_mask = nullptr, *d_out = nullptr;
+  cudaStream_t stream;
+  CUDA_CHECK(cudaStreamCreate(&stream));
+  CUDA_CHECK(cudaMalloc(&d_image, values * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&d_mask, host_mask.size() * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&d_out, values * sizeof(float)));
+  CUDA_CHECK(cudaMemcpy(d_image, host.data(), values * sizeof(float), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(d_mask, host_mask.data(), host_mask.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+  for (const int bad : {-1, 0, 2, 5}) {
+    CudaBatchLaplacianBlendContext3<float> context(w, h, levels, batch);
+    EXPECT_EQ(
+        (cudaBatchedLaplacianBlendWithContext3<float, float>(
+            d_image, d_image, d_image, d_mask, d_out, context, bad, stream, false)),
+        cudaErrorInvalidValue)
+        << "channels=" << bad;
+    CudaBatchLaplacianBlendContext3<float> optimized_context(w, h, levels, batch);
+    EXPECT_EQ(
+        (cudaBatchedLaplacianBlendOptimized3<float, float>(
+            d_image, d_image, d_image, d_mask, d_out, optimized_context, bad, stream)),
+        cudaErrorInvalidValue)
+        << "channels=" << bad;
+    EXPECT_EQ(
+        (cudaBatchedLaplacianBlend3<float, float>(
+            host.data(),
+            host.data(),
+            host.data(),
+            host_mask.data(),
+            host_out.data(),
+            w,
+            h,
+            bad,
+            levels,
+            batch,
+            stream)),
+        cudaErrorInvalidValue)
+        << "channels=" << bad;
+  }
+
+  CudaBatchLaplacianBlendContext3<float> context(w, h, levels, batch);
+  EXPECT_EQ(
+      (cudaBatchedLaplacianBlendWithContext3<float, float>(
+          d_image, d_image, d_image, d_mask, d_out, context, channels, stream, false)),
+      cudaSuccess);
+  EXPECT_EQ(
+      (cudaBatchedLaplacianBlend3<float, float>(
+          host.data(),
+          host.data(),
+          host.data(),
+          host_mask.data(),
+          host_out.data(),
+          w,
+          h,
+          channels,
+          levels,
+          batch,
+          stream)),
+      cudaSuccess);
+  CudaBatchLaplacianBlendContext3<float> optimized_context(w, h, levels, batch);
+  EXPECT_EQ(
+      (cudaBatchedLaplacianBlendOptimized3<float, float>(
+          d_image, d_image, d_image, d_mask, d_out, optimized_context, channels, stream)),
+      cudaSuccess);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+
+  CUDA_CHECK(cudaFree(d_image));
+  CUDA_CHECK(cudaFree(d_mask));
+  CUDA_CHECK(cudaFree(d_out));
+  CUDA_CHECK(cudaStreamDestroy(stream));
+}
+
+// cudaBatchedLaplacianBlendOptimized3() binds level 0 - the caller's images, mask and output - on
+// every call. It used to bind them only when it was the call that initialized the context, which
+// left two ways to get a successful call that ignores its own arguments.
+TEST(CudaBlend3SmallTest, OptimizedBlenderBindsLevelZeroOnEveryCall) {
+  constexpr int w = 9, h = 7, batch = 1, channels = 4;
+  const size_t values = static_cast<size_t>(w) * h * batch * channels;
+  const size_t mask_values = static_cast<size_t>(w) * h * 3;
+
+  auto make = [&](float base) {
+    std::vector<float> v(values);
+    for (size_t i = 0; i < values; ++i)
+      v[i] = (i % channels == channels - 1) ? 255.0f : base + static_cast<float>(i % 23);
+    return v;
+  };
+  const std::vector<float> host_a = make(1.0f), host_b = make(97.0f);
+  const std::vector<float> host_mask(mask_values, 1.0f / 3.0f);
+
+  cudaStream_t stream;
+  CUDA_CHECK(cudaStreamCreate(&stream));
+  float *d_a = nullptr, *d_b = nullptr, *d_mask = nullptr, *d_out = nullptr, *d_ref = nullptr;
+  CUDA_CHECK(cudaMalloc(&d_a, values * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&d_b, values * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&d_mask, mask_values * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&d_out, values * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&d_ref, values * sizeof(float)));
+  CUDA_CHECK(cudaMemcpy(d_a, host_a.data(), values * sizeof(float), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(d_b, host_b.data(), values * sizeof(float), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(d_mask, host_mask.data(), mask_values * sizeof(float), cudaMemcpyHostToDevice));
+
+  // Not CUDA_CHECK: it expands to a bare `return`, which cannot deduce this lambda's type.
+  auto download = [&](const float* d) {
+    std::vector<float> v(values);
+    EXPECT_EQ(cudaMemcpy(v.data(), d, values * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+    return v;
+  };
+
+  // Two levels, so the reconstruct loop runs and the level-0 reconstruct writes d_out directly:
+  // this isolates the stale input bindings. The reference blender initializes the context with
+  // image A, then the optimized blender runs on the same context with image B.
+  {
+    CudaBatchLaplacianBlendContext3<float> fresh(w, h, 2, batch);
+    CUDA_CHECK(
+        (cudaBatchedLaplacianBlendOptimized3<float, float>(d_b, d_b, d_b, d_mask, d_ref, fresh, channels, stream)));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+  }
+  {
+    CudaBatchLaplacianBlendContext3<float> shared(w, h, 2, batch);
+    CUDA_CHECK((cudaBatchedLaplacianBlendWithContext3<float, float>(
+        d_a, d_a, d_a, d_mask, d_out, shared, channels, stream, false)));
+    CUDA_CHECK(
+        (cudaBatchedLaplacianBlendOptimized3<float, float>(d_b, d_b, d_b, d_mask, d_out, shared, channels, stream)));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+  }
+  EXPECT_EQ(download(d_out), download(d_ref)) << "optimized blend on a shared context ignored its own images";
+
+  // One level: the reconstruct loop does not run, so the memcpy to d_reconstruct[0] is the only
+  // write to the output. A second call on the same context has to land on the second output.
+  CUDA_CHECK(cudaMemset(d_out, 0, values * sizeof(float)));
+  {
+    CudaBatchLaplacianBlendContext3<float> shared(w, h, 1, batch);
+    CUDA_CHECK(
+        (cudaBatchedLaplacianBlendOptimized3<float, float>(d_a, d_a, d_a, d_mask, d_ref, shared, channels, stream)));
+    CUDA_CHECK(
+        (cudaBatchedLaplacianBlendOptimized3<float, float>(d_b, d_b, d_b, d_mask, d_out, shared, channels, stream)));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+  }
+  const std::vector<float> single_level = download(d_out);
+  EXPECT_NE(single_level, std::vector<float>(values, 0.0f)) << "second single-level call never wrote its output";
+
+  CUDA_CHECK(cudaFree(d_a));
+  CUDA_CHECK(cudaFree(d_b));
+  CUDA_CHECK(cudaFree(d_mask));
+  CUDA_CHECK(cudaFree(d_out));
+  CUDA_CHECK(cudaFree(d_ref));
+  CUDA_CHECK(cudaStreamDestroy(stream));
+}

@@ -32,9 +32,9 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano3<T_pipeline, T
   assert(inputImage2.batch_size() == stitch_context.batch_size());
   assert(canvas->batch_size() == stitch_context.batch_size());
 
-  if (stitch_context.is_hard_seam() || stitch_context.minimizes_blend) {
-    CUDA_RETURN_IF_ERROR(cudaMemsetAsync(canvas->data(), 0, canvas->size(), stream));
-  }
+  // No canvas clear: the two paths that used to need one - a hard seam, and the hard baseline
+  // under minimized blending - both run launchFusedRemapHardSeam3 over the whole canvas, and it
+  // writes every pixel, black where the owning camera has no valid source.
 
   if (stitch_context.is_hard_seam()) {
     CUDA_RETURN_IF_ERROR(launchFusedRemapHardSeam3(
@@ -71,9 +71,17 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano3<T_pipeline, T
         stream));
   }
 
+  // cudaFull0 doubles as the blend destination and is rewritten end to end every frame, so it is
+  // cleared every frame. The other two are only ever written by their own remap; see
+  // scratch_needs_clear.
   CUDA_RETURN_IF_ERROR(cudaMemsetAsync(stitch_context.cudaFull0->data(), 0, stitch_context.cudaFull0->size(), stream));
-  CUDA_RETURN_IF_ERROR(cudaMemsetAsync(stitch_context.cudaFull1->data(), 0, stitch_context.cudaFull1->size(), stream));
-  CUDA_RETURN_IF_ERROR(cudaMemsetAsync(stitch_context.cudaFull2->data(), 0, stitch_context.cudaFull2->size(), stream));
+  if (stitch_context.scratch_needs_clear) {
+    CUDA_RETURN_IF_ERROR(
+        cudaMemsetAsync(stitch_context.cudaFull1->data(), 0, stitch_context.cudaFull1->size(), stream));
+    CUDA_RETURN_IF_ERROR(
+        cudaMemsetAsync(stitch_context.cudaFull2->data(), 0, stitch_context.cudaFull2->size(), stream));
+    stitch_context.scratch_needs_clear = stitch_context.compact_workspace;
+  }
   CUDA_RETURN_IF_ERROR(launchFusedRemapToFullKernel3(
       inputImage0,
       inputImage1,
@@ -128,6 +136,7 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano3<T_pipeline, T
         const CudaMat<T_input>& inputImage2,
         cudaStream_t stream,
         std::unique_ptr<CudaMat<T_pipeline>>&& canvas) {
+  latch_remap_route(/*fused=*/true);
   return process_impl_optimized(
       inputImage0, inputImage1, inputImage2, *stitch_context_, *canvas_manager_, stream, std::move(canvas));
 }

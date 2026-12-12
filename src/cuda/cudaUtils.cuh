@@ -15,6 +15,64 @@ __device__ T clamp(const TLO& lo, const T& val, const THI& hi) {
   return val < T(lo) ? T(lo) : (val > T(hi) ? T(hi) : val);
 }
 
+//------------------------------------------------------------------------------
+// Whole-pixel access for the interleaved scalar buffers the blend pyramids use.
+//
+// The pyramid buffers are flat `T[batch * H * W * CHANNELS]` arrays of a scalar `T`, so the
+// natural way to write the kernels is one scalar load per channel. For a 4-channel pixel that
+// costs four LDGs where the hardware can move the whole pixel in one: 16 bytes for float, 8 for
+// __half, 4 for unsigned char. Reading through `Pixel<T, CHANNELS>` lets nvcc emit the single
+// wide access instead, without changing which values are read or the order they are combined in,
+// so results stay bit-identical.
+//
+// 3-channel pixels (12 and 6 bytes) have no such width and fall back to per-channel access.
+//
+// Alignment: every buffer involved comes from cudaMalloc/cudaMallocAsync (256-byte aligned) and is
+// indexed as `(y * width + x) * CHANNELS`, so a pixel's byte offset is always a multiple of
+// `sizeof(T) * CHANNELS`. The wide access is therefore always naturally aligned.
+//------------------------------------------------------------------------------
+template <typename T, int CHANNELS>
+struct PixelVectorBytes {
+  static constexpr int kBytes = static_cast<int>(sizeof(T)) * CHANNELS;
+  static constexpr int value = (kBytes == 4 || kBytes == 8 || kBytes == 16) ? kBytes : 0;
+};
+
+template <typename T, int CHANNELS>
+struct alignas(PixelVectorBytes<T, CHANNELS>::value ? PixelVectorBytes<T, CHANNELS>::value : alignof(T)) Pixel {
+  T c[CHANNELS];
+
+  __device__ __forceinline__ T& operator[](int i) {
+    return c[i];
+  }
+  __device__ __forceinline__ const T& operator[](int i) const {
+    return c[i];
+  }
+};
+
+template <typename T, int CHANNELS>
+__device__ __forceinline__ Pixel<T, CHANNELS> load_pixel(const T* p) {
+  if constexpr (PixelVectorBytes<T, CHANNELS>::value != 0) {
+    return *reinterpret_cast<const Pixel<T, CHANNELS>*>(p);
+  } else {
+    Pixel<T, CHANNELS> out;
+#pragma unroll
+    for (int i = 0; i < CHANNELS; ++i)
+      out.c[i] = p[i];
+    return out;
+  }
+}
+
+template <typename T, int CHANNELS>
+__device__ __forceinline__ void store_pixel(T* p, const Pixel<T, CHANNELS>& v) {
+  if constexpr (PixelVectorBytes<T, CHANNELS>::value != 0) {
+    *reinterpret_cast<Pixel<T, CHANNELS>*>(p) = v;
+  } else {
+#pragma unroll
+    for (int i = 0; i < CHANNELS; ++i)
+      p[i] = v.c[i];
+  }
+}
+
 template <typename F_dest, typename F, typename COMPUTE_F = float>
 __device__ inline unsigned char round_to_uchar(const F& x) {
   COMPUTE_F x_rounded = static_cast<COMPUTE_F>(x) /* + 0.5f*/;
@@ -94,6 +152,11 @@ __device__ inline half4 perform_cast(const Rgb10A2& src) {
 }
 
 // An invalid remap must stay transparent; it is not a valid packed black sample.
+//
+// Identical to perform_cast for every type pair but one: perform_cast<half4>(Rgb10A2) forces
+// alpha to 255, because a packed sample carries no usable alpha bits and a *valid* one is opaque.
+// That is exactly wrong for a pixel no camera maps to, hence the specialization below. Keep the
+// two in step if perform_cast's alpha handling changes.
 template <typename T_out, typename T_in>
 __device__ inline T_out remap_default(const T_in& value) {
   return perform_cast<T_out>(value);

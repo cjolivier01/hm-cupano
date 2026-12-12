@@ -49,6 +49,14 @@ int main(int argc, char** argv) {
   int num_levels = 6;
 #endif
 
+  // Blend-operator selection. Default "auto" keeps the historical meaning of --levels, in which 0
+  // is a hard seam and anything else is a Laplacian pyramid of that depth.
+  std::string blend_mode = "auto";
+  float feather_fraction = hm::pano::BlendSettings::kDefaultFeatherFraction;
+  int minimize_blend = 1;
+  int compact_workspace = 0;
+  int iterations = 100;
+
   // Define the long options.
   // The 'val' field provides a short option equivalent.
   static struct option long_options[] = {
@@ -60,6 +68,11 @@ int main(int argc, char** argv) {
       {"output", required_argument, 0, 'o'}, // --output <value>
       {"cuda-device", required_argument, 0, 'c'}, // --cuda-device <value>
       {"batch-size", required_argument, 0, 'b'}, // --batch-size <value>
+      {"blend-mode", required_argument, 0, 'm'}, // --blend-mode hard|laplacian|alpha|auto
+      {"feather", required_argument, 0, 'f'}, // --feather <fraction>
+      {"minimize", required_argument, 0, 'M'}, // --minimize 0|1
+      {"compact", required_argument, 0, 'C'}, // --compact 0|1
+      {"iterations", required_argument, 0, 'i'}, // --iterations <value>
       {0, 0, 0, 0} // End-of-array marker
   };
 
@@ -67,7 +80,7 @@ int main(int argc, char** argv) {
   // 's' for --show (no argument),
   // 'g:' means option 'g' requires an argument,
   // 'd:' means option 'd' requires an argument.
-  const char* short_opts = "spg:d:o:c:l:";
+  const char* short_opts = "spg:d:o:c:l:b:m:f:M:C:i:";
 
   int option_index = 0;
   int opt;
@@ -76,6 +89,21 @@ int main(int argc, char** argv) {
     switch (opt) {
       case 'l': // --levels
         num_levels = std::atoi(optarg);
+        break;
+      case 'm': // --blend-mode
+        blend_mode = optarg;
+        break;
+      case 'f': // --feather
+        feather_fraction = static_cast<float>(std::atof(optarg));
+        break;
+      case 'M': // --minimize
+        minimize_blend = std::atoi(optarg);
+        break;
+      case 'C': // --compact
+        compact_workspace = std::atoi(optarg);
+        break;
+      case 'i': // --iterations
+        iterations = std::atoi(optarg);
         break;
       case 'b':
         batch_size = std::atoi(optarg);
@@ -99,10 +127,12 @@ int main(int argc, char** argv) {
         output = optarg;
         break;
       case '?': // Unknown option or missing required argument.
-        std::cerr
-            << "Usage: " << argv[0]
-            << " [--show] [--perf] [--game-id <id>] [--directory <dir>] [--cuda-device <value>] [--output <value>] [--levels <value>]"
-            << std::endl;
+        std::cerr << "Usage: " << argv[0]
+                  << " [--show] [--perf] [--game-id <id>] [--directory <dir>] [--cuda-device <value>]"
+                     " [--output <value>] [--levels <value>] [--batch-size <value>]"
+                     " [--blend-mode hard|laplacian|alpha|auto] [--feather <fraction>] [--minimize 0|1]"
+                     " [--compact 0|1] [--iterations <value>]"
+                  << std::endl;
         exit(EXIT_FAILURE);
       default:
         break;
@@ -176,7 +206,30 @@ int main(int argc, char** argv) {
   using T_compute = __half;
 #endif
 
-  hm::pano::cuda::CudaStitchPano3<T_pipeline, T_compute> pano(batch_size, num_levels, control_masks);
+  hm::pano::BlendSettings blend_settings(num_levels);
+  if (blend_mode == "hard") {
+    blend_settings = hm::pano::BlendSettings::HardSeam();
+  } else if (blend_mode == "laplacian") {
+    blend_settings = hm::pano::BlendSettings::Laplacian(num_levels > 0 ? num_levels : 1);
+  } else if (blend_mode == "alpha") {
+    blend_settings = hm::pano::BlendSettings::Alpha(feather_fraction);
+  } else if (blend_mode != "auto") {
+    std::cerr << "Unknown --blend-mode: " << blend_mode << " (expected hard|laplacian|alpha|auto)" << std::endl;
+    return 1;
+  }
+
+  hm::pano::cuda::CudaStitchPano3<T_pipeline, T_compute> pano(
+      batch_size,
+      blend_settings,
+      control_masks,
+      /*quiet=*/false,
+      /*max_output_width=*/0,
+      /*minimize_blend=*/minimize_blend != 0,
+      /*compact_workspace=*/compact_workspace != 0);
+  if (!pano.status().ok()) {
+    std::cerr << pano.status().message() << std::endl;
+    return pano.status().code();
+  }
 
   std::cout << "Canvas size: " << pano.canvas_width() << " x " << pano.canvas_height() << std::endl;
 
@@ -211,9 +264,6 @@ int main(int argc, char** argv) {
 
   cudaStreamSynchronize(stream);
 
-  if (!output.empty()) {
-    cv::imwrite(output, canvas->download());
-  }
   if (show) {
     SHOW_SCALED(canvas, 0.25);
     // hm::utils::show_surface("Canvas", canvas->surface(), /*wait=*/true);
@@ -226,7 +276,7 @@ int main(int argc, char** argv) {
     // ~0.2%, which is coarser than most of what this benchmark is used to detect.
     const auto start = std::chrono::steady_clock::now();
 
-    size_t frame_count = 100;
+    size_t frame_count = iterations > 0 ? static_cast<size_t>(iterations) : 100;
     for (size_t i = 0; i < frame_count; ++i) {
       canvas = pano.process(inputImage0, inputImage1, inputImage2, stream, std::move(canvas)).ConsumeValueOrDie();
       cudaStreamSynchronize(stream);
@@ -239,6 +289,13 @@ int main(int argc, char** argv) {
     std::cout << "Blend speed: " << (1.0 / sec_per_frame) << "fps"
               << " (" << (ms / frames) << " ms/frame)" << std::endl;
   }
+  // Dumped after the timing loop, not before it: with --perf this writes the steady-state frame
+  // rather than the first one, which is what catches scratch a later frame inherits from an
+  // earlier one. Without --perf there is only ever one frame and nothing changes.
+  if (!output.empty()) {
+    cv::imwrite(output, canvas->download());
+  }
+
   cudaStreamDestroy(stream);
 
   return cudaSuccess;

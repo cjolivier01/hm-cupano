@@ -50,6 +50,48 @@
 - PRs: describe motivation, key changes, performance impact; link issues; include commands used to build/test and sample outputs (images if visual).
 - CI expectation: all Bazel builds/tests pass for both x86_64 (`--cpu=k8`) and aarch64 when applicable.
 
+### Task -> PR review cycle
+These rules are shared with `hstream`; keep them in sync with that repository's `AGENTS.md`.
+
+- Implementation completion: after implementing and validating a change, commit it, open or update a
+  ready-for-review PR, and complete the review/fix cycle below without waiting for a separate request.
+  Apply this to every repository changed. Leave PRs open for review; do not merge unless requested.
+  An explicit instruction to keep work local or skip PRs/reviews overrides this default.
+- PR default: open normal (ready-for-review) PRs. Only open draft PRs when explicitly requested.
+- Review cycle: after opening a PR, ask two reviewer subagents to review the current PR in parallel
+  when the subagent tool is available. Spawn them from your own agent type, at the highest reasoning
+  effort that type offers. Never launch another vendor's agent to review: its quota belongs to a tool
+  the running agent is not, and spending it is not yours to decide. Address actionable findings, then
+  ask another two reviewers of the same kind to review the updated PR. Repeat this review/fix cycle
+  until reviewers report no necessary fixes or only non-blocking suggestions remain; if reviewers or
+  tools are unavailable or repeatedly stall, document that limitation and the completed validation
+  instead of blocking indefinitely. Summarize each round's findings, fixes, and remaining risks in the
+  PR or handoff. Documentation-only/code-comment-only findings do not need a new review cycle and can
+  be fixed directly. When review cycles are complete, add the comment "Review cycles complete" to the PR.
+- Dependency repins: PRs or follow-up updates that only change dependency commit pins do not require a
+  new review cycle. This exemption also applies in related repositories. Keep the required build/test
+  validation and record the dependency revisions in the PR.
+- Whenever referencing a PR, always write out its full URL visibly, including in progress updates and
+  final responses. A PR number or linked label alone is insufficient.
+- Companion PR links must be informational: use `Related PR:` or `Companion PR:` followed by the full
+  URL. Never introduce them with GitHub closing keywords (`close`/`closes`/`closed`, `fix`/`fixes`/`fixed`,
+  `resolve`/`resolves`/`resolved`), even with punctuation: `fix:` can close the referenced PR when the
+  containing PR merges. Reserve closing directives for targets explicitly intended to close. Before
+  publishing, updating or merging a PR, check its title, description and commit/squash/merge messages
+  for accidental closing directives; companion PRs must remain open for their own merge.
+- No AI attribution anywhere a PR is visible: titles, descriptions, commit messages, and PR comments.
+  Drop generated-by footers, `Co-Authored-By` lines naming a model, and any mention of assistants,
+  agents, or subagent reviews. Describe the change and how it was checked, not what produced it.
+- Write like a person, not a manual. Short, direct sentences about this code and what it does; concrete
+  numbers and file names over general principles. Skip the marketing adjectives, the tidy bullet triples,
+  the bold section labels on every line, and the summary paragraph that repeats what was just said.
+- Visual changes: include clearly labeled before-and-after images in the PR description. Host them
+  externally (for example, in a Gist); never commit image files or add them to this repository's Git tree.
+- Related repositories: changes needed in `hstream`, `HockeyMON` and `jetson-utils` may be made in their
+  respective repositories and submitted as PRs. If a repository is a fork, target `master` in the user's
+  fork; otherwise, target `master` in that repository. Apply the same review/fix iteration requirements
+  to each PR. Those review cycles may run in parallel with continued work here.
+
 ## Environment & Dependencies
 - Requires NVIDIA CUDA toolkit/driver and OpenCV dev headers (`/usr/include` by default).
 - External tools for config: Hugin/Enblend (`sudo apt-get install hugin hugin-tools enblend`).

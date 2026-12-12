@@ -204,8 +204,12 @@ def prepare_benchmark_directory(
 
     canvas_width = width + (config.num_images - 1) * stride
     if config.layout == "2x":
+        # ControlMasks::load inverts a grayscale seam: the darkest value becomes label 1 (image 1,
+        # placed at x=0) and the brightest becomes label 0 (image 2, placed at x=stride). Writing
+        # 255 on the left would therefore hand the left edge of the canvas to the camera that does
+        # not cover it, leaving two thirds of the panorama black and disabling minimize_blend.
         seam = np.zeros((height, canvas_width), dtype=np.uint8)
-        seam[:, : stride + overlap // 2] = 255
+        seam[:, stride + overlap // 2 :] = 255
         cv2.imwrite(str(base_directory / "seam_file.png"), seam)
         return base_directory
 
