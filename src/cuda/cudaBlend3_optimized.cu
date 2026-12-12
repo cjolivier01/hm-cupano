@@ -477,12 +477,6 @@ cudaError_t cudaBatchedLaplacianBlendOptimized3(
       size_t sizeImg = static_cast<size_t>(w) * h * channels * context.batchSize * sizeof(T);
       size_t sizeMask = static_cast<size_t>(w) * h * 3 * sizeof(T);
 
-      // Allocate Laplacian and blend buffers
-      CUDA_CHECK(cudaMallocAsync((void**)&context.d_lap1[level], sizeImg, stream));
-      CUDA_CHECK(cudaMallocAsync((void**)&context.d_lap2[level], sizeImg, stream));
-      CUDA_CHECK(cudaMallocAsync((void**)&context.d_lap3[level], sizeImg, stream));
-      CUDA_CHECK(cudaMallocAsync((void**)&context.d_blend[level], sizeImg, stream));
-
       if (level > 0) {
         CUDA_CHECK(cudaMallocAsync((void**)&context.d_maskPyr[level], sizeMask, stream));
         CUDA_CHECK(cudaMallocAsync((void**)&context.d_gauss1[level], sizeImg, stream));
@@ -500,6 +494,29 @@ cudaError_t cudaBatchedLaplacianBlendOptimized3(
     }
 
     context.initialized = true;
+  }
+
+  // The Laplacian pyramids and the finer blended levels are allocated here rather than in the
+  // block above, because `initialized` no longer implies they exist. The reference blender,
+  // cudaBatchedLaplacianBlendWithContext3(), sets that flag too, and in a standard workspace it
+  // produces those values in registers and allocates only d_blend[numLevels - 1]. This path still
+  // materializes them, so take whatever the other blender left unallocated. The level dimensions
+  // are already set either way, and `if (*buffer)` keeps repeat calls free.
+  //
+  // This counts what it allocates, unlike the block above. On a context the reference blender
+  // initialized, allocation_size arrives accurate and these buffers are a real addition to it;
+  // leaving them out would understate it by most of three pyramids. The block above is only
+  // reached on a context nothing else touched, where the field was already being left at zero.
+  for (int level = 0; level < context.numLevels; level++) {
+    const size_t sizeImg =
+        static_cast<size_t>(context.widths[level]) * context.heights[level] * channels * context.batchSize * sizeof(T);
+    for (T** buffer :
+         {&context.d_lap1[level], &context.d_lap2[level], &context.d_lap3[level], &context.d_blend[level]}) {
+      if (*buffer)
+        continue;
+      CUDA_CHECK(cudaMallocAsync(reinterpret_cast<void**>(buffer), sizeImg, stream));
+      context.allocation_size += sizeImg;
+    }
   }
 
   // Configure kernel launch parameters
