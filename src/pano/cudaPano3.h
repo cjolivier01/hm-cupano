@@ -59,10 +59,12 @@ struct StitchingContext3 {
   // workspace aliases the pyramid scratch onto all of them, so there nothing can be hoisted.
   bool scratch_needs_clear{true};
 
-  // `fused` is a per-call argument, and the two remap routes do not write the same pixels: the
-  // fused kernel leaves the ones with no valid source alone where the reference route fills them
-  // with a default. Hoisting the clear is only sound while the written footprint stays the same,
-  // so switching routes has to clear once more. -1 until the first frame picks a route.
+  // `fused` is a per-call argument, and the two soft-seam remap routes do not write the same
+  // pixels: FusedRemapToFullKernel3 leaves the ones with no valid source alone where the
+  // reference route fills them with a default. (The hard-seam kernel on either route does write
+  // every canvas pixel; this is only about the scratch the soft seam remaps into.) Hoisting the
+  // clear is only sound while the written footprint stays the same, so switching routes has to
+  // clear once more. -1 until the first frame picks a route.
   int last_remap_route{-1};
 
   // Soft-seam: 3-channel mask; or if hard seam, single-channel:
@@ -236,6 +238,17 @@ class CudaStitchPano3 {
       const CudaMat<T_input>& inputImage2,
       cudaStream_t stream,
       std::unique_ptr<CudaMat<T_pipeline>>&& canvas);
+
+  // Re-arms the hoisted remap-scratch clear when the route changes; see
+  // StitchingContext3::last_remap_route. Called from the two per-route funnels rather than from
+  // process(), because process_optimized() is public and reaches the fused route without it.
+  void latch_remap_route(bool fused) {
+    const int route = fused ? 1 : 0;
+    if (stitch_context_->last_remap_route != route) {
+      stitch_context_->last_remap_route = route;
+      stitch_context_->scratch_needs_clear = true;
+    }
+  }
 
  private:
   // Legacy remap functions (kept for compatibility)

@@ -136,6 +136,7 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano3<T_pipeline, T
         const CudaMat<T_input>& inputImage2,
         cudaStream_t stream,
         std::unique_ptr<CudaMat<T_pipeline>>&& canvas) {
+  latch_remap_route(/*fused=*/true);
   return process_impl_optimized(
       inputImage0, inputImage1, inputImage2, *stitch_context_, *canvas_manager_, stream, std::move(canvas));
 }
