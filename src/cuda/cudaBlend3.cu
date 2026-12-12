@@ -990,12 +990,15 @@ void BatchedReconstructKernel(
 //
 // `reconstruction` is not __restrict__: it may alias gaussHigh1. Everything is read before
 // anything is written, as in the two kernels this replaces.
-// No SM 12.0 __launch_bounds__, unlike BatchedReconstructKernel above, for the same reason the
-// two-camera fused kernel carries none: it needs 56 registers at <float, float, 4> against that
-// kernel's 38, and the twelve-resident-block budget is 42. Compact workspaces still take the
-// bounded kernel, since they keep the two-pass route.
+//
+// CUPANO_ORIN_LAUNCH_BOUNDS: left alone this kernel takes 42 registers at <__half, float, 4> and
+// 54 at <float, float, 4>, which gives an Orin SM ten and nine resident blocks of the twelve it
+// has room for. Held to 40 it spills - a 40-byte frame at float4 - and the full-resolution launch
+// still goes from 925 to 846 us at half4 and from 1245 to 1162 us at float4, on an Orin at
+// 4096x1024. The three-channel instantiations fit already and do not change. SM 12.0, where
+// BatchedReconstructKernel above has a bound of its own, has not been timed with one here.
 template <typename T, typename F_T, int CHANNELS>
-__global__ void FusedBatchedLaplacianBlendReconstructKernel3(
+__global__ CUPANO_ORIN_LAUNCH_BOUNDS void FusedBatchedLaplacianBlendReconstructKernel3(
     const T* gaussHigh1,
     const T* __restrict__ gaussLow1,
     const T* gaussHigh2,

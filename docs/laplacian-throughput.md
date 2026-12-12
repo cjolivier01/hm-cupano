@@ -24,14 +24,41 @@ longer launches the first two, and nothing launches `BatchedReconstructKernelN`
 at all - the N-camera path reconstructs with `BatchedReconstructKernel1` over
 its single blended pyramid. The standard workspace reconstructs inside
 `FusedBatchedLaplacianBlendReconstructKernel{,3,N}` instead, and compact
-workspaces keep the two-pass route. The fused kernels carry no bound. They also
-compute the Laplacian and the blend, so they need more registers - with CUDA
-13.2 at `sm_120`, worst instantiation, 49 for two cameras against 38, 56 for
-three against 38, and 53 for N against 34 - and the twelve-block budget is 42.
-Forcing the bound on the two-camera kernel does bring it to 40, but at
+workspaces keep the two-pass route. The fused kernels carry no SM 12.0 bound.
+They also compute the Laplacian and the blend, so they need more registers -
+with CUDA 13.2 at `sm_120`, worst instantiation, 49 for two cameras against 38,
+56 for three against 38, and 53 for N against 34 - and the twelve-block budget
+is 42. Forcing the bound on the two-camera kernel does bring it to 40, but at
 `<float, float, 4>` its stack frame goes from 8 bytes to 32 and it spills 16
 bytes each way, which it does not without the bound. Measuring that trade needs
 an SM 12.0 part.
+
+On Jetson Orin (SM 8.7) the trade has been measured. An Orin SM also has room
+for twelve 128-thread blocks, and holds twelve of them up to 40 registers a
+thread, ten up to 48, nine up to 56 and eight up to 64.
+`CUPANO_ORIN_LAUNCH_BOUNDS` in `cudaUtils.cuh` asks for the 40 and is compiled
+for SM 8.7 only. It is on the three- and N-camera fused reconstruction kernels
+and on the N-camera compact blend kernel, whose four-channel instantiations
+take 42 to 56 registers without it. Frame times on an Orin, 2048x1024 inputs,
+three levels:
+
+| Layout, compute type, workspace | Unbounded | Bounded |
+| --- | ---: | ---: |
+| Three cameras, float4, standard | 4.85 ms | 4.77 ms |
+| Three cameras, half4, standard | 3.24 ms | 3.15 ms |
+| Four cameras, float4, standard | 7.34 ms | 6.92 ms |
+| Four cameras, half4, standard | 4.64 ms | 4.40 ms |
+| Four cameras, float4, compact | 9.32 ms | 9.20 ms |
+| Four cameras, half4, compact | 5.60 ms | 5.32 ms |
+
+The three-channel instantiations fit in 40 already and do not move. The
+two-camera reconstruction kernel is left unbounded: with the bound a frame went
+from 2.95 to 2.90 ms at float4 and from 1.57 to 1.61 ms at half3, where the
+kernel already fits and the bound only changes how it is compiled. The two- and
+three-camera compact blend kernels did not move either way, and the N-camera
+downsample got up to 7% slower. An RTX 4090 (SM 8.9) has the same register
+limits and measured between no change and 2% slower with the bounds, which is
+why they are not compiled there.
 
 In hstream's `gse-16a` Program path, the 14,468-by-4,190 panorama already supplies
 ample blocks without temporal batching. Matching native Blackwell builds gave:

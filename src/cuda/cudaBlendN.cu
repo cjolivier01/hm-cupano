@@ -655,8 +655,17 @@ __device__ __forceinline__ Pixel<T, CHANNELS> blend_laplacian_pixel_n(
   return outPix;
 }
 
+// The compact workspaces' Laplacian + blend; a standard workspace folds it into the
+// reconstruction instead, in FusedBatchedLaplacianBlendReconstructKernelN below.
+//
+// CUPANO_ORIN_LAUNCH_BOUNDS: left alone this kernel takes 46 to 56 registers at four channels,
+// which gives an Orin SM ten or nine resident blocks of the twelve it has room for. Held to 40,
+// the full-resolution launch goes from 1005 to 842 us at <__half, float, 4> and from 1615 to
+// 1505 us at <float, float, 4>, on an Orin with four cameras at 5120x1024. The three-channel
+// instantiations fit already and do not change. The two- and three-camera kernels of this name
+// were timed with the bound too and did not move, so they do not carry it.
 template <typename T, typename F_T, int N_IMAGES, int CHANNELS>
-__global__ void FusedBatchedLaplacianBlendKernelN(
+__global__ CUPANO_ORIN_LAUNCH_BOUNDS void FusedBatchedLaplacianBlendKernelN(
     const T* const* gaussHigh,
     int highW,
     int highH,
@@ -944,12 +953,15 @@ void BatchedReconstructKernel1(
 // Runs the pyramid bottom-up, so it needs every image's Gaussian at `level + 1` to still hold the
 // Gaussian. Compact workspaces alias the reconstruction onto the first image's Gaussian, which
 // that order would clobber, so they keep the two-pass route.
-// No SM 12.0 __launch_bounds__, unlike BatchedReconstructKernel1 above, for the same reason the
-// two-camera fused kernel carries none: it needs 53 registers against that kernel's 34, and the
-// twelve-resident-block budget is 42. Compact workspaces still take the bounded kernel, since
-// they keep the two-pass route.
+//
+// CUPANO_ORIN_LAUNCH_BOUNDS: left alone this kernel takes 46 to 56 registers at four channels,
+// which gives an Orin SM ten or nine resident blocks of the twelve it has room for. Held to 40 it
+// spills, and the full-resolution launch still goes from 1302 to 1111 us at <__half, float, 4>
+// and from 2030 to 1711 us at <float, float, 4>, on an Orin with four cameras at 5120x1024. The
+// three-channel instantiations fit already and do not change. SM 12.0, where
+// BatchedReconstructKernel1 above has a bound of its own, has not been timed with one here.
 template <typename T, typename F_T, int N_IMAGES, int CHANNELS>
-__global__ void FusedBatchedLaplacianBlendReconstructKernelN(
+__global__ CUPANO_ORIN_LAUNCH_BOUNDS void FusedBatchedLaplacianBlendReconstructKernelN(
     const T* const* gaussHigh,
     int highW,
     int highH,

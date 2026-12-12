@@ -1060,11 +1060,18 @@ void BatchedReconstructKernel(
 //
 // `reconstruction` is not __restrict__: it may alias gaussHigh1. Everything is read before
 // anything is written, as in the two kernels this replaces.
+//
 // No SM 12.0 __launch_bounds__, unlike BatchedReconstructKernel below. Doing the Laplacian and
 // the blend here too costs registers: 49 at <float, float, 4> against that kernel's 38. Asking
 // ptxas for twelve resident 128-thread blocks anyway brings it to 40, but its stack frame goes
 // from 8 bytes to 32 and it spills 16 bytes each way, which BatchedReconstructKernel does not.
 // Compact workspaces still take the bounded kernel, since they keep the two-pass route.
+//
+// No CUPANO_ORIN_LAUNCH_BOUNDS either, unlike the three- and N-camera kernels of this name. It
+// was timed with one on an Orin, three levels at 3072x1024: a frame went from 2.95 to 2.90 ms at
+// <float, float, 4>, did not move at <__half, float, 4>, and went from 1.57 to 1.61 ms at
+// <__half, float, 3>, an instantiation that fits in 40 registers already and that the bound only
+// made ptxas compile differently.
 template <typename T, typename F_T, int CHANNELS>
 __global__ void FusedBatchedLaplacianBlendReconstructKernel(
     const T* gaussHigh1,
