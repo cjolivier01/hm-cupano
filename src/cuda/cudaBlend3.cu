@@ -459,22 +459,30 @@ __global__ void BatchedBlendKernel3(
 
   Pixel<T, CHANNELS> outPix;
 
+  // `blended` may alias an input, so every pixel this thread needs is read before it writes.
+  //
+  // All three are read whatever the mask says. Unlike blend_laplacian_pixel3() below, this kernel
+  // cannot skip the contributors the mask gave zero weight, and the two-camera BatchedBlendKernel
+  // does not either: `0 * value` is -0.0 for a negative value, and the three products are summed
+  // as one expression with no +0.0 seed, so a result that is zero keeps that sign. Where the skip
+  // survives, the blended pixel always reaches reconstruct_pixel(), whose sum does start at +0.0
+  // and absorbs it. This kernel's output does not - it is the alpha composite and the coarsest
+  // pyramid level, both of which are stored as they stand.
+  //
+  // One whole-pixel load each, before the alpha pre-pass rather than after it, so the alpha
+  // checks below read a register instead of loading lapNImage[idx + 3] a second time.
+  const Pixel<T, CHANNELS> q1 = load_pixel<T, CHANNELS>(lap1Image + idx);
+  const Pixel<T, CHANNELS> q2 = load_pixel<T, CHANNELS>(lap2Image + idx);
+  const Pixel<T, CHANNELS> q3 = load_pixel<T, CHANNELS>(lap3Image + idx);
+
   // If we have 4-channel input, an image whose alpha is zero here is invalid and loses its mask
   // weight; the survivors are then renormalized.
-  //
-  // Unlike blend_laplacian_pixel3() below, this kernel does not skip the contributors the mask
-  // gave zero weight, and the two-camera BatchedBlendKernel does not either. Skipping them is
-  // not exact here: `0 * value` is -0.0 for a negative value, and the three products are summed
-  // as one expression with no +0.0 seed, so a result that is zero keeps that sign. Where the
-  // skip survives, the blended pixel always reaches reconstruct_pixel(), whose sum does start at
-  // +0.0 and absorbs it. This kernel's output does not - it is the alpha composite and the
-  // coarsest pyramid level, both of which are stored as they stand.
   if constexpr (channels == 4) {
-    if (lap1Image[idx + 3] == static_cast<T>(0))
+    if (q1[3] == static_cast<T>(0))
       m1 = static_cast<F_T>(0);
-    if (lap2Image[idx + 3] == static_cast<T>(0))
+    if (q2[3] == static_cast<T>(0))
       m2 = static_cast<F_T>(0);
-    if (lap3Image[idx + 3] == static_cast<T>(0))
+    if (q3[3] == static_cast<T>(0))
       m3 = static_cast<F_T>(0);
     assert(m1 >= 0 && m1 <= 1);
     assert(m2 >= 0 && m2 <= 1);
@@ -488,32 +496,28 @@ __global__ void BatchedBlendKernel3(
     } else {
       // Mask selected only invalid pixels; fall back to any valid contributor.
       // This matches the 2-image behavior in cudaBlend.cu (transparent pixels lose regardless of mask).
-      const T* src = nullptr;
+      // Selected by index, not by pointer: taking the address of q1/q2/q3 would push all three out
+      // of registers and into local memory for every thread, including the ones that never get here.
+      int src = -1;
       T amax = static_cast<T>(0);
-      if (lap1Image[idx + 3] > amax) {
-        amax = lap1Image[idx + 3];
-        src = lap1Image;
+      if (q1[3] > amax) {
+        amax = q1[3];
+        src = 0;
       }
-      if (lap2Image[idx + 3] > amax) {
-        amax = lap2Image[idx + 3];
-        src = lap2Image;
+      if (q2[3] > amax) {
+        amax = q2[3];
+        src = 1;
       }
-      if (lap3Image[idx + 3] > amax) {
-        amax = lap3Image[idx + 3];
-        src = lap3Image;
+      if (q3[3] > amax) {
+        amax = q3[3];
+        src = 2;
       }
       // Copy the whole pixel (RGBA) from the chosen contributor, or zero if all are invalid.
-      outPix = src ? load_pixel<T, CHANNELS>(src + idx) : zero_pixel();
+      outPix = src == 0 ? q1 : src == 1 ? q2 : src == 2 ? q3 : zero_pixel();
       store_pixel<T, CHANNELS>(blendImage + idx, outPix);
       return;
     }
   }
-
-  // `blended` may alias an input, so every pixel this thread needs is read before it writes. All
-  // three are read whatever the mask says, for the signed-zero reason given above.
-  const Pixel<T, CHANNELS> q1 = load_pixel<T, CHANNELS>(lap1Image + idx);
-  const Pixel<T, CHANNELS> q2 = load_pixel<T, CHANNELS>(lap2Image + idx);
-  const Pixel<T, CHANNELS> q3 = load_pixel<T, CHANNELS>(lap3Image + idx);
 
   // Color channels (0..2) use m1/m2/m3; alpha is handled separately below.
   constexpr int blend_channels = channels < 3 ? channels : 3;
