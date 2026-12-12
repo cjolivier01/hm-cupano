@@ -608,8 +608,11 @@ cudaError_t cudaBatchedLaplacianBlendOptimized3(
   // Reconstruct final image
   T* d_reconstruct = last == 0 ? d_output : context.d_reconstruct[last];
 
-  // Copy blended coarsest level
-  CUDA_CHECK(cudaMemcpyAsync(d_reconstruct, context.d_blend[last], lastSize, cudaMemcpyDeviceToDevice, stream));
+  // Copy blended coarsest level. A context the reference blender initialized has no separate
+  // buffer for it: there the coarsest level is reconstructed where it is blended.
+  if (d_reconstruct != context.d_blend[last]) {
+    CUDA_CHECK(cudaMemcpyAsync(d_reconstruct, context.d_blend[last], lastSize, cudaMemcpyDeviceToDevice, stream));
+  }
 
   // Reconstruct from coarse to fine
   dim3 blockRecon(TILE_SIZE, TILE_SIZE);

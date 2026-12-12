@@ -216,7 +216,14 @@ void check_compact_workspace() {
           CUDA_CHECK(cudaStreamSynchronize(stream));
           ASSERT_EQ(std::memcmp(reference.data(), compact.data(), bytes), 0)
               << "channels=" << channels << " levels=" << levels << " frame=" << frame;
-          ASSERT_LT(lean.allocation_size, normal.allocation_size);
+          // One level is blended straight into the output, so neither kind of context has
+          // anything to allocate for it and there is nothing for a compact one to save.
+          if (levels == 1) {
+            ASSERT_EQ(normal.allocation_size, 0u);
+            ASSERT_EQ(lean.allocation_size, 0u);
+          } else {
+            ASSERT_LT(lean.allocation_size, normal.allocation_size);
+          }
           ASSERT_GE(
               normal.allocation_size - lean.allocation_size,
               reconstruction_pyramid_bytes(normal, channels, batch, sizeof(T)));
@@ -306,7 +313,14 @@ void check_multi_compact_workspace() {
           CUDA_CHECK(cudaStreamSynchronize(stream));
           ASSERT_EQ(std::memcmp(reference.data(), compact.data(), bytes), 0)
               << "channels=" << channels << " levels=" << levels << " frame=" << frame;
-          ASSERT_LT(lean.allocation_size, normal.allocation_size);
+          // One level is blended straight into the output, so neither kind of context has
+          // anything to allocate for it and there is nothing for a compact one to save.
+          if (levels == 1) {
+            ASSERT_EQ(normal.allocation_size, 0u);
+            ASSERT_EQ(lean.allocation_size, 0u);
+          } else {
+            ASSERT_LT(lean.allocation_size, normal.allocation_size);
+          }
           ASSERT_GE(
               normal.allocation_size - lean.allocation_size,
               reconstruction_pyramid_bytes(normal, channels, batch, sizeof(T)));

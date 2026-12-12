@@ -1297,8 +1297,9 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
       // Only the deepest blended level. A standard workspace builds each image's Laplacian in
       // registers and folds every finer blended level into the reconstruction, so d_lap and the
       // finer d_blend levels are written by nothing: N + 1 pyramids that used to be allocated
-      // and left untouched, which at N == 6 is better than nine full-resolution frames.
-      if (!context.reuseInputs && lvl == context.numLevels - 1) {
+      // and left untouched, which at N == 6 is better than nine full-resolution frames. With a
+      // single level even the deepest one is the output.
+      if (!context.reuseInputs && lvl > 0 && lvl == context.numLevels - 1) {
         CUDA_CHECK(cudaMallocAsync(reinterpret_cast<void**>(&context.d_blend[lvl]), sizeImg, stream));
         context.allocation_size += sizeImg;
       }
@@ -1322,9 +1323,12 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
             context.d_lap[i][lvl] = context.d_gauss[i][lvl];
           context.d_blend[lvl] = context.d_gauss[0][lvl];
           context.d_reconstruct[lvl] = context.d_blend[lvl];
-        } else {
+        } else if (lvl < context.numLevels - 1) {
           CUDA_CHECK(cudaMallocAsync(reinterpret_cast<void**>(&context.d_reconstruct[lvl]), sizeImg, stream));
           context.allocation_size += sizeImg;
+        } else {
+          // The coarsest level is reconstructed where it is blended.
+          context.d_reconstruct[lvl] = context.d_blend[lvl];
         }
       }
     }
@@ -1415,8 +1419,6 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
   }
 
   const int last = context.numLevels - 1;
-  const size_t lastBytes =
-      static_cast<size_t>(context.widths[last]) * context.heights[last] * CHANNELS * batchSize * sizeof(T);
 
   // 4) Fused Laplacian + blend for levels [0, last).
   //
@@ -1444,30 +1446,20 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
   // directly and the level-`last` Laplacian copies are gone. This must be issued *after* the
   // fused loop: in compact mode it writes d_gauss[0][last], which the lvl == last-1 fused launch
   // reads as its upsample taps.
+  //
+  // The result is the reconstruction of this level, so step 6 reads it where the blend put it.
+  // With a single level there is nothing to reconstruct and the blend writes the output.
+  T* d_reconstruct = last == 0 ? d_output : context.d_blend[last];
   {
     int w = context.widths[last], h = context.heights[last];
     dim3 gridBlend((w + block.x - 1) / block.x, (h + block.y - 1) / block.y, batchSize);
 
-    BatchedBlendKernelN<T, F_T, N_IMAGES, CHANNELS><<<gridBlend, block, 0, stream>>>(
-        levelPtrs(last), context.d_maskPyr[last], context.d_blend[last], w, h, batchSize);
+    BatchedBlendKernelN<T, F_T, N_IMAGES, CHANNELS>
+        <<<gridBlend, block, 0, stream>>>(levelPtrs(last), context.d_maskPyr[last], d_reconstruct, w, h, batchSize);
     CUDA_CHECK(cudaGetLastError());
   }
 
   // 6) Reconstruct bottom-up (single blended pyramid).
-  if (last == 0) {
-    if (d_output != context.d_blend[0])
-      CUDA_CHECK(cudaMemcpyAsync(d_output, context.d_blend[0], lastBytes, cudaMemcpyDeviceToDevice, stream));
-    context.initialized = true;
-    return cudaSuccess;
-  }
-
-  // Seed reconstruction at the smallest level.
-  if (!context.reuseInputs) {
-    CUDA_CHECK(cudaMemcpyAsync(
-        context.d_reconstruct[last], context.d_blend[last], lastBytes, cudaMemcpyDeviceToDevice, stream));
-  }
-  T* d_reconstruct = context.d_reconstruct[last];
-
   for (int lvl = last - 1; lvl >= 0; --lvl) {
     int wH = context.widths[lvl], hH = context.heights[lvl];
     int wL = context.widths[lvl + 1], hL = context.heights[lvl + 1];

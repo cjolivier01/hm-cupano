@@ -123,7 +123,8 @@ struct CudaBatchLaplacianBlendContext3 {
         maybeCudaFree(d_gauss2[level]);
         maybeCudaFree(d_gauss3[level]);
         maybeCudaFree(d_maskPyr[level]);
-        if (!reuseInputs)
+        // The reference blender reconstructs the coarsest level where it was blended, in d_blend.
+        if (!reuseInputs && d_reconstruct[level] != d_blend[level])
           maybeCudaFree(d_reconstruct[level]);
       }
     }
@@ -173,10 +174,13 @@ struct CudaBatchLaplacianBlendContext3 {
   //
   // The per-frame path fuses the Laplacian into the blend and the blend into the reconstruction,
   // so in a standard workspace these are allocated and written only where something still reads
-  // them: d_blend[numLevels - 1], the coarsest level, which is the reconstruction's seed. Every
-  // other entry stays null - there is no three-image counterpart to
-  // cudaMaterializeLaplacianPyramids() to fill them on demand. A compact workspace aliases all of
-  // them onto the Gaussian scratch instead; see reuseInputs.
+  // them: d_blend[numLevels - 1], the coarsest level, which is also that level's reconstruction
+  // and is read as such where it lies - d_reconstruct[numLevels - 1] is the same buffer. A
+  // one-level context has no such level: its blend is the output. Every other entry stays null -
+  // there is no three-image counterpart to cudaMaterializeLaplacianPyramids() to fill them on
+  // demand. A compact workspace aliases all of them onto the Gaussian scratch instead; see
+  // reuseInputs. (cudaBatchedLaplacianBlendOptimized3() still fills every level, and gives the
+  // coarsest reconstruction a buffer of its own on a context it initialized.)
   std::vector<T*> d_lap1; ///< Image 1.
   std::vector<T*> d_lap2; ///< Image 2.
   std::vector<T*> d_lap3; ///< Image 3.

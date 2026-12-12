@@ -1383,8 +1383,8 @@ cudaError_t cudaBatchedLaplacianBlendWithContext(
       // A standard workspace no longer materializes the Laplacian pyramids, and it only writes
       // the deepest blended level, so those buffers are not allocated: three pyramids' worth,
       // about four full-resolution frames. cudaMaterializeLaplacianPyramids() allocates what it
-      // needs when a diagnostic asks for them.
-      if (!context.reuseInputs && level == context.numLevels - 1) {
+      // needs when a diagnostic asks for them. With a single level even that one is the output.
+      if (!context.reuseInputs && level > 0 && level == context.numLevels - 1) {
         CUDA_CHECK(cudaMallocAsync((void**)&context.d_blend[level], sizeRGB, stream));
         context.allocation_size += sizeRGB;
       }
@@ -1527,6 +1527,11 @@ cudaError_t cudaBatchedLaplacianBlendWithContext(
   // directly and the two level-`last` device-to-device copies are gone. This must be issued after
   // the fused loop: in compact mode it writes d_gauss1[last], which the level == last - 1 fused
   // launch reads as its upsample taps.
+  //
+  // The result is the reconstruction of this level, so step 4 reads it where the blend put it.
+  // With a single level there is nothing to reconstruct and the blend writes the output.
+  T* d_reconstruct = last == 0 ? d_output : context.d_blend[last];
+  assert(d_reconstruct);
   {
     dim3 grid(
         (context.widths[last] + block.x - 1) / block.x,
@@ -1537,7 +1542,7 @@ cudaError_t cudaBatchedLaplacianBlendWithContext(
       context.d_gauss1[last],                                \
       context.d_gauss2[last],                                \
       context.d_maskPyr[last],                               \
-      context.d_blend[last],                                 \
+      d_reconstruct,                                         \
       context.widths[last],                                  \
       context.heights[last],                                 \
       context.batchSize)
@@ -1547,37 +1552,12 @@ cudaError_t cudaBatchedLaplacianBlendWithContext(
   }
 
   // 4. Reconstruct the final image.
-  T* d_reconstruct = nullptr;
-  if (!context.initialized) {
-    if (context.numLevels > 1) {
-      size_t sz = context.widths[last] * context.heights[last] * channels * sizeof(T) * context.batchSize;
-      if (context.reuseInputs) {
-        d_reconstruct = context.d_blend[last];
-      } else {
-        CUDA_CHECK(cudaMallocAsync((void**)&d_reconstruct, sz, stream));
-        context.allocation_size += sz;
-      }
-      assert(last);
-      assert(!context.d_resonstruct[last]);
-      context.d_resonstruct[last] = d_reconstruct;
-    } else {
-      // One level, and the output is the caller's to free or to swap for another next call, so
-      // it is not recorded: d_resonstruct[0] stays null here as it does at every other depth.
-      d_reconstruct = d_output;
-      assert(last == 0);
-    }
-  } else {
-    assert(last >= 0);
-    d_reconstruct = last == 0 ? d_output : context.d_resonstruct[last];
-    assert(d_reconstruct);
-  }
-  if (d_reconstruct != context.d_blend[last]) {
-    CUDA_CHECK(cudaMemcpyAsync(
-        d_reconstruct,
-        context.d_blend[last],
-        context.widths[last] * context.heights[last] * channels * sizeof(T) * context.batchSize,
-        cudaMemcpyDeviceToDevice,
-        stream));
+  if (!context.initialized && last > 0) {
+    // With one level the blend wrote the output, which is the caller's to free or to swap for
+    // another next call, so it is not recorded: d_resonstruct[0] stays null here as it does at
+    // every other depth.
+    assert(!context.d_resonstruct[last]);
+    context.d_resonstruct[last] = d_reconstruct;
   }
   for (int level = context.numLevels - 2; level >= 0; level--) {
     T* d_temp = nullptr;
@@ -1714,8 +1694,9 @@ cudaError_t cudaMaterializeLaplacianPyramids(
       cudaMemcpyAsync(context.d_lap2[last], context.d_gauss2[last], lastBytes, cudaMemcpyDeviceToDevice, stream));
 
   // The blended Laplacian pyramid is not written either: the per-frame path folds it into the
-  // reconstruction. Rebuild levels [0, last) with the same kernel the unfused path used; level
-  // `last` is still written per frame.
+  // reconstruction. Rebuild levels [0, last) with the same kernel the unfused path used. Level
+  // `last` is still written per frame, unless it is the only one: that blend goes straight to
+  // the caller's output, so it is redone below.
   for (int level = 0; level < last; level++) {
     dim3 grid(
         (context.widths[level] + block.x - 1) / block.x,
@@ -1736,6 +1717,22 @@ cudaError_t cudaMaterializeLaplacianPyramids(
       context.batchSize)
     DISPATCH_CHANNELS(channels, LAUNCH_MATERIALIZE_BLEND);
 #undef LAUNCH_MATERIALIZE_BLEND
+    CUDA_CHECK(cudaGetLastError());
+  }
+  if (last == 0) {
+    dim3 grid(
+        (context.widths[0] + block.x - 1) / block.x, (context.heights[0] + block.y - 1) / block.y, context.batchSize);
+#define LAUNCH_MATERIALIZE_ONLY_LEVEL(C)                     \
+  BatchedBlendKernel<T, F_T, C><<<grid, block, 0, stream>>>( \
+      context.d_gauss1[0],                                   \
+      context.d_gauss2[0],                                   \
+      context.d_maskPyr[0],                                  \
+      context.d_blend[0],                                    \
+      context.widths[0],                                     \
+      context.heights[0],                                    \
+      context.batchSize)
+    DISPATCH_CHANNELS(channels, LAUNCH_MATERIALIZE_ONLY_LEVEL);
+#undef LAUNCH_MATERIALIZE_ONLY_LEVEL
     CUDA_CHECK(cudaGetLastError());
   }
   return cudaSuccess;
