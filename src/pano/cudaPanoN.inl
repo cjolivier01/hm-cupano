@@ -436,11 +436,11 @@ CudaStatus CudaStitchPanoN<T_pipeline, T_compute>::remap_soft(
 template <typename T_pipeline, typename T_compute>
 CudaStatus CudaStitchPanoN<T_pipeline, T_compute>::blend_soft_dispatch(
     cudaStream_t stream,
-    const cv::Point& blend_origin) {
+    const cv::Point& blend_origin,
+    BaseScalar_t<T_compute>* out) {
   const int n = stitch_context_->n_images;
   const int C = detailN::num_channels_v<T_compute>;
   auto d_mask = stitch_context_->cudaBlendSoftSeam.get();
-  auto out = stitch_context_->cudaBlendOut->data_raw();
   const int blend_width = stitch_context_->cudaBlendOut->width();
   const int blend_height = stitch_context_->cudaBlendOut->height();
 
@@ -671,7 +671,7 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPanoN<T_pipeline, T
     stitch_context_->scratch_needs_clear = compact_workspace_;
 
     {
-      CudaStatus s = blend_soft_dispatch(stream, blend_roi_canvas_.tl());
+      CudaStatus s = blend_soft_dispatch(stream, blend_roi_canvas_.tl(), stitch_context_->cudaBlendOut->data_raw());
       if (!s.ok())
         return s;
     }
@@ -719,16 +719,23 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPanoN<T_pipeline, T
   }
   stitch_context_->scratch_needs_clear = compact_workspace_;
 
+  // The blend writes cudaBlendOut, and the result is then copied to the canvas - unless the
+  // canvas can take it as it comes, in which case the blend writes the canvas and there is
+  // nothing to copy. A canvas borrowed from the workspace is cudaBlendOut to begin with.
+  const bool blend_to_canvas = is_flat_like(*canvas, *stitch_context_->cudaBlendOut);
+  BaseScalar_t<T_compute>* blend_out = stitch_context_->cudaBlendOut->data_raw();
+  if constexpr (std::is_same_v<T_pipeline, T_compute>) {
+    if (blend_to_canvas)
+      blend_out = canvas->data_raw();
+  }
   {
-    CudaStatus s = blend_soft_dispatch(stream, cv::Point(0, 0));
+    CudaStatus s = blend_soft_dispatch(stream, cv::Point(0, 0), blend_out);
     if (!s.ok())
       return s;
   }
 
-  if constexpr (std::is_same_v<T_pipeline, T_compute>) {
-    if (canvas->data_raw() == stitch_context_->cudaBlendOut->data_raw())
-      return std::move(canvas);
-  }
+  if (blend_to_canvas)
+    return std::move(canvas);
   {
     auto cuerr = copy_roi_batched<T_compute, T_pipeline>(
         stitch_context_->cudaBlendOut->surface(),

@@ -16,6 +16,8 @@ A null output canvas requests managed output. Full-canvas soft blending with mat
 
 The view is valid until the next process call or context destruction. Consume it on the producing stream before reuse; retaining its `unique_ptr` does not retain the scratch storage. Hard seams, minimized blending, and different pipeline/compute types return owned output. An explicitly supplied output always takes precedence. `CudaMat::owns_memory()` distinguishes the two: retain and reuse owned output to avoid per-frame allocation, and discard borrowed wrappers before the stitcher is reused or destroyed.
 
+Owned output does not cost a device copy either when the blend can address the canvas the way it addresses its own scratch: matching pipeline/compute types, full-canvas soft blending, and rows with no padding (`is_flat_like()` in `cudaMat.h`). The blend then writes the canvas directly, in both blend modes and both workspaces, and the scratch it would have written stays clean, so the two- and three-camera paths skip that buffer's per-frame clear as well. A canvas with a padded pitch, minimized blending and mixed pixel types still blend in scratch and copy. Which route a frame takes can change from one call to the next; the pixels do not.
+
 `CudaMat` constructors accept a trailing `std::optional<cudaStream_t>`. Omitting it
 or passing `std::nullopt` preserves synchronous `cudaMalloc`/`cudaFree` behavior.
 Supplying a stream uses `cudaMallocAsync`/`cudaFreeAsync`; an explicitly supplied
@@ -48,6 +50,6 @@ A compact context writes over its first image and nothing else: the blend and th
 
 `rgb10Remap_test` compares packed and staged FP16 images byte-for-byte across pitched, batched inputs, all channel codes, packed alpha values, odd sizes, offsets, invalid coordinates, hard/soft seams, full/minimized blending, compact/standard storage, repeated frames, and 2/3/N cameras. Three-camera parity covers both remap routes. Compact blend tests also compare float and half precision and alternating output allocations. Run with Compute Sanitizer memcheck to check device accesses.
 
-Panorama output tests compare standard borrowed output with owned output byte for byte across 2/3/N cameras, float4/half4, hard/soft seams, repeated frames and both three-camera remap routes. They also check minimized fallback ownership and preservation of explicitly supplied canvases.
+Panorama output tests compare standard borrowed output with owned output byte for byte across 2/3/N cameras, float4/half4, hard/soft seams, repeated frames and both three-camera remap routes. They also check minimized fallback ownership and preservation of explicitly supplied canvases. A second set runs a frame down each output route - written directly, borrowed, copied to a padded canvas - after an earlier frame down each of the three, and requires the same bytes from all nine orders.
 
 `cudaBlend_test` checks that extents change no output bit for 2/3/N images, RGB/RGBA, float/half, standard/compact, one to six levels and extents that are odd, clipped, a single pixel or empty, that a level is written inside its halved extent and nowhere else, and that a compact context leaves every image but the first as it found it.

@@ -165,8 +165,9 @@ class CudaStitchPanoN {
 
   // Dispatch to cudaBlendN for channels=3 or 4, N in [2..8].
   // `blend_origin` is where the blend buffers sit on the canvas: the blend ROI's corner when the
-  // blend is minimized, the canvas's own otherwise.
-  CudaStatus blend_soft_dispatch(cudaStream_t stream, const cv::Point& blend_origin);
+  // blend is minimized, the canvas's own otherwise. `out` is where the result goes: cudaBlendOut,
+  // or a canvas laid out the same way.
+  CudaStatus blend_soft_dispatch(cudaStream_t stream, const cv::Point& blend_origin, BaseScalar_t<T_compute>* out);
 
  private:
   std::unique_ptr<StitchingContextN<T_pipeline, T_compute>> stitch_context_;

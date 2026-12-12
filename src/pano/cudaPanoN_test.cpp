@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 #include <opencv2/core.hpp>
 
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -1083,4 +1084,119 @@ TEST(CudaPanoNWorkspaceTest, MinimizedResultDependsOnCurrentFrameOnly) {
 }
 TEST(CudaPanoNWorkspaceTest, CompactMinimizedResultDependsOnCurrentFrameOnly) {
   check_result_depends_on_current_frame_only_n<float4>(/*compact_workspace=*/true, /*minimize_blend=*/true);
+}
+
+namespace {
+
+// The three ways a soft blend's result reaches the caller. A canvas the blend can address as a
+// flat array is written directly. A borrowed canvas is a view of the scratch the blend runs in.
+// A canvas whose rows are padded gets a copy of that scratch.
+enum class OutputRoute { kOwned, kBorrowed, kPadded };
+
+const char* route_name(OutputRoute route) {
+  return route == OutputRoute::kOwned ? "owned" : (route == OutputRoute::kBorrowed ? "borrowed" : "padded");
+}
+
+// Whichever route a frame takes, and whichever the frame before it took, the pixels are the same.
+// A frame that blends in the scratch leaves its panorama there, where the next frame's remap
+// expects nothing outside its footprint; the earlier frame differs between two stitchers so that
+// a clear left out would show. The seam sits a pixel inside the first camera's edge, as it does
+// for check_result_depends_on_current_frame_only_n().
+template <typename Pixel>
+void check_output_routes_agree_n(bool compact_workspace) {
+  using hm::pano::BlendSettings;
+  using Stitcher = hm::pano::cuda::CudaStitchPanoN<Pixel, Pixel>;
+  constexpr int n = 4;
+  const int w = 97, h = 35, stride = 24, canvas_width = w + stride * (n - 1);
+  cv::Mat seam(h, canvas_width, CV_8U, cv::Scalar(n - 1));
+  for (int i = 0; i + 1 < n; ++i)
+    seam.colRange(i == 0 ? 0 : (i - 1) * stride + w - 1, i * stride + w - 1).setTo(i);
+  std::vector<cv::Size> sizes(n, cv::Size(w, h));
+  std::vector<cv::Point> positions;
+  for (int i = 0; i < n; ++i)
+    positions.emplace_back(stride * i, 0);
+  const auto masks = make_masks(sizes, positions, seam);
+  const size_t row_bytes = canvas_width * sizeof(Pixel);
+  const int padded_pitch = static_cast<int>(row_bytes + 5 * sizeof(Pixel));
+  hm::CudaMat<unsigned char> padded_rows(1, padded_pitch, h);
+  ASSERT_TRUE(padded_rows.is_valid());
+
+  const auto run = [&](Stitcher& stitcher, OutputRoute route, int frame, cv::Mat* result) {
+    std::vector<std::unique_ptr<hm::CudaMat<Pixel>>> inputs;
+    std::vector<const hm::CudaMat<Pixel>*> ptrs;
+    for (int i = 0; i < n; ++i) {
+      cv::Mat host = make_pattern_image_f4(w, h, n * frame + i);
+      if (sizeof(Pixel) == 8)
+        host.convertTo(host, CV_16FC4);
+      inputs.push_back(std::make_unique<hm::CudaMat<Pixel>>(host));
+      ptrs.push_back(inputs.back().get());
+    }
+    std::unique_ptr<hm::CudaMat<Pixel>> canvas;
+    if (route == OutputRoute::kOwned)
+      canvas = make_stale_canvas<Pixel>(canvas_width, h);
+    if (route == OutputRoute::kPadded) {
+      CUDA_CHECK(cudaMemset(padded_rows.data(), 0x5a, padded_rows.size()));
+      canvas =
+          std::make_unique<hm::CudaMat<Pixel>>(hm::SurfaceInfo{canvas_width, h, padded_pitch, padded_rows.data()}, 1);
+    }
+    const void* supplied = canvas ? canvas->data() : nullptr;
+    auto out = stitcher.process(ptrs, 0, std::move(canvas), route == OutputRoute::kBorrowed);
+    ASSERT_TRUE(out.ok()) << out.status().message();
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const auto pano = out.ConsumeValueOrDie();
+    if (supplied) {
+      ASSERT_EQ(pano->data(), supplied);
+    } else {
+      ASSERT_FALSE(pano->owns_memory());
+    }
+    // Row by row: download() does not follow a padded pitch.
+    cv::Mat host(h, canvas_width, sizeof(Pixel) == 8 ? CV_16FC4 : CV_32FC4);
+    CUDA_CHECK(cudaMemcpy2D(host.data, host.step, pano->data(), pano->pitch(), row_bytes, h, cudaMemcpyDeviceToHost));
+    *result = host;
+  };
+
+  const std::array<OutputRoute, 3> routes = {OutputRoute::kOwned, OutputRoute::kBorrowed, OutputRoute::kPadded};
+  const std::vector<std::pair<const char*, BlendSettings>> blends = {
+      {"one level", BlendSettings(1)}, {"four levels", BlendSettings(4)}, {"alpha", BlendSettings::Alpha(0.2f)}};
+  for (const auto& [name, blend] : blends) {
+    SCOPED_TRACE(name);
+    std::vector<cv::Mat> results;
+    std::vector<std::string> labels;
+    // Every stitcher stays alive until the comparison, so none inherits another's scratch.
+    std::vector<std::unique_ptr<Stitcher>> stitchers;
+    for (const OutputRoute earlier : routes) {
+      for (const OutputRoute later : routes) {
+        for (const int earlier_frame : {1, 2}) {
+          stitchers.push_back(
+              std::make_unique<Stitcher>(1, blend, masks, /*minimize_blend=*/false, true, 0, compact_workspace));
+          Stitcher& stitcher = *stitchers.back();
+          ASSERT_TRUE(stitcher.status().ok()) << stitcher.status().message();
+          cv::Mat ignored, result;
+          run(stitcher, earlier, earlier_frame, &ignored);
+          run(stitcher, later, 0, &result);
+          ASSERT_FALSE(::testing::Test::HasFatalFailure());
+          results.push_back(result);
+          labels.push_back(
+              std::string(route_name(later)) + " after frame " + std::to_string(earlier_frame) + " " +
+              route_name(earlier));
+        }
+      }
+    }
+    for (size_t i = 1; i < results.size(); ++i) {
+      EXPECT_EQ(std::memcmp(results[0].data, results[i].data, results[0].total() * results[0].elemSize()), 0)
+          << labels[i] << " differs from " << labels[0];
+    }
+  }
+}
+
+} // namespace
+
+TEST(CudaPanoNOutputTest, EveryOutputRouteGivesTheSamePixelsFloat4) {
+  check_output_routes_agree_n<float4>(/*compact_workspace=*/false);
+}
+TEST(CudaPanoNOutputTest, EveryOutputRouteGivesTheSamePixelsHalf4) {
+  check_output_routes_agree_n<half4>(/*compact_workspace=*/false);
+}
+TEST(CudaPanoNOutputTest, EveryCompactOutputRouteGivesTheSamePixels) {
+  check_output_routes_agree_n<float4>(/*compact_workspace=*/true);
 }

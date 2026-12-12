@@ -22,25 +22,39 @@ namespace detail3 {
 
 // Single blend dispatch shared by the reference and fused three-image paths, so the two cannot
 // drift apart on blend mode. Alpha runs the same kernel as level 0 of the pyramid, with no context.
+//
+// The blend writes over image 0 in cudaFull0, and the caller then copies the result to the
+// canvas - unless the canvas can take it as it comes, in which case the blend writes the canvas
+// and there is nothing to copy. A canvas borrowed from the workspace is cudaFull0 to begin with.
+// Returns whether the canvas now holds the result.
 template <typename T_pipeline, typename T_compute>
-CudaStatus blend_soft(
+CudaStatusOr<bool> blend_soft(
     StitchingContext3<T_pipeline, T_compute>& stitch_context,
     const CanvasManager3& canvas_manager,
-    CudaMat<T_compute>& blended,
+    CudaMat<T_pipeline>& canvas,
     cudaStream_t stream) {
+  CudaMat<T_compute>& blended = *stitch_context.cudaFull0;
+  const bool blend_to_canvas = !stitch_context.minimizes_blend && is_flat_like(canvas, blended);
+  BaseScalar_t<T_compute>* blend_out = blended.data_raw();
+  if constexpr (std::is_same_v<T_pipeline, T_compute>) {
+    if (blend_to_canvas)
+      blend_out = canvas.data_raw();
+  }
+  stitch_context.blend_wrote_scratch = blend_out == blended.data_raw();
   if (stitch_context.blend().mode == BlendMode::kAlpha) {
-    return CudaStatus(
+    CUDA_RETURN_IF_ERROR(
         cudaBatchedAlphaBlend3<BaseScalar_t<T_compute>>(
             stitch_context.cudaFull0->data_raw(),
             stitch_context.cudaFull1->data_raw(),
             stitch_context.cudaFull2->data_raw(),
             stitch_context.cudaBlendSoftSeam->data_raw(),
-            blended.data_raw(),
+            blend_out,
             stitch_context.cudaFull0->width(),
             stitch_context.cudaFull0->height(),
             stitch_context.cudaFull0->channels(),
             stitch_context.batch_size(),
             stream));
+    return blend_to_canvas;
   }
   auto& blend_context = *stitch_context.laplacian_blend_context;
   if (!blend_context.initialized) {
@@ -54,15 +68,16 @@ CudaStatus blend_soft(
           cv::Rect(canvas_manager.canvas_positions()[i] - origin, cv::Size(remap_x[i]->width(), remap_x[i]->height())));
     }
   }
-  return CudaStatus(cudaBatchedLaplacianBlendWithContext3(
+  CUDA_RETURN_IF_ERROR(cudaBatchedLaplacianBlendWithContext3(
       stitch_context.cudaFull0->data_raw(),
       stitch_context.cudaFull1->data_raw(),
       stitch_context.cudaFull2->data_raw(),
       stitch_context.cudaBlendSoftSeam->data_raw(),
-      blended.data_raw(),
+      blend_out,
       blend_context,
       stitch_context.cudaFull0->channels(),
       stream));
+  return blend_to_canvas;
 }
 
 } // namespace detail3
@@ -402,12 +417,14 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano3<T_pipeline, T
   const std::array<CudaMat<T_compute>*, 3> full = {
       stitch_context.cudaFull0.get(), stitch_context.cudaFull1.get(), stitch_context.cudaFull2.get()};
   // Each remap below stores to every pixel of its footprint, so a buffer only has to be cleared
-  // outside it. cudaFull0 doubles as the blend destination and is rewritten end to end every
-  // frame, so it needs that every frame. The other two are only ever written by their own remap;
-  // see scratch_needs_clear.
+  // outside it. cudaFull0 doubles as the blend destination: a frame that blended into it rewrote
+  // it end to end, and the next one has to clear it. The other two are only ever written by
+  // their own remap; see scratch_needs_clear.
   const bool clear_all_scratch = stitch_context.scratch_needs_clear;
+  const bool clear_blend_destination = stitch_context.blend_wrote_scratch;
   const auto clear_stale = [&](size_t i, const cv::Rect& footprint) -> cudaError_t {
-    return (i == 0 || clear_all_scratch) ? full[i]->clear_outside(footprint, stream) : cudaSuccess;
+    const bool stale = clear_all_scratch || (i == 0 && clear_blend_destination);
+    return stale ? full[i]->clear_outside(footprint, stream) : cudaSuccess;
   };
   if (stitch_context.minimizes_blend) {
     CUDA_RETURN_IF_ERROR(render_hard_seam());
@@ -454,18 +471,15 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano3<T_pipeline, T
   stitch_context.scratch_needs_clear = stitch_context.compact_workspace;
 
   CudaMat<T_compute>& blended = *stitch_context.cudaFull0;
-  CUDA_RETURN_IF_ERROR(detail3::blend_soft(stitch_context, canvas_manager, blended, stream));
+  const CudaStatusOr<bool> blended_to_canvas = detail3::blend_soft(stitch_context, canvas_manager, *canvas, stream);
+  CUDA_RETURN_IF_ERROR(blended_to_canvas.status());
+  if (blended_to_canvas.ValueOrDie())
+    return std::move(canvas);
   const cv::Rect write_roi = stitch_context.minimizes_blend
       ? stitch_context.write_roi_canvas
       : cv::Rect(0, 0, stitch_context.cudaFull0->width(), stitch_context.cudaFull0->height());
   const int src_x = stitch_context.minimizes_blend ? write_roi.x - stitch_context.blend_roi_canvas.x : 0;
   const int src_y = stitch_context.minimizes_blend ? write_roi.y - stitch_context.blend_roi_canvas.y : 0;
-  if constexpr (std::is_same_v<T_pipeline, T_compute>) {
-    if (canvas->data_raw() == blended.data_raw()) {
-      assert(!stitch_context.minimizes_blend);
-      return std::move(canvas);
-    }
-  }
   const CudaStatus copy_status = copy_roi_batched<T_compute, T_pipeline>(
       blended.surface(),
       write_roi.width,
