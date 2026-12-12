@@ -32,9 +32,9 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano3<T_pipeline, T
   assert(inputImage2.batch_size() == stitch_context.batch_size());
   assert(canvas->batch_size() == stitch_context.batch_size());
 
-  if (stitch_context.is_hard_seam() || stitch_context.minimizes_blend) {
-    CUDA_RETURN_IF_ERROR(cudaMemsetAsync(canvas->data(), 0, canvas->size(), stream));
-  }
+  // No canvas clear: the two paths that used to need one - a hard seam, and the hard baseline
+  // under minimized blending - both run launchFusedRemapHardSeam3 over the whole canvas, and it
+  // writes every pixel, black where the owning camera has no valid source.
 
   if (stitch_context.is_hard_seam()) {
     CUDA_RETURN_IF_ERROR(launchFusedRemapHardSeam3(

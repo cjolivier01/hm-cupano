@@ -297,31 +297,30 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
   const std::array<const CudaMat<uint16_t>*, 2> remap_y = {
       stitch_context.remap_1_y.get(), stitch_context.remap_2_y.get()};
 
-  if (stitch_context.is_hard_seam() || stitch_context.minimizes_blend) {
-    CUDA_RETURN_IF_ERROR(cudaMemsetAsync(canvas->data(), 0, canvas->size(), stream));
-  }
-
+  // No canvas clear: the fused hard-seam remap writes every canvas pixel, including the ones no
+  // camera owns. Running it as one launch over the canvas rather than one per camera over that
+  // camera's remap grid also visits fewer pixels in total, because the grids overlap.
   const auto render_hard_seam = [&]() -> CudaStatus {
-    constexpr std::array<int, 2> kSeamLabels = {1, 0};
+    constexpr std::array<unsigned char, 2> kSeamLabels = {1, 0};
+    std::array<HardSeamSource<T_input>, 2> sources{};
     for (size_t i = 0; i < inputs.size(); ++i) {
-      CudaStatus status = batched_remap_kernel_ex_offset_with_dest_map(
-          inputs[i]->surface(),
-          canvas->surface(),
-          remap_x[i]->data(),
-          remap_y[i]->data(),
-          default_pixel,
-          kSeamLabels[i],
-          stitch_context.cudaBlendHardSeam->data(),
-          stitch_context.batch_size(),
-          remap_x[i]->width(),
-          remap_x[i]->height(),
-          canvas_manager.canvas_positions()[i].x,
-          canvas_manager.canvas_positions()[i].y,
-          stream);
-      if (!status.ok())
-        return status;
+      sources[i].src = inputs[i]->surface();
+      sources[i].mapX = remap_x[i]->data();
+      sources[i].mapY = remap_y[i]->data();
+      sources[i].offsetX = canvas_manager.canvas_positions()[i].x;
+      sources[i].offsetY = canvas_manager.canvas_positions()[i].y;
+      sources[i].remapW = remap_x[i]->width();
+      sources[i].remapH = remap_x[i]->height();
+      sources[i].label = kSeamLabels[i];
     }
-    return CudaStatus::OkStatus();
+    return CudaStatus(batched_remap_hard_seam_kernel_2<T_input, T_pipeline>(
+        sources[0],
+        sources[1],
+        default_pixel,
+        stitch_context.cudaBlendHardSeam->data(),
+        canvas->surface(),
+        stitch_context.batch_size(),
+        stream));
   };
 
   if (stitch_context.is_hard_seam()) {

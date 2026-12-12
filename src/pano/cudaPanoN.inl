@@ -543,15 +543,13 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPanoN<T_pipeline, T
   const T_input default_pixel = T_input{};
 
   if (stitch_context_->is_hard_seam()) {
-    auto cuerr = cudaMemsetAsync(canvas->data(), 0, canvas->size(), stream);
-    if (cuerr != cudaSuccess)
-      return CudaStatus(cuerr);
-
+    // No canvas clear: batched_remap_hard_seam_kernel_n writes every canvas pixel, black where
+    // the owning camera has no valid source.
     std::vector<CudaSurface<T_input>> h_inputs(stitch_context_->n_images);
     for (int i = 0; i < stitch_context_->n_images; ++i) {
       h_inputs[i] = inputs[i]->surface();
     }
-    cuerr = cudaMemcpyAsync(
+    auto cuerr = cudaMemcpyAsync(
         reinterpret_cast<CudaSurface<T_input>*>(stitch_context_->d_input_surfaces.get()),
         h_inputs.data(),
         static_cast<size_t>(stitch_context_->n_images) * sizeof(CudaSurface<T_input>),
@@ -584,18 +582,19 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPanoN<T_pipeline, T
       return CudaStatus(cudaErrorInvalidValue, "minimize_blend requested but hard seam mask was not initialized");
     }
 
-    auto cuerr = cudaMemsetAsync(canvas->data(), 0, canvas->size(), stream);
-    if (cuerr != cudaSuccess)
-      return CudaStatus(cuerr);
+    // No canvas clear: the hard-seam baseline below writes every canvas pixel, black where the
+    // owning camera has no valid source.
+    //
     // The minimized soft-seam path remaps only intersections into these reusable buffers. Their
     // intersections are fixed by the control maps, so outside them the first clear still holds;
     // see scratch_needs_clear. The blend writes cudaBlendOut, which aliases cudaFull[0] only in a
     // compact workspace - and that is exactly the case the flag keeps clearing every frame.
     if (stitch_context_->scratch_needs_clear) {
       for (int i = 0; i < stitch_context_->n_images; ++i) {
-        cuerr = cudaMemsetAsync(stitch_context_->cudaFull[i]->data(), 0, stitch_context_->cudaFull[i]->size(), stream);
-        if (cuerr != cudaSuccess)
-          return CudaStatus(cuerr);
+        auto clear_err =
+            cudaMemsetAsync(stitch_context_->cudaFull[i]->data(), 0, stitch_context_->cudaFull[i]->size(), stream);
+        if (clear_err != cudaSuccess)
+          return CudaStatus(clear_err);
       }
       stitch_context_->scratch_needs_clear = compact_workspace_;
     }
@@ -606,7 +605,7 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPanoN<T_pipeline, T
     for (int i = 0; i < stitch_context_->n_images; ++i) {
       h_inputs[i] = inputs[i]->surface();
     }
-    cuerr = cudaMemcpyAsync(
+    auto cuerr = cudaMemcpyAsync(
         reinterpret_cast<CudaSurface<T_input>*>(stitch_context_->d_input_surfaces.get()),
         h_inputs.data(),
         static_cast<size_t>(stitch_context_->n_images) * sizeof(CudaSurface<T_input>),

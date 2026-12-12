@@ -219,9 +219,12 @@ __global__ void FusedRemapHardSeam3(
     }
   }
 
-  if (pixel_set) {
-    *surface_ptr(canvas, b, x, y) = perform_cast<T_output>(pixel_value);
-  }
+  // Every canvas pixel is written, including the ones with no valid source. Those used to be
+  // left alone for a separate full-canvas cudaMemsetAsync to have blacked out beforehand;
+  // writing the black here costs nothing (the store happens either way) and removes a whole
+  // canvas-sized write pass from every frame. Callers must not assume the canvas is preserved
+  // where a pixel has no source.
+  *surface_ptr(canvas, b, x, y) = pixel_set ? perform_cast<T_output>(pixel_value) : T_output{};
 }
 
 } // anonymous namespace
