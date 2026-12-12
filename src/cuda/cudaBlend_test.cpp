@@ -250,6 +250,7 @@ TEST(CudaBlendSmallTest, CompactWorkspaceIsBitExactHalf) {
 #include <type_traits>
 #include "cupano/cuda/cudaBlend3.h"
 #include "cupano/cuda/cudaBlendN.h"
+#include "cupano/cuda/cudaMakeFull.h"
 
 namespace {
 template <typename T, int N, bool three>
@@ -844,6 +845,336 @@ TEST(CudaBlendExtentTest, OptimizedBlendDropsTheExtents) {
   CUDA_CHECK(cudaFree(d_shared));
   CUDA_CHECK(cudaFree(d_fresh));
   CUDA_CHECK(cudaStreamDestroy(stream));
+}
+#endif
+
+#if GPU_BACKEND_CUDA || GPU_BACKEND_HIP
+// -----------------------------------------------------------------------------
+// The ...ToCanvas entry points: the blend's last kernel converts each finished pixel and stores it
+// in the caller's canvas, where the others blend into a flat buffer for copy_roi_batched() to
+// convert afterwards.
+namespace {
+template <typename T>
+struct PixelOf;
+template <>
+struct PixelOf<float> {
+  using Three = float3;
+  using Four = float4;
+};
+template <>
+struct PixelOf<__half> {
+  using Three = half3;
+  using Four = half4;
+};
+
+// The two ways to an 8-bit canvas, for one family of blend. `context` is null for the alpha
+// composite, which has none; `d_pointers` is the device copy of `images` that composite takes
+// with N images.
+template <typename T, int N, Family family>
+struct CanvasBlend {
+  using Blend = ExtentBlend<T, N, family>;
+  using Context = typename Blend::Context;
+
+  static cudaError_t to_flat(
+      const std::vector<const T*>& images,
+      const T* const* d_pointers,
+      const T* mask,
+      T* output,
+      Context* context,
+      int channels,
+      int w,
+      int h,
+      int batch,
+      cudaStream_t stream) {
+    if (context)
+      return Blend::run(images, mask, output, *context, channels, stream);
+    if constexpr (family == Family::Two) {
+      return cudaBatchedAlphaBlend<T, float>(images[0], images[1], mask, output, w, h, channels, batch, stream);
+    } else if constexpr (family == Family::Three) {
+      return cudaBatchedAlphaBlend3<T, float>(
+          images[0], images[1], images[2], mask, output, w, h, channels, batch, stream);
+    } else {
+      if (channels == 3)
+        return cudaBatchedAlphaBlendN<T, float, N, 3>(d_pointers, mask, output, w, h, batch, stream);
+      return cudaBatchedAlphaBlendN<T, float, N, 4>(d_pointers, mask, output, w, h, batch, stream);
+    }
+  }
+
+  static cudaError_t to_canvas(
+      const std::vector<const T*>& images,
+      const T* const* d_pointers,
+      const T* mask,
+      const CudaSurface<uchar4>& canvas,
+      Context* context,
+      int channels,
+      int w,
+      int h,
+      int batch,
+      cudaStream_t stream) {
+    if constexpr (family == Family::Two) {
+      if (context)
+        return cudaBatchedLaplacianBlendToCanvas<T, uchar4, float>(
+            images[0], images[1], mask, canvas, *context, channels, stream, false);
+      return cudaBatchedAlphaBlendToCanvas<T, uchar4, float>(
+          images[0], images[1], mask, canvas, w, h, channels, batch, stream);
+    } else if constexpr (family == Family::Three) {
+      if (context)
+        return cudaBatchedLaplacianBlendToCanvas3<T, uchar4, float>(
+            images[0], images[1], images[2], mask, canvas, *context, channels, stream, false);
+      return cudaBatchedAlphaBlendToCanvas3<T, uchar4, float>(
+          images[0], images[1], images[2], mask, canvas, w, h, channels, batch, stream);
+    } else {
+      if (channels == 3) {
+        if (context)
+          return cudaBatchedLaplacianBlendToCanvasN<T, uchar4, float, N, 3>(
+              images, mask, canvas, *context, stream, false);
+        return cudaBatchedAlphaBlendToCanvasN<T, uchar4, float, N, 3>(d_pointers, mask, canvas, w, h, batch, stream);
+      }
+      if (context)
+        return cudaBatchedLaplacianBlendToCanvasN<T, uchar4, float, N, 4>(
+            images, mask, canvas, *context, stream, false);
+      return cudaBatchedAlphaBlendToCanvasN<T, uchar4, float, N, 4>(d_pointers, mask, canvas, w, h, batch, stream);
+    }
+  }
+
+  // What the stitchers did with a flat result before the blend could write the canvas itself.
+  static cudaError_t copy(
+      T* flat,
+      const CudaSurface<uchar4>& canvas,
+      int channels,
+      int w,
+      int h,
+      int batch,
+      cudaStream_t stream) {
+    using Three = typename PixelOf<T>::Three;
+    using Four = typename PixelOf<T>::Four;
+    const auto width = static_cast<std::uint32_t>(w), height = static_cast<std::uint32_t>(h);
+    if (channels == 3) {
+      const CudaSurface<Three> source{
+          reinterpret_cast<Three*>(flat), width, height, static_cast<std::uint32_t>(width * sizeof(Three))};
+      return copy_roi_batched<Three, uchar4>(source, w, h, 0, 0, canvas, 0, 0, batch, stream);
+    }
+    const CudaSurface<Four> source{
+        reinterpret_cast<Four*>(flat), width, height, static_cast<std::uint32_t>(width * sizeof(Four))};
+    return copy_roi_batched<Four, uchar4>(source, w, h, 0, 0, canvas, 0, 0, batch, stream);
+  }
+};
+
+// The canvas a blend wrote must be, byte for byte, the canvas a copy of the flat blend leaves:
+// every pixel, and none of the padding between rows. One context serves both, alternately and in
+// either order, as a stitcher handed canvases of different sizes would use it.
+//
+// The values run from below zero to above 255 in quarters, so the conversion clamps at both ends
+// and rounds ties; the weights include exact zeros and ones, and one camera in seven pixels has
+// all of them, which is the blend kernels' shortcut; and at four channels a fifth of each image
+// is transparent, which is their fallback.
+template <typename T, int N, Family family>
+void check_canvas_blend_is_the_copied_blend(bool compact) {
+  using Canvas = CanvasBlend<T, N, family>;
+  using Blend = typename Canvas::Blend;
+  constexpr int w = kExtentW, h = kExtentH, batch = 2;
+  constexpr std::uint32_t pitch = w * sizeof(uchar4) + 12;
+  constexpr unsigned char untouched = 0xA5;
+  const size_t canvas_bytes = static_cast<size_t>(pitch) * h * batch;
+  // 0 is the alpha composite, which has no pyramid and so no workspace to be compact.
+  for (int channels : {3, 4}) {
+    for (int levels : {0, 1, 2, 6}) {
+      if (levels == 0 && compact)
+        continue;
+      const size_t pixels = static_cast<size_t>(w) * h;
+      const size_t values = pixels * batch * channels, bytes = values * sizeof(T);
+      std::array<std::vector<T>, N> host;
+      std::array<T*, N> device{};
+      std::vector<const T*> pointers(N);
+      std::vector<T> mask(pixels * Blend::mask_channels);
+      std::vector<unsigned char> direct(canvas_bytes), copied(canvas_bytes);
+      T *d_mask = nullptr, *d_flat = nullptr;
+      const T** d_pointers = nullptr;
+      unsigned char *d_direct = nullptr, *d_copied = nullptr;
+      cudaStream_t stream;
+      CUDA_CHECK(cudaStreamCreate(&stream));
+      for (int i = 0; i < N; ++i) {
+        host[i].resize(values);
+        CUDA_CHECK(cudaMalloc(&device[i], bytes));
+        pointers[i] = device[i];
+      }
+      CUDA_CHECK(cudaMalloc(&d_mask, mask.size() * sizeof(T)));
+      CUDA_CHECK(cudaMalloc(&d_flat, bytes));
+      CUDA_CHECK(cudaMalloc(&d_pointers, N * sizeof(T*)));
+      CUDA_CHECK(cudaMalloc(&d_direct, canvas_bytes));
+      CUDA_CHECK(cudaMalloc(&d_copied, canvas_bytes));
+      CUDA_CHECK(cudaMemcpy(d_pointers, pointers.data(), N * sizeof(T*), cudaMemcpyHostToDevice));
+      const CudaSurface<uchar4> direct_canvas{reinterpret_cast<uchar4*>(d_direct), w, h, pitch};
+      const CudaSurface<uchar4> copied_canvas{reinterpret_cast<uchar4*>(d_copied), w, h, pitch};
+      {
+        std::unique_ptr<typename Canvas::Context> context;
+        if (levels > 0)
+          context = std::make_unique<typename Canvas::Context>(w, h, levels, batch, compact);
+        for (int frame = 0; frame < 4; ++frame) {
+          for (int camera = 0; camera < N; ++camera) {
+            for (size_t i = 0; i < values; ++i) {
+              const size_t pixel = i / channels;
+              host[camera][i] = static_cast<T>(float(int((i * 17 + camera * 131 + frame * 41) % 1279) - 64) / 4.0f);
+              if (i % channels == 3) {
+                // Mostly opaque, with holes: in one camera, in every camera at once - where the
+                // blend has nothing to show and stores alpha 0 - and a partial alpha, which has to
+                // reach the canvas as the copy would have rounded it.
+                float alpha = (pixel + camera + frame) % 5 ? 255.0f : 0.0f;
+                if (pixel % 11 == 3)
+                  alpha = 0.0f;
+                else if (pixel % 13 == 5)
+                  alpha = 100.5f;
+                host[camera][i] = static_cast<T>(alpha);
+              }
+            }
+          }
+          for (size_t pixel = 0; pixel < pixels; ++pixel) {
+            for (int c = 0; c < Blend::mask_channels; ++c) {
+              const size_t i = pixel * Blend::mask_channels + c;
+              float weight = float((i + frame * 11) % 101) / 100.0f;
+              if (pixel % 7 == 0)
+                weight = static_cast<int>(pixel / 7 % N) == c ? 1.0f : 0.0f;
+              mask[i] = static_cast<T>(weight);
+            }
+          }
+          CUDA_CHECK(cudaMemcpyAsync(d_mask, mask.data(), mask.size() * sizeof(T), cudaMemcpyHostToDevice, stream));
+          CUDA_CHECK(cudaMemsetAsync(d_direct, untouched, canvas_bytes, stream));
+          CUDA_CHECK(cudaMemsetAsync(d_copied, untouched, canvas_bytes, stream));
+          for (int pass = 0; pass < 2; ++pass) {
+            // A compact workspace writes over its first image.
+            for (int camera = 0; camera < N; ++camera)
+              CUDA_CHECK(cudaMemcpyAsync(device[camera], host[camera].data(), bytes, cudaMemcpyHostToDevice, stream));
+            if ((pass == 0) == (frame % 2 == 0)) {
+              ASSERT_EQ(
+                  Canvas::to_canvas(
+                      pointers, d_pointers, d_mask, direct_canvas, context.get(), channels, w, h, batch, stream),
+                  cudaSuccess);
+            } else {
+              ASSERT_EQ(
+                  Canvas::to_flat(pointers, d_pointers, d_mask, d_flat, context.get(), channels, w, h, batch, stream),
+                  cudaSuccess);
+              ASSERT_EQ(Canvas::copy(d_flat, copied_canvas, channels, w, h, batch, stream), cudaSuccess);
+            }
+          }
+          CUDA_CHECK(cudaMemcpyAsync(direct.data(), d_direct, canvas_bytes, cudaMemcpyDeviceToHost, stream));
+          CUDA_CHECK(cudaMemcpyAsync(copied.data(), d_copied, canvas_bytes, cudaMemcpyDeviceToHost, stream));
+          CUDA_CHECK(cudaStreamSynchronize(stream));
+          ASSERT_EQ(std::memcmp(direct.data(), copied.data(), canvas_bytes), 0)
+              << "channels=" << channels << " levels=" << levels << " frame=" << frame << " compact=" << compact;
+          // The comparison would pass on two canvases neither route had written.
+          size_t opaque = 0;
+          for (size_t i = 0; i < canvas_bytes; ++i)
+            opaque += direct[i] == 255;
+          ASSERT_GT(opaque, pixels * batch / 2) << "channels=" << channels << " levels=" << levels;
+        }
+      }
+      for (T* p : device)
+        CUDA_CHECK(cudaFree(p));
+      CUDA_CHECK(cudaFree(d_mask));
+      CUDA_CHECK(cudaFree(d_flat));
+      CUDA_CHECK(cudaFree(d_pointers));
+      CUDA_CHECK(cudaFree(d_direct));
+      CUDA_CHECK(cudaFree(d_copied));
+      CUDA_CHECK(cudaStreamDestroy(stream));
+    }
+  }
+}
+} // namespace
+
+TEST(CudaBlendCanvasTest, TwoImagesWriteTheCopiedBlend) {
+  check_canvas_blend_is_the_copied_blend<float, 2, Family::Two>(false);
+  check_canvas_blend_is_the_copied_blend<__half, 2, Family::Two>(false);
+}
+TEST(CudaBlendCanvasTest, ThreeImagesWriteTheCopiedBlend) {
+  check_canvas_blend_is_the_copied_blend<float, 3, Family::Three>(false);
+  check_canvas_blend_is_the_copied_blend<__half, 3, Family::Three>(false);
+}
+TEST(CudaBlendCanvasTest, NImagesWriteTheCopiedBlend) {
+  check_canvas_blend_is_the_copied_blend<float, 2, Family::Many>(false);
+  check_canvas_blend_is_the_copied_blend<__half, 2, Family::Many>(false);
+  check_canvas_blend_is_the_copied_blend<float, 5, Family::Many>(false);
+  check_canvas_blend_is_the_copied_blend<__half, 8, Family::Many>(false);
+}
+TEST(CudaBlendCanvasTest, CompactWorkspacesWriteTheCopiedBlend) {
+  check_canvas_blend_is_the_copied_blend<float, 2, Family::Two>(true);
+  check_canvas_blend_is_the_copied_blend<__half, 2, Family::Two>(true);
+  check_canvas_blend_is_the_copied_blend<float, 3, Family::Three>(true);
+  check_canvas_blend_is_the_copied_blend<__half, 3, Family::Three>(true);
+  check_canvas_blend_is_the_copied_blend<float, 4, Family::Many>(true);
+  check_canvas_blend_is_the_copied_blend<__half, 6, Family::Many>(true);
+}
+
+// A canvas has to be the size of the blend: the kernels address it by pixel and write all of it.
+TEST(CudaBlendCanvasTest, RejectsACanvasOfAnotherSize) {
+  constexpr int w = 16, h = 8, batch = 1, channels = 4;
+  const size_t values = static_cast<size_t>(w) * h * batch * channels;
+  float *d_image = nullptr, *d_mask = nullptr;
+  uchar4* d_canvas = nullptr;
+  CUDA_CHECK(cudaMalloc(&d_image, values * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&d_mask, values * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&d_canvas, static_cast<size_t>(w + 1) * (h + 1) * sizeof(uchar4)));
+  CUDA_CHECK(cudaMemset(d_image, 0, values * sizeof(float)));
+  CUDA_CHECK(cudaMemset(d_mask, 0, values * sizeof(float)));
+  const std::uint32_t pitch = w * sizeof(uchar4);
+  const CudaSurface<uchar4> fits{d_canvas, w, h, pitch};
+  const std::array<CudaSurface<uchar4>, 4> misfits = {
+      {{d_canvas, w + 1, h, pitch + 4},
+       {d_canvas, w, h + 1, pitch},
+       {d_canvas, w, h, pitch - 1},
+       {nullptr, w, h, pitch}}};
+  {
+    CudaBatchLaplacianBlendContext<float> two(w, h, 2, batch);
+    CudaBatchLaplacianBlendContext3<float> three(w, h, 2, batch);
+    CudaBatchLaplacianBlendContextN<float, 2> many(w, h, 2, batch);
+    const std::vector<const float*> images = {d_image, d_image};
+    for (const CudaSurface<uchar4>& canvas : misfits) {
+      EXPECT_EQ(
+          (cudaBatchedLaplacianBlendToCanvas<float, uchar4>(d_image, d_image, d_mask, canvas, two, channels, 0)),
+          cudaErrorInvalidValue);
+      EXPECT_EQ(
+          (cudaBatchedAlphaBlendToCanvas<float, uchar4>(d_image, d_image, d_mask, canvas, w, h, channels, batch, 0)),
+          cudaErrorInvalidValue);
+      EXPECT_EQ(
+          (cudaBatchedLaplacianBlendToCanvas3<float, uchar4>(
+              d_image, d_image, d_image, d_mask, canvas, three, channels, 0)),
+          cudaErrorInvalidValue);
+      EXPECT_EQ(
+          (cudaBatchedAlphaBlendToCanvas3<float, uchar4>(
+              d_image, d_image, d_image, d_mask, canvas, w, h, channels, batch, 0)),
+          cudaErrorInvalidValue);
+      EXPECT_EQ(
+          (cudaBatchedLaplacianBlendToCanvasN<float, uchar4, float, 2, 4>(images, d_mask, canvas, many, 0)),
+          cudaErrorInvalidValue);
+      EXPECT_EQ(
+          (cudaBatchedAlphaBlendToCanvasN<float, uchar4, float, 2, 4>(
+              reinterpret_cast<const float* const*>(d_image), d_mask, canvas, w, h, batch, 0)),
+          cudaErrorInvalidValue);
+    }
+    // Nothing above reached a context, so each is still there to be initialized by a blend.
+    EXPECT_FALSE(two.initialized);
+    EXPECT_FALSE(three.initialized);
+    EXPECT_FALSE(many.initialized);
+    // A canvas holds three or four channels.
+    for (int unsupported : {1, 2, 5}) {
+      EXPECT_EQ(
+          (cudaBatchedLaplacianBlendToCanvas<float, uchar4>(d_image, d_image, d_mask, fits, two, unsupported, 0)),
+          cudaErrorInvalidValue);
+      EXPECT_EQ(
+          (cudaBatchedAlphaBlendToCanvas<float, uchar4>(d_image, d_image, d_mask, fits, w, h, unsupported, batch, 0)),
+          cudaErrorInvalidValue);
+      EXPECT_EQ(
+          (cudaBatchedLaplacianBlendToCanvas3<float, uchar4>(
+              d_image, d_image, d_image, d_mask, fits, three, unsupported, 0)),
+          cudaErrorInvalidValue);
+      EXPECT_EQ(
+          (cudaBatchedAlphaBlendToCanvas3<float, uchar4>(
+              d_image, d_image, d_image, d_mask, fits, w, h, unsupported, batch, 0)),
+          cudaErrorInvalidValue);
+    }
+  }
+  CUDA_CHECK(cudaFree(d_image));
+  CUDA_CHECK(cudaFree(d_mask));
+  CUDA_CHECK(cudaFree(d_canvas));
 }
 #endif
 

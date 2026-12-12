@@ -227,6 +227,31 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
     bool cacheMaskPyramid = false);
 
 /**
+ * @brief cudaBatchedLaplacianBlendWithContextN() with the result written to a canvas of another
+ *        pixel type.
+ *
+ * The blend's last kernel converts each finished pixel and stores it in @p canvas, where the
+ * other entry point stores it in a flat buffer of `T` that the caller then converts in a pass of
+ * its own. The conversion is perform_cast<T_out>, the one copy_roi_batched() makes, applied to the
+ * same value, so @p canvas ends up byte for byte as that copy would leave it.
+ *
+ * Everything said of cudaBatchedLaplacianBlendWithContextN() holds, and the two can be called on
+ * the same @p context in any order. Instantiated for `T` in {float, __half}, `T_out = uchar4`,
+ * N_IMAGES in [2, 8] and CHANNELS in {3, 4}.
+ *
+ * @param canvas One image per batch entry, `context.imageWidth` by `context.imageHeight`
+ *        exactly; rows may be padded. Not an alias of any input.
+ */
+template <typename T, typename T_out, typename F_T = float, int N_IMAGES, int CHANNELS>
+cudaError_t cudaBatchedLaplacianBlendToCanvasN(
+    const std::vector<const T*>& d_imagePtrs,
+    const T* d_mask,
+    const CudaSurface<T_out>& canvas,
+    CudaBatchLaplacianBlendContextN<T, N_IMAGES>& context,
+    cudaStream_t stream = 0,
+    bool cacheMaskPyramid = false);
+
+/**
  * @brief Single-pass weighted alpha composite of N_IMAGES inputs.
  *
  * This is the level-0 blend of the Laplacian path run once at full resolution: the same kernel, the
@@ -250,6 +275,23 @@ cudaError_t cudaBatchedAlphaBlendN(
     const T* const* d_imagePtrs,
     const T* d_mask,
     T* d_output,
+    int imageWidth,
+    int imageHeight,
+    int batchSize,
+    cudaStream_t stream = 0);
+
+/**
+ * @brief cudaBatchedAlphaBlendN() with the result written to a canvas of another pixel type; see
+ *        cudaBatchedLaplacianBlendToCanvasN().
+ *
+ * @param canvas One image per batch entry, @p imageWidth by @p imageHeight exactly; rows may be
+ *        padded. Not an alias of any input.
+ */
+template <typename T, typename T_out, typename F_T = float, int N_IMAGES, int CHANNELS>
+cudaError_t cudaBatchedAlphaBlendToCanvasN(
+    const T* const* d_imagePtrs,
+    const T* d_mask,
+    const CudaSurface<T_out>& canvas,
     int imageWidth,
     int imageHeight,
     int batchSize,
