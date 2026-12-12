@@ -860,6 +860,10 @@ cudaError_t cudaBatchedLaplacianBlendWithContext(
   if (!d_image1 || !d_image2 || !d_mask || !d_output) {
     return cudaErrorInvalidDevicePointer;
   }
+  // Same [1, 4] contract the CUDA backend enforces.
+  if (channels < 1 || channels > 4) {
+    return cudaErrorInvalidValue;
+  }
   init_level_dims(context.widths, context.heights, context.imageWidth, context.imageHeight);
   context.initialized = true;
   blend_two_images(
@@ -904,6 +908,10 @@ cudaError_t cudaBatchedLaplacianBlendWithContext3(
     bool) {
   if (!d_image1 || !d_image2 || !d_image3 || !d_mask || !d_output) {
     return cudaErrorInvalidDevicePointer;
+  }
+  // Same [3, 4] contract the CUDA backend enforces and cudaBlend3.h documents.
+  if (channels < 3 || channels > 4) {
+    return cudaErrorInvalidValue;
   }
   init_level_dims(context.widths, context.heights, context.imageWidth, context.imageHeight);
   context.initialized = true;
@@ -1146,7 +1154,11 @@ CudaStatus launchFusedRemapToFullKernel3(
   return CudaStatus::OkStatus();
 }
 
-template <typename T_pipeline>
+// Two template parameters, matching the declaration in cudaFusedKernels3.h. A one-parameter
+// definition here is a different template, so every call site resolves to the declared one and
+// nothing in this file is ever emitted - which would silently take the canvas clear below with
+// it, and that clear is load-bearing now that the callers stopped clearing for themselves.
+template <typename T_pipeline, typename T_output>
 CudaStatus launchFusedRemapHardSeam3(
     const CudaMat<T_pipeline>& inputImage0,
     const CudaMat<T_pipeline>& inputImage1,
@@ -1158,19 +1170,21 @@ CudaStatus launchFusedRemapHardSeam3(
     const CudaMat<uint16_t>& remap_2_x,
     const CudaMat<uint16_t>& remap_2_y,
     const CudaMat<unsigned char>& hardSeamMask,
-    CudaMat<T_pipeline>& canvas,
+    CudaMat<T_output>& canvas,
     const CanvasManager3& canvas_manager,
     cudaStream_t stream) {
+  static_assert(
+      std::is_same_v<T_pipeline, T_output>, "The CPU/Vulkan remap helpers only convert between identical pixel types");
   const T_pipeline dflt{};
 
   // The CUDA kernel this mirrors writes every canvas pixel, black where no camera owns it, so the
   // caller no longer clears the canvas. The three per-camera remaps below only visit pixels inside
   // their own remap grids, so clear here to keep that contract.
-  const CudaSurface<T_pipeline> canvas_surface = canvas.surface();
+  const CudaSurface<T_output> canvas_surface = canvas.surface();
   for (int b = 0; b < canvas.batch_size(); ++b) {
     for (int y = 0; y < static_cast<int>(canvas_surface.height); ++y) {
       for (int x = 0; x < static_cast<int>(canvas_surface.width); ++x) {
-        *surface_ptr_mut(canvas_surface, b, x, y) = T_pipeline{};
+        *surface_ptr_mut(canvas_surface, b, x, y) = T_output{};
       }
     }
   }
@@ -1891,6 +1905,10 @@ template cudaError_t batched_remap_kernel_ex_offset_with_dest_map<uchar4, uchar4
     int,
     cudaStream_t);
 
+#define INSTANTIATE_BATCHED_REMAP_HARD_SEAM_2_ONLY(T)          \
+  template cudaError_t batched_remap_hard_seam_kernel_2<T, T>( \
+      const HardSeamSource<T>&, const HardSeamSource<T>&, T, const unsigned char*, CudaSurface<T>, int, cudaStream_t);
+
 #define INSTANTIATE_BATCHED_REMAP_HARD_SEAM(T)                 \
   template cudaError_t batched_remap_hard_seam_kernel_n<T, T>( \
       const CudaSurface<T>*,                                   \
@@ -1903,15 +1921,21 @@ template cudaError_t batched_remap_kernel_ex_offset_with_dest_map<uchar4, uchar4
       CudaSurface<T>,                                          \
       int,                                                     \
       cudaStream_t);                                           \
-  template cudaError_t batched_remap_hard_seam_kernel_2<T, T>( \
-      const HardSeamSource<T>&, const HardSeamSource<T>&, T, const unsigned char*, CudaSurface<T>, int, cudaStream_t);
+  INSTANTIATE_BATCHED_REMAP_HARD_SEAM_2_ONLY(T)
 
 INSTANTIATE_BATCHED_REMAP_HARD_SEAM(uchar3)
 INSTANTIATE_BATCHED_REMAP_HARD_SEAM(uchar4)
 INSTANTIATE_BATCHED_REMAP_HARD_SEAM(float3)
 INSTANTIATE_BATCHED_REMAP_HARD_SEAM(float4)
+// The two-camera hard seam used to run one batched_remap_kernel_ex_offset_with_dest_map per
+// camera, so the kernel that replaced it owes the same pixel types. This file instantiates that
+// entry point for float1 and uchar1 on top of the four above; the half types cudaRemap.cu also
+// covers have no Vulkan counterpart here at all.
+INSTANTIATE_BATCHED_REMAP_HARD_SEAM_2_ONLY(float1)
+INSTANTIATE_BATCHED_REMAP_HARD_SEAM_2_ONLY(uchar1)
 
 #undef INSTANTIATE_BATCHED_REMAP_HARD_SEAM
+#undef INSTANTIATE_BATCHED_REMAP_HARD_SEAM_2_ONLY
 
 template cudaError_t cudaBatchedLaplacianBlend<float, float>(
     const float*,
@@ -2180,7 +2204,7 @@ template CudaStatus launchFusedRemapToFullKernel3<float4, float4>(
     const CanvasManager3&,
     cudaStream_t);
 
-template CudaStatus launchFusedRemapHardSeam3<uchar3>(
+template CudaStatus launchFusedRemapHardSeam3<uchar3, uchar3>(
     const CudaMat<uchar3>&,
     const CudaMat<uchar3>&,
     const CudaMat<uchar3>&,
@@ -2195,7 +2219,7 @@ template CudaStatus launchFusedRemapHardSeam3<uchar3>(
     const CanvasManager3&,
     cudaStream_t);
 
-template CudaStatus launchFusedRemapHardSeam3<uchar4>(
+template CudaStatus launchFusedRemapHardSeam3<uchar4, uchar4>(
     const CudaMat<uchar4>&,
     const CudaMat<uchar4>&,
     const CudaMat<uchar4>&,
@@ -2210,7 +2234,7 @@ template CudaStatus launchFusedRemapHardSeam3<uchar4>(
     const CanvasManager3&,
     cudaStream_t);
 
-template CudaStatus launchFusedRemapHardSeam3<float3>(
+template CudaStatus launchFusedRemapHardSeam3<float3, float3>(
     const CudaMat<float3>&,
     const CudaMat<float3>&,
     const CudaMat<float3>&,
@@ -2225,7 +2249,7 @@ template CudaStatus launchFusedRemapHardSeam3<float3>(
     const CanvasManager3&,
     cudaStream_t);
 
-template CudaStatus launchFusedRemapHardSeam3<float4>(
+template CudaStatus launchFusedRemapHardSeam3<float4, float4>(
     const CudaMat<float4>&,
     const CudaMat<float4>&,
     const CudaMat<float4>&,
