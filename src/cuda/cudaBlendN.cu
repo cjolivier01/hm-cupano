@@ -1232,14 +1232,6 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
   if (context.reuseInputs)
     context.d_blend[0] = context.d_gauss[0][0];
 
-  // Allocate pointer tables on the first processing stream, alongside the pyramids.
-  if (!context.d_ptrsA)
-    CUDA_CHECK(cudaMallocAsync(reinterpret_cast<void**>(&context.d_ptrsA), N_IMAGES * sizeof(T*), stream));
-  if (!context.d_ptrsB)
-    CUDA_CHECK(cudaMallocAsync(reinterpret_cast<void**>(&context.d_ptrsB), N_IMAGES * sizeof(T*), stream));
-  if (!context.d_ptrsC)
-    CUDA_CHECK(cudaMallocAsync(reinterpret_cast<void**>(&context.d_ptrsC), N_IMAGES * sizeof(T*), stream));
-
   // 2) Initialization: allocate buffers if needed
   if (!context.initialized) {
     int maxLevels = context.numLevels;
@@ -1300,6 +1292,36 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
     }
   }
 
+  // The table of every level's image pointers; see d_levelPtrs. Level 0 is the caller's images,
+  // which this API lets it change from one call to the next, so that row is uploaded again when
+  // they do. A stitcher passes the same ones every frame and uploads nothing after the first.
+  {
+    const size_t rowBytes = N_IMAGES * sizeof(T*);
+    size_t uploadBytes = 0;
+    if (!context.initialized) {
+      context.h_levelPtrs.resize(static_cast<size_t>(context.numLevels) * N_IMAGES);
+      for (int lvl = 0; lvl < context.numLevels; ++lvl) {
+        for (int i = 0; i < N_IMAGES; ++i)
+          context.h_levelPtrs[lvl * N_IMAGES + i] = context.d_gauss[i][lvl];
+      }
+      uploadBytes = context.numLevels * rowBytes;
+      if (!context.d_levelPtrs)
+        CUDA_CHECK(cudaMallocAsync(reinterpret_cast<void**>(&context.d_levelPtrs), uploadBytes, stream));
+    } else {
+      for (int i = 0; i < N_IMAGES; ++i) {
+        if (context.h_levelPtrs[i] != context.d_gauss[i][0]) {
+          context.h_levelPtrs[i] = context.d_gauss[i][0];
+          uploadBytes = rowBytes;
+        }
+      }
+    }
+    if (uploadBytes) {
+      CUDA_CHECK(cudaMemcpyAsync(
+          context.d_levelPtrs, context.h_levelPtrs.data(), uploadBytes, cudaMemcpyHostToDevice, stream));
+    }
+  }
+  const auto levelPtrs = [&context](int lvl) { return context.d_levelPtrs + lvl * N_IMAGES; };
+
   const int batchSize = context.batchSize;
   dim3 block(32, 4);
 
@@ -1322,18 +1344,9 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
     int outW = context.widths[lvl + 1], outH = context.heights[lvl + 1];
     dim3 gridImg((outW + block.x - 1) / block.x, (outH + block.y - 1) / block.y, batchSize);
 
-    for (int i = 0; i < N_IMAGES; ++i) {
-      context.h_ptrsA[i] = context.d_gauss[i][lvl];
-      context.h_ptrsC[i] = context.d_gauss[i][lvl + 1];
-    }
-    CUDA_CHECK(cudaMemcpyAsync(
-        context.d_ptrsA, context.h_ptrsA.data(), N_IMAGES * sizeof(T*), cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(
-        context.d_ptrsC, context.h_ptrsC.data(), N_IMAGES * sizeof(T*), cudaMemcpyHostToDevice, stream));
-
     // call downsample
     FusedBatchedDownsampleKernelN<T, F_T, N_IMAGES, CHANNELS>
-        <<<gridImg, block, 0, stream>>>(context.d_ptrsA, inW, inH, context.d_ptrsC, outW, outH, batchSize);
+        <<<gridImg, block, 0, stream>>>(levelPtrs(lvl), inW, inH, levelPtrs(lvl + 1), outW, outH, batchSize);
     CUDA_CHECK(cudaGetLastError());
   }
 
@@ -1358,17 +1371,8 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
     int wL = context.widths[lvl + 1], hL = context.heights[lvl + 1];
     dim3 gridLap((wH + block.x - 1) / block.x, (hH + block.y - 1) / block.y, batchSize);
 
-    for (int i = 0; i < N_IMAGES; ++i) {
-      context.h_ptrsA[i] = context.d_gauss[i][lvl];
-      context.h_ptrsB[i] = context.d_gauss[i][lvl + 1];
-    }
-    CUDA_CHECK(cudaMemcpyAsync(
-        context.d_ptrsA, context.h_ptrsA.data(), N_IMAGES * sizeof(T*), cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(
-        context.d_ptrsB, context.h_ptrsB.data(), N_IMAGES * sizeof(T*), cudaMemcpyHostToDevice, stream));
-
     FusedBatchedLaplacianBlendKernelN<T, F_T, N_IMAGES, CHANNELS><<<gridLap, block, 0, stream>>>(
-        context.d_ptrsA, wH, hH, context.d_ptrsB, wL, hL, context.d_maskPyr[lvl], context.d_blend[lvl], batchSize);
+        levelPtrs(lvl), wH, hH, levelPtrs(lvl + 1), wL, hL, context.d_maskPyr[lvl], context.d_blend[lvl], batchSize);
     CUDA_CHECK(cudaGetLastError());
   }
 
@@ -1380,14 +1384,8 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
     int w = context.widths[last], h = context.heights[last];
     dim3 gridBlend((w + block.x - 1) / block.x, (h + block.y - 1) / block.y, batchSize);
 
-    for (int i = 0; i < N_IMAGES; ++i) {
-      context.h_ptrsA[i] = context.d_gauss[i][last];
-    }
-    CUDA_CHECK(cudaMemcpyAsync(
-        context.d_ptrsA, context.h_ptrsA.data(), N_IMAGES * sizeof(T*), cudaMemcpyHostToDevice, stream));
-
     BatchedBlendKernelN<T, F_T, N_IMAGES, CHANNELS><<<gridBlend, block, 0, stream>>>(
-        context.d_ptrsA, context.d_maskPyr[last], context.d_blend[last], w, h, batchSize);
+        levelPtrs(last), context.d_maskPyr[last], context.d_blend[last], w, h, batchSize);
     CUDA_CHECK(cudaGetLastError());
   }
 
@@ -1418,17 +1416,8 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
       BatchedReconstructKernel1<T, F_T, CHANNELS>
           <<<gridRecon, block, 0, stream>>>(low, wL, hL, context.d_blend[lvl], wH, hH, out, batchSize);
     } else {
-      for (int i = 0; i < N_IMAGES; ++i) {
-        context.h_ptrsA[i] = context.d_gauss[i][lvl];
-        context.h_ptrsB[i] = context.d_gauss[i][lvl + 1];
-      }
-      CUDA_CHECK(cudaMemcpyAsync(
-          context.d_ptrsA, context.h_ptrsA.data(), N_IMAGES * sizeof(T*), cudaMemcpyHostToDevice, stream));
-      CUDA_CHECK(cudaMemcpyAsync(
-          context.d_ptrsB, context.h_ptrsB.data(), N_IMAGES * sizeof(T*), cudaMemcpyHostToDevice, stream));
-
       FusedBatchedLaplacianBlendReconstructKernelN<T, F_T, N_IMAGES, CHANNELS><<<gridRecon, block, 0, stream>>>(
-          context.d_ptrsA, wH, hH, context.d_ptrsB, wL, hL, context.d_maskPyr[lvl], low, out, batchSize);
+          levelPtrs(lvl), wH, hH, levelPtrs(lvl + 1), wL, hL, context.d_maskPyr[lvl], low, out, batchSize);
     }
     CUDA_CHECK(cudaGetLastError());
 

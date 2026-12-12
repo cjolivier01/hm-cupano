@@ -11,8 +11,8 @@
 /**
  * @brief Context for batched Laplacian blending of N_IMAGES inputs.
  *
- * Retains three device-pointer arrays, allocated on the first processing stream,
- * so subsequent calls need no malloc/free of pointer lists.
+ * Retains one table of device pointers, allocated and filled on the first processing
+ * stream, so subsequent calls neither allocate nor upload pointer lists.
  */
 template <typename T, int N_IMAGES>
 struct CudaBatchLaplacianBlendContextN {
@@ -50,17 +50,12 @@ struct CudaBatchLaplacianBlendContextN {
 
   bool initialized{false};
 
-  // Host-side pointer lists (length = N_IMAGES)
-  std::array<const T*, N_IMAGES> h_ptrsA{};
-  std::array<const T*, N_IMAGES> h_ptrsB{};
-  std::array<T*, N_IMAGES> h_ptrsC{};
-
-  // Device-side pointer lists (length = N_IMAGES), refilled per level from the host lists above.
-  // The fused kernels produce the Laplacian and the blend in registers and write a single
-  // destination, so neither has a per-image output table any more.
-  const T** d_ptrsA{nullptr}; // downsample IN / Gaussian HIGH / the blend's N contributors
-  const T** d_ptrsB{nullptr}; // Gaussian LOW
-  T** d_ptrsC{nullptr}; // downsample OUT
+  // Every level's image pointers, level after level: entries [lvl * N_IMAGES, (lvl + 1) * N_IMAGES)
+  // are d_gauss[0..N_IMAGES)[lvl]. A kernel is handed the row of each level it reads or writes.
+  // The rows above level 0 never change once the pyramids are allocated, so the device copy is
+  // uploaded by the first call and after that only when the caller passes different images.
+  std::vector<T*> h_levelPtrs;
+  T** d_levelPtrs{nullptr};
 
   CudaBatchLaplacianBlendContextN(int w, int h, int levels, int batch, bool reuse_inputs = false)
       : numLevels(levels),
@@ -105,10 +100,8 @@ struct CudaBatchLaplacianBlendContextN {
           maybeCudaFree(d_reconstruct[lvl]);
       }
     }
-    // free our pointer‐lists
-    maybeCudaFree(const_cast<T**>(d_ptrsA));
-    maybeCudaFree(const_cast<T**>(d_ptrsB));
-    maybeCudaFree(d_ptrsC);
+    // free our pointer table
+    maybeCudaFree(d_levelPtrs);
   }
 };
 // -----------------------------------------------------------------------------
