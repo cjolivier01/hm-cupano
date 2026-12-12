@@ -55,10 +55,12 @@ struct CudaBatchLaplacianBlendContextN {
   std::array<const T*, N_IMAGES> h_ptrsB{};
   std::array<T*, N_IMAGES> h_ptrsC{};
 
-  // Device-side pointer lists (length = N_IMAGES)
-  const T** d_ptrsA{nullptr}; // downsample IN / laplacian HIGH / blend / recon LOW
-  const T** d_ptrsB{nullptr}; // laplacian LOW
-  T** d_ptrsC{nullptr}; // downsample OUT / laplacian OUT / recon LAP
+  // Device-side pointer lists (length = N_IMAGES), refilled per level from the host lists above.
+  // The fused kernels produce the Laplacian and the blend in registers and write a single
+  // destination, so neither has a per-image output table any more.
+  const T** d_ptrsA{nullptr}; // downsample IN / Gaussian HIGH / the blend's N contributors
+  const T** d_ptrsB{nullptr}; // Gaussian LOW
+  T** d_ptrsC{nullptr}; // downsample OUT
 
   CudaBatchLaplacianBlendContextN(int w, int h, int levels, int batch, bool reuse_inputs = false)
       : numLevels(levels),

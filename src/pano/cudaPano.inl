@@ -457,10 +457,19 @@ CudaStatus CudaStitchPano<T_pipeline, T_compute>::dump_soft_blend_pyramid(
   auto& context = *stitch_context_->laplacian_blend_context;
 
   // The per-frame path fuses the Laplacian into the blend and never writes d_lap1/d_lap2, so
-  // rebuild them from the Gaussian pyramid before dumping. Same kernel, same inputs, so the
-  // dumped levels are what the unfused path used to leave in those buffers — except at level 0,
-  // where d_gauss1[0] is cudaFull1, which the blend also used as its output. lap1/blend at level 0
-  // are therefore rebuilt from the panorama, not from image 1. Everything else is exact.
+  // rebuild them from the Gaussian pyramid before dumping. Two caveats, both diagnostic-only:
+  //
+  //  - At level 0, d_gauss1[0] is cudaFull1, which the blend also used as its output. lap1 and
+  //    blend at level 0 are therefore rebuilt from the panorama, not from image 1.
+  //  - The blend levels are rebuilt with FusedBatchedLaplacianBlendKernel, which substitutes a
+  //    zero pixel for a contributor the mask gave no weight. The unfused path ran the Laplacian
+  //    and the blend separately and multiplied the real value by zero, so where the product is a
+  //    negative zero the two differ in that sign. Nothing else differs.
+  //
+  // The Laplacian levels themselves run the same kernel on the same inputs as the unfused path.
+  //
+  // The buffers this allocates belong to the context and are freed with it, so a single dump
+  // permanently gives back the memory the fusion reclaimed.
   CUDA_RETURN_IF_ERROR(cudaMaterializeLaplacianPyramids(context, tmp::num_channels<T_compute>(), stream));
   CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(stream));
 

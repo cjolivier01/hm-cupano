@@ -17,18 +17,6 @@
 #include <opencv2/imgproc.hpp>
 
 namespace {
-/**
- * @brief Context structure for batched Laplacian blending on images.
- *
- * This templated structure stores the parameters and device pointers required for
- * batched Laplacian blending. It maintains device memory for Gaussian and Laplacian
- * pyramid levels, as well as for intermediate blend and reconstruction results.
- *
- * Note that the level-0 device pointers (for the original full-resolution images and mask)
- * are expected to be managed externally (by the caller) and are not freed in the destructor.
- *
- * @tparam T The data type for the images (e.g. float, unsigned char, __half, __nv_bfloat16).
- */
 // Helper to determine an OpenCV type from the pixel type T and number of channels.
 // (This version works for uchar (8-bit) or float pixel data.)
 template <typename T>

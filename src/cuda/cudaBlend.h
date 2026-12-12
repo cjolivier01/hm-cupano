@@ -29,8 +29,10 @@
  * @brief Context structure for batched Laplacian blending on images.
  *
  * This templated structure stores the parameters and device pointers required for
- * batched Laplacian blending. It maintains device memory for Gaussian and Laplacian
- * pyramid levels, as well as for intermediate blend and reconstruction results.
+ * batched Laplacian blending. It maintains device memory for the Gaussian pyramid levels and
+ * for the reconstruction results. The Laplacian pyramids and the finer blended levels are
+ * produced in registers by the fused per-frame path and are not allocated at all in a standard
+ * workspace; see d_lap1 below and cudaMaterializeLaplacianPyramids().
  *
  * Note that the level-0 device pointers (for the original full-resolution images and mask)
  * are expected to be managed externally (by the caller) and are not freed in the destructor.
@@ -166,6 +168,9 @@ struct CudaBatchLaplacianBlendContext {
 template <typename T>
 cv::Mat CudaBatchLaplacianBlendContext<T>::download(const std::vector<T*>& vec_d_ptrs, int level, int channels) const {
   T* d_ptr = vec_d_ptrs.at(level);
+  // A standard workspace leaves most of the Laplacian and blend levels unallocated; see d_lap1.
+  if (!d_ptr)
+    return {};
   if (channels == 3) {
     assert(sizeof(T) * channels == sizeof(float3));
     hm::CudaMat<float3> mat((float3*)d_ptr, 1, widths.at(level), heights.at(level));
@@ -186,6 +191,9 @@ inline void CudaBatchLaplacianBlendContext<T>::show_image(
     bool wait,
     float scale,
     bool squish) {
+  // A standard workspace leaves most of the Laplacian and blend levels unallocated; see d_lap1.
+  if (!d_ptr)
+    return;
   if (channels == 3) {
     assert(sizeof(T) * channels == sizeof(float3));
     hm::CudaMat<float3> mat((float3*)d_ptr, 1, widths.at(level), heights.at(level));
@@ -308,14 +316,20 @@ cudaError_t cudaBatchedLaplacianBlendWithContext(
  * `cudaBatchedLaplacianBlendWithContext` fuses the Laplacian into the blend and never materializes
  * these pyramids, so they hold nothing meaningful after a normal call. Diagnostic dumps call this
  * first. The Laplacian is a pure function of the Gaussian pyramid, which the fused path still
- * builds, so every level reproduces what the unfused path used to leave behind — with one
- * exception. A caller that passes the same buffer as `d_image1` and `d_output` has overwritten
+ * builds, so `d_lap1` and `d_lap2` reproduce what the unfused path used to leave behind — with
+ * one exception. A caller that passes the same buffer as `d_image1` and `d_output` has overwritten
  * `context.d_gauss1[0]`, which aliases it, with the reconstructed result; `d_lap1[0]` and
  * `d_blend[0]` are then rebuilt from that result rather than from image 1. `CudaStitchPano` does
  * alias the two, so its dump carries the caveat at level 0 and nowhere else.
  *
+ * `d_blend[0 .. numLevels - 2]` is rebuilt with the fused Laplacian+blend kernel, which
+ * substitutes a zero pixel for a contributor the mask gave no weight where the unfused path
+ * multiplied the real value by zero. The two agree except in the sign of a zero.
+ *
  * Requires an initialized, non-`reuseInputs` context: with reused scratch the Laplacian buffers
- * alias the Gaussian pyramid and cannot hold both.
+ * alias the Gaussian pyramid and cannot hold both. The buffers it allocates belong to the
+ * context and live until the context is destroyed, so a single call permanently gives back the
+ * memory a standard workspace saves by not allocating them.
  */
 template <typename T, typename F_T = float>
 cudaError_t cudaMaterializeLaplacianPyramids(

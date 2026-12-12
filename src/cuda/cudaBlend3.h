@@ -34,9 +34,10 @@
  * @brief Context structure for batched Laplacian blending on **three** images.
  *
  * This templated structure stores the parameters and device pointers required for
- * batched Laplacian blending of three image sets. It maintains device memory for
- * Gaussian and Laplacian pyramid levels, as well as for intermediate blend and
- * reconstruction results.
+ * batched Laplacian blending of three image sets. It maintains device memory for the Gaussian
+ * pyramid levels and for the reconstruction results. The Laplacian pyramids and the finer
+ * blended levels are produced in registers by the fused per-frame path and are not allocated at
+ * all in a standard workspace; see d_lap1 below.
  *
  * Note that the level-0 device pointers (for the original full-resolution images
  * and 3-channel mask) are expected to be managed externally (by the caller) and
@@ -185,6 +186,9 @@ struct CudaBatchLaplacianBlendContext3 {
 template <typename T>
 cv::Mat CudaBatchLaplacianBlendContext3<T>::download(const std::vector<T*>& vec_d_ptrs, int level, int channels) const {
   T* d_ptr = vec_d_ptrs.at(level);
+  // A standard workspace leaves most of the Laplacian and blend levels unallocated; see d_lap1.
+  if (!d_ptr)
+    return {};
   if (channels == 3) {
     assert(sizeof(T) * channels == sizeof(float3));
     hm::CudaMat<float3> mat((float3*)d_ptr, 1, widths.at(level), heights.at(level));
@@ -205,6 +209,9 @@ inline void CudaBatchLaplacianBlendContext3<T>::show_image(
     bool wait,
     float scale,
     bool squish) {
+  // A standard workspace leaves most of the Laplacian and blend levels unallocated; see d_lap1.
+  if (!d_ptr)
+    return;
   if (channels == 3) {
     assert(sizeof(T) * channels == sizeof(float3));
     hm::CudaMat<float3> mat((float3*)d_ptr, 1, widths.at(level), heights.at(level));

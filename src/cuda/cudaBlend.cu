@@ -886,6 +886,10 @@ __device__ __forceinline__ Pixel<T, CHANNELS> reconstruct_pixel(
 
 // -----------------------------------------------------------------------------
 // Batched reconstruction kernel for images.
+// Standalone reconstruction level. A standard workspace never launches this: it folds the blend
+// into the reconstruction instead, see FusedBatchedLaplacianBlendReconstructKernel. What is left
+// is the non-context API, which materializes every pyramid, and a compact workspace, where the
+// reconstruction aliases the Gaussian scratch and the fused kernel's read order would not hold.
 // Reconstruction is performed per channel via bilinear upsampling and addition of the blended Laplacian.
 template <typename T, typename F_T, int CHANNELS>
 __global__
@@ -1277,12 +1281,12 @@ cudaError_t cudaBatchedLaplacianBlendWithContext(
   // launches plus a full read+write of the whole mask pyramid for no effect.
   //
   // Caller contract: when caching is enabled, the mask *contents* must stay fixed for the lifetime
-  // of `context`. Level 0 is still the caller's own buffer and BatchedBlendKernel reads it live
-  // every frame, so changing it while reusing cached derived levels would mix generations. Pass
-  // cacheMaskPyramid=false to rebuild those levels after an in-place update. The buffer must stay
-  // allocated for the life of the context. The mask *pointer* was already latched before this
-  // change (`d_mask` is only consulted when !context.initialized), so passing a different pointer
-  // is silently ignored; the assert below at least makes it loud.
+  // of `context`. Level 0 is still the caller's own buffer and whichever blend kernel runs at that
+  // level reads it live every frame, so changing it while reusing cached derived levels would mix
+  // generations. Pass cacheMaskPyramid=false to rebuild those levels after an in-place update.
+  // The buffer must stay allocated for the life of the context. The mask *pointer* was already
+  // latched before this change (`d_mask` is only consulted when !context.initialized), so passing
+  // a different pointer is silently ignored; the assert below at least makes it loud.
   //
   // Calls sharing a context must be serialized against each other, not merely against the
   // initializing call: every pyramid buffer above level 0, other than the mask, is per-call

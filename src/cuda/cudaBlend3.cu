@@ -464,10 +464,11 @@ __global__ void BatchedBlendKernel3(
   // All three are read whatever the mask says. Unlike blend_laplacian_pixel3() below, this kernel
   // cannot skip the contributors the mask gave zero weight, and the two-camera BatchedBlendKernel
   // does not either: `0 * value` is -0.0 for a negative value, and the three products are summed
-  // as one expression with no +0.0 seed, so a result that is zero keeps that sign. Where the skip
-  // survives, the blended pixel always reaches reconstruct_pixel(), whose sum does start at +0.0
-  // and absorbs it. This kernel's output does not - it is the alpha composite and the coarsest
-  // pyramid level, both of which are stored as they stand.
+  // as one expression with no +0.0 seed, so a result that is zero keeps that sign. The same
+  // structure appears in blend_laplacian_pixel() and blend_laplacian_pixel3(); what saves the skip
+  // there is that the blended pixel always goes on to reconstruct_pixel(), whose sum does start at
+  // +0.0 and absorbs the difference for any finite input. This kernel's output does not - it is
+  // the alpha composite and the coarsest pyramid level, both of which are stored as they stand.
   //
   // One whole-pixel load each, before the alpha pre-pass rather than after it, so the alpha
   // checks below read a register instead of loading lapNImage[idx + 3] a second time.
@@ -814,6 +815,10 @@ __device__ __forceinline__ Pixel<T, CHANNELS> reconstruct_pixel(
 
 // -----------------------------------------------------------------------------
 // Batched reconstruction kernel (same as two-image version).
+// Standalone reconstruction level. A standard workspace never launches this: it folds the blend
+// into the reconstruction instead, see FusedBatchedLaplacianBlendReconstructKernel3. What is left
+// is the non-context API, which materializes every pyramid, and a compact workspace, where the
+// reconstruction aliases the Gaussian scratch and the fused kernel's read order would not hold.
 // Reconstructs the high-res image from a lower-res blended pyramid and adds the Laplacian.
 template <typename T, typename F_T, int CHANNELS>
 __global__

@@ -132,6 +132,9 @@ __global__ void FusedBatchedDownsampleKernelN(
 // -----------------------------------------------------------------------------
 // 3) Compute Laplacian for N_IMAGES inputs
 // -----------------------------------------------------------------------------
+// Standalone Laplacian pyramid level. The per-frame path fuses this into the blend; only
+// cudaBatchedLaplacianBlendN(), the non-context API that materializes every pyramid, still
+// launches it. There is no N-image counterpart to cudaMaterializeLaplacianPyramids().
 template <typename T, typename F_T, int N_IMAGES, int CHANNELS>
 __global__ void BatchedComputeLaplacianKernelN(
     const T* const* gaussHigh,
@@ -315,9 +318,11 @@ __global__ void BatchedBlendKernelN(
   }
 
   // One whole-pixel load per contributor instead of CHANNELS scalar loads, and no load at all for
-  // a contributor whose weight is zero - its term was `0 * value`, which contributed nothing. Over
-  // most of a panorama the seam mask is one-hot, so this is where most of the loads go. The
-  // per-channel accumulation order over the surviving contributors is unchanged.
+  // a contributor whose weight is zero - its term was `0 * value`, and `acc` starts at +0.0, so
+  // for a finite value it contributed nothing, not even a sign of zero. (`0 * inf` is NaN, so a
+  // non-finite contributor the mask zeroed no longer poisons the sum. Nothing upstream produces
+  // one.) Over most of a panorama the seam mask is one-hot, so this is where most of the loads
+  // go. The per-channel accumulation order over the surviving contributors is unchanged.
   constexpr int color_channels = (CHANNELS == 4) ? 3 : CHANNELS;
   F_T acc[color_channels] = {};
   T alpha_out = T(0);
@@ -514,9 +519,11 @@ __device__ __forceinline__ Pixel<T, CHANNELS> blend_laplacian_pixel_n(
     }
   }
 
-  // A contributor with zero weight added `0 * value` to every channel, so its Laplacian - five
-  // pixel loads and a bilinear upsample - is never computed. Over most of a panorama the seam mask
-  // is one-hot and only one of the N contributors survives.
+  // A contributor with zero weight added `0 * value` to every channel, and `acc` starts at +0.0,
+  // so for a finite value its Laplacian - five pixel loads and a bilinear upsample - is never
+  // worth computing. (`0 * inf` is NaN, so a non-finite contributor the mask zeroed no longer
+  // poisons the sum. Nothing upstream produces one.) Over most of a panorama the seam mask is
+  // one-hot and only one of the N contributors survives.
   constexpr int color_channels = (CHANNELS == 4) ? 3 : CHANNELS;
   F_T acc[color_channels] = {};
   T alpha_out = T(0);
@@ -760,6 +767,10 @@ __device__ __forceinline__ Pixel<T, CHANNELS> reconstruct_pixel_1(
   return outPix;
 }
 
+// Standalone reconstruction level. A standard workspace never launches this: it folds the blend
+// into the reconstruction instead, see FusedBatchedLaplacianBlendReconstructKernelN. What is left
+// is the non-context API, which materializes every pyramid, and a compact workspace, where the
+// reconstruction aliases the Gaussian scratch and the fused kernel's read order would not hold.
 template <typename T, typename F_T, int CHANNELS>
 __global__
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
