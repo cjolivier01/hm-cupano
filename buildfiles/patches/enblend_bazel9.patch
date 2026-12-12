@@ -1,0 +1,35 @@
+diff --git a/BUILD.bazel b/BUILD.bazel
+index 0ffa0a1..b93f133 100644
+--- a/BUILD.bazel
++++ b/BUILD.bazel
+@@ -63,6 +63,7 @@ genrule(
+     cmd = 'echo "4.2" > $@',
+ )
+ load("@rules_cc//cc:defs.bzl", "cc_library")
++load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+ 
+ staged_install_tree(
+     name = "staged_install_tree",
+diff --git a/src/BUILD.bazel b/src/BUILD.bazel
+--- a/src/BUILD.bazel
++++ b/src/BUILD.bazel
+@@ -1,6 +1,6 @@
+ load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library", "cc_test")
+ 
+-package(default_visibility = ["//visibility:public"])
++package(default_visibility = ["//visibility:public"], features = ["system_include_paths"])
+ 
+ exports_files([
+     "enblend.1",
+diff --git a/src/dynamic_loader/BUILD.bazel b/src/dynamic_loader/BUILD.bazel
+--- a/src/dynamic_loader/BUILD.bazel
++++ b/src/dynamic_loader/BUILD.bazel
+@@ -2,7 +2,7 @@
+ 
+ load("@rules_cc//cc:defs.bzl", "cc_library")
+ 
+-package(default_visibility = ["//src:__subpackages__"])
++package(default_visibility = ["//src:__subpackages__"], features = ["system_include_paths"])
+ 
+ cc_library(
+     name = "dynamic_loader",

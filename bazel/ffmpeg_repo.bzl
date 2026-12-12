@@ -259,7 +259,9 @@ def _ffmpeg_linux_repo_impl(ctx):
     ctx.file(
         "BUILD.bazel",
         """
-package(default_visibility = ["//visibility:public"])
+load("@rules_cc//cc:defs.bzl", "cc_import", "cc_library")
+
+package(default_visibility = ["//visibility:public"], features = ["system_include_paths"])
 
 licenses(["restricted"])
 
@@ -332,7 +334,7 @@ filegroup(
 
 filegroup(
     name = "runtime_libs",
-    srcs = glob(["install/lib/*.so*"]),
+    srcs = glob(["install/lib/*.so*"], allow_empty = True),
 )
 """.format(ffmpeg_linkopts = _starlark_string_list(ffmpeg_linkopts)),
     )

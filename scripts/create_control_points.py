@@ -615,7 +615,6 @@ def configure_stitching(
                     return [
                         "bazelisk",
                         "run",
-                        "--noenable_bzlmod",
                         "@enblend//:enblend",
                         "--",
                     ]
@@ -623,7 +622,6 @@ def configure_stitching(
                     return [
                         "bazel",
                         "run",
-                        "--noenable_bzlmod",
                         "@enblend//:enblend",
                         "--",
                     ]

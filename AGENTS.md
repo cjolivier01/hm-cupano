@@ -17,7 +17,7 @@
   - `stable/`: stabilization code
 - `tests/`: runnable sample/test binaries (Bazel `cc_binary`) and GTest targets under `src/*`.
 - `scripts/`: setup and tooling (e.g., `install_bazelisk.sh`, `create_control_points.py`).
-- Bazel files: `WORKSPACE`, `MODULE.bazel`, `BUILD.bazel` files under dirs.
+- Bazel files: `MODULE.bazel` (Bazel 9; `.bazelversion` pins the release), `BUILD.bazel` files under dirs.
 - Other: `assets/` sample images, `.clang-format` style, root `Makefile` for common Bazel workflows.
 
 ## Inbclusiveness
@@ -66,8 +66,9 @@ These rules are shared with `hstream`; keep them in sync with that repository's 
   until reviewers report no necessary fixes or only non-blocking suggestions remain; if reviewers or
   tools are unavailable or repeatedly stall, document that limitation and the completed validation
   instead of blocking indefinitely. Summarize each round's findings, fixes, and remaining risks in the
-  PR or handoff. Documentation-only/code-comment-only findings do not need a new review cycle and can
-  be fixed directly. When review cycles are complete, add the comment "Review cycles complete" to the PR.
+  PR or handoff. Documentation-only and code-comment-only fixes, the commit message and the PR
+  description among them, do not need another review round and can be applied directly. When review
+  cycles are complete, add the comment "Review cycles complete" to the PR.
 - Dependency repins: PRs or follow-up updates that only change dependency commit pins do not require a
   new review cycle. This exemption also applies in related repositories. Keep the required build/test
   validation and record the dependency revisions in the PR.
