@@ -30,6 +30,16 @@ namespace {
 
 constexpr float kTol = 1e-4f;
 
+// cudaMalloc hands back zeroed pages often enough that a canvas nothing wrote looks exactly like
+// one the hard seam blacked out. The remap kernels owe every destination pixel a store now that
+// the full-canvas memset is gone, so start from a value that is not black.
+template <typename T>
+std::unique_ptr<hm::CudaMat<T>> make_stale_canvas(int width, int height) {
+  auto canvas = std::make_unique<hm::CudaMat<T>>(1, width, height);
+  EXPECT_EQ(cudaMemset(canvas->data(), 0x5a, canvas->size()), cudaSuccess);
+  return canvas;
+}
+
 cv::Mat make_identity_map_x(int w, int h) {
   cv::Mat mx(h, w, CV_16U);
   for (int y = 0; y < h; ++y) {
@@ -196,8 +206,8 @@ TEST(CudaPanoMinimizeBlendTest, TwoImageFlagChangesWorkspaceSizeAndPreservesOutp
   ASSERT_TRUE(pano_full.status().ok()) << pano_full.status().message();
   ASSERT_TRUE(pano_mini.status().ok()) << pano_mini.status().message();
 
-  auto canvas_full = std::make_unique<CudaMat<float4>>(1, pano_full.canvas_width(), pano_full.canvas_height());
-  auto canvas_mini = std::make_unique<CudaMat<float4>>(1, pano_mini.canvas_width(), pano_mini.canvas_height());
+  auto canvas_full = make_stale_canvas<float4>(pano_full.canvas_width(), pano_full.canvas_height());
+  auto canvas_mini = make_stale_canvas<float4>(pano_mini.canvas_width(), pano_mini.canvas_height());
 
   auto out_full_or = pano_full.process(input_left, input_right, /*stream=*/0, std::move(canvas_full));
   ASSERT_TRUE(out_full_or.ok()) << out_full_or.status().message();
@@ -297,10 +307,10 @@ TEST(CudaPanoMinimizeBlendTest, NoOverlapFallsBackToFullCanvasBlend) {
     ASSERT_TRUE(pano_full.status().ok()) << pano_full.status().message();
     ASSERT_TRUE(pano_requested_mini.status().ok()) << pano_requested_mini.status().message();
 
-    auto hard_canvas = std::make_unique<CudaMat<float4>>(1, pano_hard.canvas_width(), pano_hard.canvas_height());
-    auto full_canvas = std::make_unique<CudaMat<float4>>(1, pano_full.canvas_width(), pano_full.canvas_height());
+    auto hard_canvas = make_stale_canvas<float4>(pano_hard.canvas_width(), pano_hard.canvas_height());
+    auto full_canvas = make_stale_canvas<float4>(pano_full.canvas_width(), pano_full.canvas_height());
     auto requested_mini_canvas =
-        std::make_unique<CudaMat<float4>>(1, pano_requested_mini.canvas_width(), pano_requested_mini.canvas_height());
+        make_stale_canvas<float4>(pano_requested_mini.canvas_width(), pano_requested_mini.canvas_height());
 
     auto hard_out_or = pano_hard.process(input_image_1, input_image_2, /*stream=*/0, std::move(hard_canvas));
     ASSERT_TRUE(hard_out_or.ok()) << hard_out_or.status().message();
@@ -364,7 +374,7 @@ void check_compact_borrowed_2(
       }
       auto expected = reference.process(*inputs[0], *inputs[1], 0, nullptr);
       ASSERT_TRUE(expected.ok()) << expected.status().message();
-      auto canvas = supplied_output ? std::make_unique<hm::CudaMat<Pixel>>(1, canvas_width, h) : nullptr;
+      auto canvas = supplied_output ? make_stale_canvas<Pixel>(canvas_width, h) : nullptr;
       const auto* supplied_pointer = canvas ? canvas->data() : nullptr;
       auto actual =
           compact.process(*inputs[0], *inputs[1], 0, std::move(canvas), /*borrow_workspace_output=*/!compact_workspace);
@@ -435,11 +445,11 @@ void check_single_level_matches_hard_seam_2() {
     inputs.push_back(std::make_unique<hm::CudaMat<Pixel>>(host));
   }
 
-  auto hard_out = hard.process(
-      *inputs[0], *inputs[1], 0, std::make_unique<hm::CudaMat<Pixel>>(1, hard.canvas_width(), hard.canvas_height()));
+  auto hard_out =
+      hard.process(*inputs[0], *inputs[1], 0, make_stale_canvas<Pixel>(hard.canvas_width(), hard.canvas_height()));
   ASSERT_TRUE(hard_out.ok()) << hard_out.status().message();
-  auto soft_out = soft.process(
-      *inputs[0], *inputs[1], 0, std::make_unique<hm::CudaMat<Pixel>>(1, soft.canvas_width(), soft.canvas_height()));
+  auto soft_out =
+      soft.process(*inputs[0], *inputs[1], 0, make_stale_canvas<Pixel>(soft.canvas_width(), soft.canvas_height()));
   ASSERT_TRUE(soft_out.ok()) << soft_out.status().message();
   CUDA_CHECK(cudaDeviceSynchronize());
 
@@ -521,8 +531,7 @@ cv::Mat run_two(const ControlMasks& masks, BlendSettings blend, bool minimize_bl
     return {};
   auto a = upload<float4>(imgs[0]);
   auto b = upload<float4>(imgs[1]);
-  auto out =
-      pano.process(*a, *b, 0, std::make_unique<hm::CudaMat<float4>>(1, pano.canvas_width(), pano.canvas_height()));
+  auto out = pano.process(*a, *b, 0, make_stale_canvas<float4>(pano.canvas_width(), pano.canvas_height()));
   EXPECT_TRUE(out.ok()) << out.status().message();
   if (!out.ok())
     return {};
@@ -794,4 +803,46 @@ TEST(CudaPanoAlphaTest, RejectsOutOfRangeFeather) {
   const ControlMasks masks = make_overlap_masks(w, h, stride, 40);
   hm::pano::cuda::CudaStitchPano<float4, float4> pano(1, BlendSettings::Alpha(-0.5f), masks, true, false, 0, false);
   EXPECT_FALSE(pano.status().ok());
+}
+
+// The hard seam used to start from a full-canvas cudaMemsetAsync and the remaps skipped the
+// pixels they could not source. The memset is gone, so the kernel owes those pixels black
+// itself. Nothing else in this file produces one: every seam here is a total partition whose
+// remap tables resolve, so the canvas comes out fully sourced and a kernel that silently
+// skipped a store would still pass. Punch an unmapped hole to make the case exist.
+TEST(CudaPanoHardSeamTest, UnmappedSamplesComeOutBlackWithoutACanvasClear) {
+  constexpr int kWidth = 128;
+  constexpr int kHeight = 64;
+  constexpr int kX2 = 64;
+  constexpr uint16_t kUnmapped = 65535;
+  const int canvas_width = kWidth + kX2;
+  const cv::Rect hole(8, 8, 16, 16);
+
+  cv::Mat seam(kHeight, canvas_width, CV_8U, cv::Scalar(0));
+  seam.colRange(0, canvas_width / 2).setTo(1); // label 1 is image 1, which sits at x = 0
+  ControlMasks masks = make_masks(kWidth, kHeight, kX2, seam);
+  masks.img1_col(hole).setTo(kUnmapped);
+  masks.img1_row(hole).setTo(kUnmapped);
+
+  hm::pano::cuda::CudaStitchPano<float4, float4> pano(
+      1, BlendSettings::HardSeam(), masks, /*quiet=*/true, /*minimize_blend=*/false, 0, false);
+  ASSERT_TRUE(pano.status().ok()) << pano.status().message();
+
+  auto left = upload<float4>(make_pattern_image_f4(kWidth, kHeight, 0));
+  auto right = upload<float4>(make_pattern_image_f4(kWidth, kHeight, 1));
+  auto out_or = pano.process(*left, *right, 0, make_stale_canvas<float4>(pano.canvas_width(), pano.canvas_height()));
+  ASSERT_TRUE(out_or.ok()) << out_or.status().message();
+  CUDA_CHECK(cudaDeviceSynchronize());
+  const cv::Mat out = out_or.ConsumeValueOrDie()->download();
+  ASSERT_EQ(out.type(), CV_32FC4);
+  ASSERT_EQ(out.cols, canvas_width);
+
+  for (int y = hole.y; y < hole.y + hole.height; ++y) {
+    for (int x = hole.x; x < hole.x + hole.width; ++x) {
+      const cv::Vec4f pixel = out.at<cv::Vec4f>(y, x);
+      ASSERT_EQ(pixel, cv::Vec4f(0.0f, 0.0f, 0.0f, 0.0f)) << "unmapped pixel kept at (" << x << "," << y << ")";
+    }
+  }
+  // And the rest of the canvas is real content, not the poison the canvas arrived with.
+  EXPECT_NE(out.at<cv::Vec4f>(hole.y, hole.x + hole.width + 1), cv::Vec4f(0.0f, 0.0f, 0.0f, 0.0f));
 }

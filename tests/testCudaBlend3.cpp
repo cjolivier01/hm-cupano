@@ -127,10 +127,12 @@ int main(int argc, char** argv) {
         output = optarg;
         break;
       case '?': // Unknown option or missing required argument.
-        std::cerr
-            << "Usage: " << argv[0]
-            << " [--show] [--perf] [--game-id <id>] [--directory <dir>] [--cuda-device <value>] [--output <value>] [--levels <value>]"
-            << std::endl;
+        std::cerr << "Usage: " << argv[0]
+                  << " [--show] [--perf] [--game-id <id>] [--directory <dir>] [--cuda-device <value>]"
+                     " [--output <value>] [--levels <value>] [--batch-size <value>]"
+                     " [--blend-mode hard|laplacian|alpha|auto] [--feather <fraction>] [--minimize 0|1]"
+                     " [--compact 0|1] [--iterations <value>]"
+                  << std::endl;
         exit(EXIT_FAILURE);
       default:
         break;

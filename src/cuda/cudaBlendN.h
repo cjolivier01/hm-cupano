@@ -35,9 +35,15 @@ struct CudaBatchLaplacianBlendContextN {
   std::array<std::vector<T*>, N_IMAGES> d_gauss;
   // Mask pyramid: [H x W x N_IMAGES]
   std::vector<T*> d_maskPyr;
-  // Laplacian pyramids for N_IMAGES inputs
+  // Laplacian pyramids for N_IMAGES inputs, plus their blend.
+  //
+  // The per-frame path fuses the Laplacian into the blend and the blend into the reconstruction,
+  // so in a standard workspace these are allocated and written only where something still reads
+  // them: d_blend[numLevels - 1], the coarsest level, which is the reconstruction's seed. Every
+  // other entry stays null - there is no N-image counterpart to
+  // cudaMaterializeLaplacianPyramids() to fill them on demand. A compact workspace aliases all of
+  // them onto the Gaussian scratch instead; see reuseInputs.
   std::array<std::vector<T*>, N_IMAGES> d_lap;
-  // Blended Laplacian pyramid (single output)
   std::vector<T*> d_blend;
   // Reconstruction scratch buffers (levels > 0); level 0 uses caller output pointer
   std::vector<T*> d_reconstruct;

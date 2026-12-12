@@ -346,7 +346,6 @@ __global__ void BatchedBlendKernelN(
   store_pixel<T, CHANNELS>(out + base, outPix);
 }
 
-
 // -----------------------------------------------------------------------------
 // 4b) Fused Laplacian + blend for N_IMAGES inputs
 //
@@ -804,6 +803,10 @@ void BatchedReconstructKernel1(
 // Runs the pyramid bottom-up, so it needs every image's Gaussian at `level + 1` to still hold the
 // Gaussian. Compact workspaces alias the reconstruction onto the first image's Gaussian, which
 // that order would clobber, so they keep the two-pass route.
+// No SM 12.0 __launch_bounds__, unlike BatchedReconstructKernel1 above, for the same reason the
+// two-camera fused kernel carries none: it needs 53 registers against that kernel's 34, and the
+// twelve-resident-block budget is 42. Compact workspaces still take the bounded kernel, since
+// they keep the two-pass route.
 template <typename T, typename F_T, int N_IMAGES, int CHANNELS>
 __global__ void FusedBatchedLaplacianBlendReconstructKernelN(
     const T* const* gaussHigh,
@@ -828,6 +831,9 @@ __global__ void FusedBatchedLaplacianBlendReconstructKernelN(
       blend_laplacian_pixel_n<T, F_T, N_IMAGES, CHANNELS>(gaussHigh, highW, highH, gaussLow, lowW, lowH, mask, b, x, y);
   const Pixel<T, CHANNELS> outPix = reconstruct_pixel_1<T, F_T, CHANNELS>(reconLow, lowW, lowH, b, x, y, lap);
   store_pixel<T, CHANNELS>(out + b * (highW * highH * CHANNELS) + (y * highW + x) * CHANNELS, outPix);
+  // No PRINT_STRANGE_ALPHAS counterpart to the two- and three-image fused kernels: the N path has
+  // never defined that macro, so BatchedReconstructKernel1 does not run the check either and there
+  // is no diagnostic here for the fusion to silence.
 }
 
 } // namespace
@@ -1108,11 +1114,11 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
       const size_t sizeImg = static_cast<size_t>(w) * h * CHANNELS * context.batchSize * sizeof(T);
       const size_t sizeMask = static_cast<size_t>(w) * h * N_IMAGES * sizeof(T);
 
-      if (!context.reuseInputs) {
-        for (int i = 0; i < N_IMAGES; ++i) {
-          CUDA_CHECK(cudaMallocAsync(reinterpret_cast<void**>(&context.d_lap[i][lvl]), sizeImg, stream));
-          context.allocation_size += sizeImg;
-        }
+      // Only the deepest blended level. A standard workspace builds each image's Laplacian in
+      // registers and folds every finer blended level into the reconstruction, so d_lap and the
+      // finer d_blend levels are written by nothing: N + 1 pyramids that used to be allocated
+      // and left untouched, which at N == 6 is better than nine full-resolution frames.
+      if (!context.reuseInputs && lvl == context.numLevels - 1) {
         CUDA_CHECK(cudaMallocAsync(reinterpret_cast<void**>(&context.d_blend[lvl]), sizeImg, stream));
         context.allocation_size += sizeImg;
       }
@@ -1206,15 +1212,7 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
         context.d_ptrsB, context.h_ptrsB.data(), N_IMAGES * sizeof(T*), cudaMemcpyHostToDevice, stream));
 
     FusedBatchedLaplacianBlendKernelN<T, F_T, N_IMAGES, CHANNELS><<<gridLap, block, 0, stream>>>(
-        context.d_ptrsA,
-        wH,
-        hH,
-        context.d_ptrsB,
-        wL,
-        hL,
-        context.d_maskPyr[lvl],
-        context.d_blend[lvl],
-        batchSize);
+        context.d_ptrsA, wH, hH, context.d_ptrsB, wL, hL, context.d_maskPyr[lvl], context.d_blend[lvl], batchSize);
     CUDA_CHECK(cudaGetLastError());
   }
 

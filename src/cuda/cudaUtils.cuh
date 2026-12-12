@@ -152,6 +152,11 @@ __device__ inline half4 perform_cast(const Rgb10A2& src) {
 }
 
 // An invalid remap must stay transparent; it is not a valid packed black sample.
+//
+// Identical to perform_cast for every type pair but one: perform_cast<half4>(Rgb10A2) forces
+// alpha to 255, because a packed sample carries no usable alpha bits and a *valid* one is opaque.
+// That is exactly wrong for a pixel no camera maps to, hence the specialization below. Keep the
+// two in step if perform_cast's alpha handling changes.
 template <typename T_out, typename T_in>
 __device__ inline T_out remap_default(const T_in& value) {
   return perform_cast<T_out>(value);

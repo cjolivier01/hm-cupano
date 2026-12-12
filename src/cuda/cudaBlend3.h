@@ -142,12 +142,19 @@ struct CudaBatchLaplacianBlendContext3 {
 
   std::vector<T*> d_maskPyr; ///< Device pointers for the downsampled 3-channel shared mask.
 
-  // Laplacian pyramids for three image sets:
-  std::vector<T*> d_lap1; ///< Device pointers for Laplacian pyramid (image 1).
-  std::vector<T*> d_lap2; ///< Device pointers for Laplacian pyramid (image 2).
-  std::vector<T*> d_lap3; ///< Device pointers for Laplacian pyramid (image 3).
+  // Laplacian pyramids for three image sets, plus their blend.
+  //
+  // The per-frame path fuses the Laplacian into the blend and the blend into the reconstruction,
+  // so in a standard workspace these are allocated and written only where something still reads
+  // them: d_blend[numLevels - 1], the coarsest level, which is the reconstruction's seed. Every
+  // other entry stays null - there is no three-image counterpart to
+  // cudaMaterializeLaplacianPyramids() to fill them on demand. A compact workspace aliases all of
+  // them onto the Gaussian scratch instead; see reuseInputs.
+  std::vector<T*> d_lap1; ///< Image 1.
+  std::vector<T*> d_lap2; ///< Image 2.
+  std::vector<T*> d_lap3; ///< Image 3.
 
-  std::vector<T*> d_blend; ///< Device pointers for the blended Laplacian pyramid.
+  std::vector<T*> d_blend; ///< Blend of the three.
   std::vector<T*> d_reconstruct; ///< Device pointers for temporary reconstruction buffers.
 
   bool initialized{false}; ///< Flag indicating whether the context has been initialized.
@@ -239,7 +246,8 @@ inline void CudaBatchLaplacianBlendContext3<T>::show_image(
  * @param h_output Host pointer to where the final blended images will be copied.
  * @param imageWidth Width of each full-resolution image.
  * @param imageHeight Height of each full-resolution image.
- * @param channels Number of image channels (e.g. 3 for RGB, 4 for RGBA).
+ * @param channels Number of image channels: 3 for RGB or 4 for RGBA. Anything else returns
+ *                 cudaErrorInvalidValue - the pyramid kernels are only instantiated for those two.
  * @param maxLevels Number of pyramid levels.
  * @param batchSize Number of images in the batch.
  * @param stream CUDA stream to use for all kernel launches and memory copies (default is 0).
@@ -276,7 +284,8 @@ cudaError_t cudaBatchedLaplacianBlend3(
  * @param d_output Device pointer where the final blended images will be stored.
  * @param context  Reference to a CudaBatchLaplacianBlendContext3 that holds preallocated buffers and blending
  * parameters.
- * @param channels Number of image channels (e.g. 3 for RGB, 4 for RGBA).
+ * @param channels Number of image channels: 3 for RGB or 4 for RGBA. Anything else returns
+ *                 cudaErrorInvalidValue - the pyramid kernels are only instantiated for those two.
  * @param stream   CUDA stream to use for all kernel launches and memory copies (default is 0).
  * @param cacheMaskPyramid Whether to reuse the derived mask levels after the initializing call.
  *        Pass false when changing the contents of the latched mask allocation between calls.

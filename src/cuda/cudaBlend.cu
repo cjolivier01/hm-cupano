@@ -638,7 +638,6 @@ __global__ void BatchedBlendKernel(
   store_pixel<T, CHANNELS>(blendImage + idx, out);
 }
 
-
 // -----------------------------------------------------------------------------
 // Fused Laplacian + blend.
 //
@@ -951,6 +950,11 @@ void BatchedReconstructKernel(
 //
 // `reconstruction` is not __restrict__: it may alias gaussHigh1. Everything is read before
 // anything is written, as in the two kernels this replaces.
+// No SM 12.0 __launch_bounds__, unlike BatchedReconstructKernel below. Doing the Laplacian and
+// the blend here too costs registers: 49 at <float, float, 4> against that kernel's 38. Asking
+// ptxas for twelve resident 128-thread blocks anyway brings it to 40, but its stack frame goes
+// from 8 bytes to 32 and it spills 16 bytes each way, which BatchedReconstructKernel does not.
+// Compact workspaces still take the bounded kernel, since they keep the two-pass route.
 template <typename T, typename F_T, int CHANNELS>
 __global__ void FusedBatchedLaplacianBlendReconstructKernel(
     const T* gaussHigh1,
@@ -993,6 +997,18 @@ __global__ void FusedBatchedLaplacianBlendReconstructKernel(
   const Pixel<T, CHANNELS> out =
       reconstruct_pixel<T, F_T, CHANNELS>(reconLow + b * lowImageSize, lowWidth, lowHeight, x, y, pLap);
   store_pixel<T, CHANNELS>(reconstruction + b * highImageSize + idx, out);
+
+#ifdef PRINT_STRANGE_ALPHAS
+  // The same check BatchedReconstructKernel runs on the blended Laplacian it loads from memory.
+  // This kernel keeps that pixel in registers instead of writing it out, so without this copy the
+  // diagnostic would go silent on the route almost every caller takes.
+  if constexpr (channels == 4) {
+    const F_T alpha = static_cast<F_T>(pLap[3]);
+    if (alpha != F_T(0) && alpha != F_T(255)) {
+      printf("FusedBatchedLaplacianBlendReconstructKernel(): Strange alpha %f\n", static_cast<float>(alpha));
+    }
+  }
+#endif
 }
 
 // =============================================================================
@@ -1075,16 +1091,16 @@ cudaError_t cudaBatchedLaplacianBlend(
   // 1. Build Gaussian pyramids.
   for (int level = 0; level < numLevels - 1; level++) {
     dim3 gridRGB((widths[level + 1] + block.x - 1) / block.x, (heights[level + 1] + block.y - 1) / block.y, batchSize);
-#define LAUNCH_DOWNSAMPLE(C)                                 \
+#define LAUNCH_DOWNSAMPLE(C)                                              \
   FusedBatchedDownsampleKernel<T, F_T, C><<<gridRGB, block, 0, stream>>>( \
-      d_gauss1[level],                                       \
-      d_gauss2[level],                                       \
-      widths[level],                                         \
-      heights[level],                                        \
-      d_gauss1[level + 1],                                   \
-      d_gauss2[level + 1],                                   \
-      widths[level + 1],                                     \
-      heights[level + 1],                                    \
+      d_gauss1[level],                                                    \
+      d_gauss2[level],                                                    \
+      widths[level],                                                      \
+      heights[level],                                                     \
+      d_gauss1[level + 1],                                                \
+      d_gauss2[level + 1],                                                \
+      widths[level + 1],                                                  \
+      heights[level + 1],                                                 \
       batchSize)
     DISPATCH_CHANNELS(channels, LAUNCH_DOWNSAMPLE);
 #undef LAUNCH_DOWNSAMPLE
@@ -1103,24 +1119,24 @@ cudaError_t cudaBatchedLaplacianBlend(
   }
   for (int level = 0; level < numLevels - 1; level++) {
     dim3 grid((widths[level] + block.x - 1) / block.x, (heights[level] + block.y - 1) / block.y, batchSize);
-#define LAUNCH_LAPLACIAN(C)                                           \
+#define LAUNCH_LAPLACIAN(C)                                             \
   BatchedComputeLaplacianKernel<T, F_T, C><<<grid, block, 0, stream>>>( \
-      d_gauss1[level],                                                \
-      widths[level],                                                  \
-      heights[level],                                                 \
-      d_gauss1[level + 1],                                            \
-      widths[level + 1],                                              \
-      heights[level + 1],                                             \
-      d_lap1[level],                                                  \
-      batchSize);                                                     \
+      d_gauss1[level],                                                  \
+      widths[level],                                                    \
+      heights[level],                                                   \
+      d_gauss1[level + 1],                                              \
+      widths[level + 1],                                                \
+      heights[level + 1],                                               \
+      d_lap1[level],                                                    \
+      batchSize);                                                       \
   BatchedComputeLaplacianKernel<T, F_T, C><<<grid, block, 0, stream>>>( \
-      d_gauss2[level],                                                \
-      widths[level],                                                  \
-      heights[level],                                                 \
-      d_gauss2[level + 1],                                            \
-      widths[level + 1],                                              \
-      heights[level + 1],                                             \
-      d_lap2[level],                                                  \
+      d_gauss2[level],                                                  \
+      widths[level],                                                    \
+      heights[level],                                                   \
+      d_gauss2[level + 1],                                              \
+      widths[level + 1],                                                \
+      heights[level + 1],                                               \
+      d_lap2[level],                                                    \
       batchSize)
     DISPATCH_CHANNELS(channels, LAUNCH_LAPLACIAN);
 #undef LAUNCH_LAPLACIAN
@@ -1137,15 +1153,9 @@ cudaError_t cudaBatchedLaplacianBlend(
     size_t sizeRGB = widths[level] * heights[level] * channels * batchSize * sizeof(T);
     cudaMallocAsync((void**)&d_blend[level], sizeRGB, stream);
     dim3 grid((widths[level] + block.x - 1) / block.x, (heights[level] + block.y - 1) / block.y, batchSize);
-#define LAUNCH_BLEND(C)                                  \
+#define LAUNCH_BLEND(C)                                      \
   BatchedBlendKernel<T, F_T, C><<<grid, block, 0, stream>>>( \
-      d_lap1[level],                                     \
-      d_lap2[level],                                     \
-      d_maskPyr[level],                                  \
-      d_blend[level],                                    \
-      widths[level],                                     \
-      heights[level],                                    \
-      batchSize)
+      d_lap1[level], d_lap2[level], d_maskPyr[level], d_blend[level], widths[level], heights[level], batchSize)
     DISPATCH_CHANNELS(channels, LAUNCH_BLEND);
 #undef LAUNCH_BLEND
   }
@@ -1164,15 +1174,15 @@ cudaError_t cudaBatchedLaplacianBlend(
     size_t highSize = widths[level] * heights[level] * channels * batchSize * sizeof(T);
     cudaMallocAsync((void**)&d_temp, highSize, stream);
     dim3 grid((widths[level] + block.x - 1) / block.x, (heights[level] + block.y - 1) / block.y, batchSize);
-#define LAUNCH_RECONSTRUCT(C)                                  \
+#define LAUNCH_RECONSTRUCT(C)                                      \
   BatchedReconstructKernel<T, F_T, C><<<grid, block, 0, stream>>>( \
-      d_reconstruct,                                           \
-      widths[level + 1],                                       \
-      heights[level + 1],                                      \
-      d_blend[level],                                          \
-      widths[level],                                           \
-      heights[level],                                          \
-      d_temp,                                                  \
+      d_reconstruct,                                               \
+      widths[level + 1],                                           \
+      heights[level + 1],                                          \
+      d_blend[level],                                              \
+      widths[level],                                               \
+      heights[level],                                              \
+      d_temp,                                                      \
       batchSize)
     DISPATCH_CHANNELS(channels, LAUNCH_RECONSTRUCT);
 #undef LAUNCH_RECONSTRUCT
@@ -1228,11 +1238,11 @@ cudaError_t cudaBatchedLaplacianBlendWithContext(
       size_t sizeRGB = context.widths[level] * context.heights[level] * channels * context.batchSize * sizeof(T);
       size_t sizeMask = context.widths[level] * context.heights[level] * sizeof(T);
       assert(sizeRGB && sizeMask);
-      if (!context.reuseInputs) {
-        CUDA_CHECK(cudaMallocAsync((void**)&context.d_lap1[level], sizeRGB, stream));
-        context.allocation_size += sizeRGB;
-        CUDA_CHECK(cudaMallocAsync((void**)&context.d_lap2[level], sizeRGB, stream));
-        context.allocation_size += sizeRGB;
+      // A standard workspace no longer materializes the Laplacian pyramids, and it only writes
+      // the deepest blended level, so those buffers are not allocated: three pyramids' worth,
+      // about four full-resolution frames. cudaMaterializeLaplacianPyramids() allocates what it
+      // needs when a diagnostic asks for them.
+      if (!context.reuseInputs && level == context.numLevels - 1) {
         CUDA_CHECK(cudaMallocAsync((void**)&context.d_blend[level], sizeRGB, stream));
         context.allocation_size += sizeRGB;
       }
@@ -1310,16 +1320,16 @@ cudaError_t cudaBatchedLaplacianBlendWithContext(
         (context.widths[level + 1] + block.x - 1) / block.x,
         (context.heights[level + 1] + block.y - 1) / block.y,
         context.batchSize);
-#define LAUNCH_DOWNSAMPLE(C)                                              \
-  FusedBatchedDownsampleKernel<T, F_T, C><<<grid, block, 0, stream>>>(    \
-      context.d_gauss1[level],                                            \
-      context.d_gauss2[level],                                            \
-      context.widths[level],                                              \
-      context.heights[level],                                             \
-      context.d_gauss1[level + 1],                                        \
-      context.d_gauss2[level + 1],                                        \
-      context.widths[level + 1],                                          \
-      context.heights[level + 1],                                         \
+#define LAUNCH_DOWNSAMPLE(C)                                           \
+  FusedBatchedDownsampleKernel<T, F_T, C><<<grid, block, 0, stream>>>( \
+      context.d_gauss1[level],                                         \
+      context.d_gauss2[level],                                         \
+      context.widths[level],                                           \
+      context.heights[level],                                          \
+      context.d_gauss1[level + 1],                                     \
+      context.d_gauss2[level + 1],                                     \
+      context.widths[level + 1],                                       \
+      context.heights[level + 1],                                      \
       context.batchSize)
     DISPATCH_CHANNELS(channels, LAUNCH_DOWNSAMPLE);
 #undef LAUNCH_DOWNSAMPLE
@@ -1341,18 +1351,18 @@ cudaError_t cudaBatchedLaplacianBlendWithContext(
         (context.widths[level] + block.x - 1) / block.x,
         (context.heights[level] + block.y - 1) / block.y,
         context.batchSize);
-#define LAUNCH_FUSED_LAPLACIAN_BLEND(C)                                      \
-  FusedBatchedLaplacianBlendKernel<T, F_T, C><<<grid, block, 0, stream>>>(   \
-      context.d_gauss1[level],                                               \
-      context.d_gauss1[level + 1],                                           \
-      context.d_gauss2[level],                                               \
-      context.d_gauss2[level + 1],                                           \
-      context.d_maskPyr[level],                                              \
-      context.d_blend[level],                                                \
-      context.widths[level],                                                 \
-      context.heights[level],                                                \
-      context.widths[level + 1],                                             \
-      context.heights[level + 1],                                            \
+#define LAUNCH_FUSED_LAPLACIAN_BLEND(C)                                    \
+  FusedBatchedLaplacianBlendKernel<T, F_T, C><<<grid, block, 0, stream>>>( \
+      context.d_gauss1[level],                                             \
+      context.d_gauss1[level + 1],                                         \
+      context.d_gauss2[level],                                             \
+      context.d_gauss2[level + 1],                                         \
+      context.d_maskPyr[level],                                            \
+      context.d_blend[level],                                              \
+      context.widths[level],                                               \
+      context.heights[level],                                              \
+      context.widths[level + 1],                                           \
+      context.heights[level + 1],                                          \
       context.batchSize)
     DISPATCH_CHANNELS(channels, LAUNCH_FUSED_LAPLACIAN_BLEND);
 #undef LAUNCH_FUSED_LAPLACIAN_BLEND
@@ -1451,19 +1461,19 @@ cudaError_t cudaBatchedLaplacianBlendWithContext(
       DISPATCH_CHANNELS(channels, LAUNCH_RECONSTRUCT);
 #undef LAUNCH_RECONSTRUCT
     } else {
-#define LAUNCH_FUSED_RECONSTRUCT(C)                                                  \
+#define LAUNCH_FUSED_RECONSTRUCT(C)                                                   \
   FusedBatchedLaplacianBlendReconstructKernel<T, F_T, C><<<grid, block, 0, stream>>>( \
-      context.d_gauss1[level],                                                       \
-      context.d_gauss1[level + 1],                                                   \
-      context.d_gauss2[level],                                                       \
-      context.d_gauss2[level + 1],                                                   \
-      context.d_maskPyr[level],                                                      \
-      d_reconstruct,                                                                 \
-      d_temp,                                                                        \
-      context.widths[level],                                                         \
-      context.heights[level],                                                        \
-      context.widths[level + 1],                                                     \
-      context.heights[level + 1],                                                    \
+      context.d_gauss1[level],                                                        \
+      context.d_gauss1[level + 1],                                                    \
+      context.d_gauss2[level],                                                        \
+      context.d_gauss2[level + 1],                                                    \
+      context.d_maskPyr[level],                                                       \
+      d_reconstruct,                                                                  \
+      d_temp,                                                                         \
+      context.widths[level],                                                          \
+      context.heights[level],                                                         \
+      context.widths[level + 1],                                                      \
+      context.heights[level + 1],                                                     \
       context.batchSize)
       DISPATCH_CHANNELS(channels, LAUNCH_FUSED_RECONSTRUCT);
 #undef LAUNCH_FUSED_RECONSTRUCT
@@ -1488,6 +1498,19 @@ cudaError_t cudaMaterializeLaplacianPyramids(
     return cudaErrorInvalidValue;
   if (!context.initialized || context.reuseInputs)
     return cudaErrorInvalidValue;
+
+  // The per-frame path writes none of these, so a standard workspace does not allocate them.
+  // They belong to the context once made, and are freed with it.
+  for (int level = 0; level < context.numLevels; level++) {
+    const size_t sizeRGB =
+        static_cast<size_t>(context.widths[level]) * context.heights[level] * channels * context.batchSize * sizeof(T);
+    for (T** buffer : {&context.d_lap1[level], &context.d_lap2[level], &context.d_blend[level]}) {
+      if (*buffer)
+        continue;
+      CUDA_CHECK(cudaMallocAsync(reinterpret_cast<void**>(buffer), sizeRGB, stream));
+      context.allocation_size += sizeRGB;
+    }
+  }
 
   dim3 block(32, 4, 1);
   for (int level = 0; level < context.numLevels - 1; level++) {
@@ -1536,18 +1559,18 @@ cudaError_t cudaMaterializeLaplacianPyramids(
         (context.widths[level] + block.x - 1) / block.x,
         (context.heights[level] + block.y - 1) / block.y,
         context.batchSize);
-#define LAUNCH_MATERIALIZE_BLEND(C)                                       \
+#define LAUNCH_MATERIALIZE_BLEND(C)                                        \
   FusedBatchedLaplacianBlendKernel<T, F_T, C><<<grid, block, 0, stream>>>( \
-      context.d_gauss1[level],                                            \
-      context.d_gauss1[level + 1],                                        \
-      context.d_gauss2[level],                                            \
-      context.d_gauss2[level + 1],                                        \
-      context.d_maskPyr[level],                                           \
-      context.d_blend[level],                                             \
-      context.widths[level],                                              \
-      context.heights[level],                                             \
-      context.widths[level + 1],                                          \
-      context.heights[level + 1],                                         \
+      context.d_gauss1[level],                                             \
+      context.d_gauss1[level + 1],                                         \
+      context.d_gauss2[level],                                             \
+      context.d_gauss2[level + 1],                                         \
+      context.d_maskPyr[level],                                            \
+      context.d_blend[level],                                              \
+      context.widths[level],                                               \
+      context.heights[level],                                              \
+      context.widths[level + 1],                                           \
+      context.heights[level + 1],                                          \
       context.batchSize)
     DISPATCH_CHANNELS(channels, LAUNCH_MATERIALIZE_BLEND);
 #undef LAUNCH_MATERIALIZE_BLEND
@@ -1556,7 +1579,7 @@ cudaError_t cudaMaterializeLaplacianPyramids(
   return cudaSuccess;
 }
 
-#define INSTANTIATE_CUDA_MATERIALIZE_LAPLACIAN_PYRAMIDS(T)       \
+#define INSTANTIATE_CUDA_MATERIALIZE_LAPLACIAN_PYRAMIDS(T)         \
   template cudaError_t cudaMaterializeLaplacianPyramids<T, float>( \
       CudaBatchLaplacianBlendContext<T>& context, int channels, cudaStream_t stream);
 
@@ -1627,9 +1650,9 @@ cudaError_t cudaBatchedAlphaBlend(
 
   dim3 block(32, 4);
   dim3 grid((imageWidth + block.x - 1) / block.x, (imageHeight + block.y - 1) / block.y, batchSize);
-#define LAUNCH_ALPHA_BLEND(C)                                \
-  BatchedBlendKernel<T, F_T, C><<<grid, block, 0, stream>>>( \
-      d_image1, d_image2, d_mask, d_output, imageWidth, imageHeight, batchSize)
+#define LAUNCH_ALPHA_BLEND(C)   \
+  BatchedBlendKernel<T, F_T, C> \
+      <<<grid, block, 0, stream>>>(d_image1, d_image2, d_mask, d_output, imageWidth, imageHeight, batchSize)
   DISPATCH_CHANNELS(channels, LAUNCH_ALPHA_BLEND);
 #undef LAUNCH_ALPHA_BLEND
   CUDA_CHECK(cudaGetLastError());

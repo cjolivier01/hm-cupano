@@ -127,9 +127,16 @@ struct CudaBatchLaplacianBlendContext {
   std::vector<T*> d_gauss1; ///< Device pointers for the Gaussian pyramid (first image set).
   std::vector<T*> d_gauss2; ///< Device pointers for the Gaussian pyramid (second image set).
   std::vector<T*> d_maskPyr; ///< Device pointers for the downsampled shared mask.
-  std::vector<T*> d_lap1; ///< Device pointers for the Laplacian pyramid (first image set).
-  std::vector<T*> d_lap2; ///< Device pointers for the Laplacian pyramid (second image set).
-  std::vector<T*> d_blend; ///< Device pointers for the blended Laplacian pyramid.
+  /// Device pointers for the Laplacian pyramids and the blended Laplacian pyramid.
+  ///
+  /// The per-frame path fuses the Laplacian into the blend and the blend into the reconstruction,
+  /// so in a standard workspace these are allocated and written only where something still reads
+  /// them: d_blend[numLevels - 1], the coarsest level, which is the reconstruction's seed. Every
+  /// other entry stays null until cudaMaterializeLaplacianPyramids() fills it on demand. A compact
+  /// workspace aliases all of them onto the Gaussian scratch instead; see reuseInputs.
+  std::vector<T*> d_lap1; ///< First image set.
+  std::vector<T*> d_lap2; ///< Second image set.
+  std::vector<T*> d_blend; ///< Blend of the two.
   std::vector<T*> d_resonstruct; ///< Device pointers for temporary reconstruction buffers.
   bool initialized{false}; ///< Flag indicating whether the context has been initialized.
 

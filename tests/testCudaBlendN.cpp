@@ -113,10 +113,12 @@ int main(int argc, char** argv) {
         num_images = std::max(2, std::atoi(optarg));
         break;
       case '?':
-        std::cerr
-            << "Usage: " << argv[0]
-            << " [--show] [--perf] [--game-id <id>] [--directory <dir>] [--cuda-device <v>] [--output <v>] [--levels <v>] [--num-images <N>]"
-            << std::endl;
+        std::cerr << "Usage: " << argv[0]
+                  << " [--show] [--perf] [--game-id <id>] [--directory <dir>] [--cuda-device <v>] [--output <v>]"
+                     " [--levels <v>] [--batch-size <v>] [--num-images <N>]"
+                     " [--blend-mode hard|laplacian|alpha|auto] [--feather <fraction>] [--minimize 0|1]"
+                     " [--compact 0|1] [--iterations <v>]"
+                  << std::endl;
         return 2;
       default:
         break;

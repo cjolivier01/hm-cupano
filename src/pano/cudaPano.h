@@ -159,6 +159,12 @@ class CudaStitchPano {
       std::unique_ptr<CudaMat<T_pipeline>>&& canvas,
       bool borrow_workspace_output = false);
 
+  /// Writes every pyramid level of the soft blend to @p directory.
+  ///
+  /// `const` in the sense that it does not change what the next frame produces, not in the sense
+  /// that it leaves the workspace alone: the per-frame path never materializes the Laplacian
+  /// pyramids, so this rebuilds them into the context's own buffers (allocating them on first
+  /// use) before dumping. Serialize it against processing, like the rest of the debug hooks.
   CudaStatus dump_soft_blend_pyramid(const std::string& directory, cudaStream_t stream) const;
 
  protected:

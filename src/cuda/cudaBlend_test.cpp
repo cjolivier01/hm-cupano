@@ -140,6 +140,19 @@ TEST(CudaBlendSmallTest, DisabledMaskPyramidCacheTracksInPlaceUpdates) {
 }
 
 namespace {
+// Bytes a compact workspace saves by aliasing the reconstruction onto the Gaussian pyramid.
+// That is nearly all of what it saves now: a standard workspace no longer allocates the
+// Laplacian pyramids or the blended levels above the deepest one either, because the fused
+// kernels never write them. The ratio between the two is therefore much closer than it was.
+template <typename Context>
+size_t reconstruction_pyramid_bytes(const Context& context, int channels, int batch, size_t element_size) {
+  size_t bytes = 0;
+  for (int level = 1; level < context.numLevels; ++level) {
+    bytes += static_cast<size_t>(context.widths[level]) * context.heights[level] * channels * batch * element_size;
+  }
+  return bytes;
+}
+
 template <typename T>
 void check_compact_workspace() {
   for (int channels : {3, 4}) {
@@ -200,7 +213,10 @@ void check_compact_workspace() {
           CUDA_CHECK(cudaStreamSynchronize(stream));
           ASSERT_EQ(std::memcmp(reference.data(), compact.data(), bytes), 0)
               << "channels=" << channels << " levels=" << levels << " frame=" << frame;
-          ASSERT_LT(lean.allocation_size, normal.allocation_size / 4);
+          ASSERT_LT(lean.allocation_size, normal.allocation_size);
+          ASSERT_GE(
+              normal.allocation_size - lean.allocation_size,
+              reconstruction_pyramid_bytes(normal, channels, batch, sizeof(T)));
         }
       }
       CUDA_CHECK(cudaFree(d_left));
@@ -287,7 +303,10 @@ void check_multi_compact_workspace() {
           CUDA_CHECK(cudaStreamSynchronize(stream));
           ASSERT_EQ(std::memcmp(reference.data(), compact.data(), bytes), 0)
               << "channels=" << channels << " levels=" << levels << " frame=" << frame;
-          ASSERT_LT(lean.allocation_size, normal.allocation_size / 3);
+          ASSERT_LT(lean.allocation_size, normal.allocation_size);
+          ASSERT_GE(
+              normal.allocation_size - lean.allocation_size,
+              reconstruction_pyramid_bytes(normal, channels, batch, sizeof(T)));
         }
       }
       for (T* p : device)
@@ -703,33 +722,42 @@ std::vector<float> run_blend_2(
 TEST(CudaBlendBatchTest, SlicesAreIndependent) {
   constexpr int w = 20;
   constexpr int h = 14;
-  constexpr int channels = 4;
   constexpr int levels = 3;
 
-  const std::vector<float> a1 = make_slice(w, h, channels, 1);
-  const std::vector<float> a2 = make_slice(w, h, channels, 2);
-  const std::vector<float> b1 = make_slice(w, h, channels, 3);
-  const std::vector<float> b2 = make_slice(w, h, channels, 4);
-
+  // The weight varies along both axes. Period 7 is coprime with w = 20, so no two rows and no two
+  // columns carry the same weights; a pattern driven by the linear index alone would repeat every
+  // row and let a kernel that read the wrong row still pass.
   std::vector<float> mask(static_cast<size_t>(w) * h);
-  for (size_t i = 0; i < mask.size(); ++i) {
-    mask[i] = static_cast<float>(i % 5) / 4.0f;
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; ++x) {
+      mask[static_cast<size_t>(y) * w + x] = static_cast<float>((x * 3 + y) % 7) / 6.0f;
+    }
   }
 
-  std::vector<float> batched1 = a1;
-  batched1.insert(batched1.end(), b1.begin(), b1.end());
-  std::vector<float> batched2 = a2;
-  batched2.insert(batched2.end(), b2.begin(), b2.end());
+  // Channel counts 1 and 2 reach the vectorized whole-pixel path, 3 falls back to per-scalar
+  // access and 4 adds the alpha-aware arms, so all four are worth covering.
+  for (int channels : {1, 2, 3, 4}) {
+    const std::vector<float> a1 = make_slice(w, h, channels, 1);
+    const std::vector<float> a2 = make_slice(w, h, channels, 2);
+    const std::vector<float> b1 = make_slice(w, h, channels, 3);
+    const std::vector<float> b2 = make_slice(w, h, channels, 4);
 
-  for (bool reuse_inputs : {false, true}) {
-    const std::vector<float> ref_a = run_blend_2(a1, a2, mask, w, h, channels, levels, 1, reuse_inputs);
-    const std::vector<float> ref_b = run_blend_2(b1, b2, mask, w, h, channels, levels, 1, reuse_inputs);
-    const std::vector<float> both = run_blend_2(batched1, batched2, mask, w, h, channels, levels, 2, reuse_inputs);
+    std::vector<float> batched1 = a1;
+    batched1.insert(batched1.end(), b1.begin(), b1.end());
+    std::vector<float> batched2 = a2;
+    batched2.insert(batched2.end(), b2.begin(), b2.end());
 
-    ASSERT_EQ(both.size(), ref_a.size() + ref_b.size()) << "reuse_inputs=" << reuse_inputs;
-    for (size_t i = 0; i < ref_a.size(); ++i) {
-      ASSERT_EQ(both[i], ref_a[i]) << "slice 0 element " << i << ", reuse_inputs=" << reuse_inputs;
-      ASSERT_EQ(both[ref_a.size() + i], ref_b[i]) << "slice 1 element " << i << ", reuse_inputs=" << reuse_inputs;
+    for (bool reuse_inputs : {false, true}) {
+      const std::vector<float> ref_a = run_blend_2(a1, a2, mask, w, h, channels, levels, 1, reuse_inputs);
+      const std::vector<float> ref_b = run_blend_2(b1, b2, mask, w, h, channels, levels, 1, reuse_inputs);
+      const std::vector<float> both = run_blend_2(batched1, batched2, mask, w, h, channels, levels, 2, reuse_inputs);
+
+      SCOPED_TRACE("channels=" + std::to_string(channels) + " reuse_inputs=" + std::to_string(reuse_inputs));
+      ASSERT_EQ(both.size(), ref_a.size() + ref_b.size());
+      for (size_t i = 0; i < ref_a.size(); ++i) {
+        ASSERT_EQ(both[i], ref_a[i]) << "slice 0 element " << i;
+        ASSERT_EQ(both[ref_a.size() + i], ref_b[i]) << "slice 1 element " << i;
+      }
     }
   }
 }

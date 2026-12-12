@@ -541,8 +541,7 @@ std::vector<float> run_blend_3(
 
   {
     CudaBatchLaplacianBlendContext3<float> ctx(w, h, levels, batch, reuse_inputs);
-    EXPECT_EQ(
-        (cudaBatchedLaplacianBlendWithContext3<float>(d1, d2, d3, dm, dout, ctx, channels, 0)), cudaSuccess);
+    EXPECT_EQ((cudaBatchedLaplacianBlendWithContext3<float>(d1, d2, d3, dm, dout, ctx, channels, 0)), cudaSuccess);
     EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
   }
 
@@ -564,36 +563,92 @@ std::vector<float> run_blend_3(
 TEST(CudaBlend3BatchTest, SlicesAreIndependent) {
   constexpr int w = 20;
   constexpr int h = 14;
-  constexpr int channels = 4;
   constexpr int levels = 3;
 
+  // The three weights differ from each other and from their neighbours in both axes, so swapping
+  // two images, or reading a pixel from the wrong row, changes the answer. Periods 7 and 11 are
+  // coprime with w = 20 and with each other, so no two rows and no two columns repeat.
   std::vector<float> mask(static_cast<size_t>(w) * h * 3);
-  for (size_t i = 0; i < mask.size(); i += 3) {
-    const float t = static_cast<float>((i / 3) % 5) / 4.0f;
-    mask[i] = t;
-    mask[i + 1] = (1.0f - t) * 0.5f;
-    mask[i + 2] = (1.0f - t) * 0.5f;
-  }
-
-  std::vector<std::vector<float>> a, b, batched;
-  for (int i = 0; i < 3; ++i) {
-    a.push_back(make_batch_slice(w, h, channels, i + 1));
-    b.push_back(make_batch_slice(w, h, channels, i + 11));
-    std::vector<float> both = a.back();
-    both.insert(both.end(), b.back().begin(), b.back().end());
-    batched.push_back(std::move(both));
-  }
-
-  for (bool reuse_inputs : {false, true}) {
-    const std::vector<float> ref_a = run_blend_3(a[0], a[1], a[2], mask, w, h, channels, levels, 1, reuse_inputs);
-    const std::vector<float> ref_b = run_blend_3(b[0], b[1], b[2], mask, w, h, channels, levels, 1, reuse_inputs);
-    const std::vector<float> out =
-        run_blend_3(batched[0], batched[1], batched[2], mask, w, h, channels, levels, 2, reuse_inputs);
-
-    ASSERT_EQ(out.size(), ref_a.size() + ref_b.size()) << "reuse_inputs=" << reuse_inputs;
-    for (size_t i = 0; i < ref_a.size(); ++i) {
-      ASSERT_EQ(out[i], ref_a[i]) << "slice 0 element " << i << ", reuse_inputs=" << reuse_inputs;
-      ASSERT_EQ(out[ref_a.size() + i], ref_b[i]) << "slice 1 element " << i << ", reuse_inputs=" << reuse_inputs;
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; ++x) {
+      const size_t i = (static_cast<size_t>(y) * w + x) * 3;
+      const float m1 = static_cast<float>((x * 3 + y) % 7) / 6.0f;
+      const float m2 = (1.0f - m1) * (static_cast<float>((x + y * 5) % 11) / 10.0f);
+      mask[i] = m1;
+      mask[i + 1] = m2;
+      mask[i + 2] = 1.0f - m1 - m2;
     }
   }
+
+  for (int channels : {3, 4}) {
+    std::vector<std::vector<float>> a, b, batched;
+    for (int i = 0; i < 3; ++i) {
+      a.push_back(make_batch_slice(w, h, channels, i + 1));
+      b.push_back(make_batch_slice(w, h, channels, i + 11));
+      std::vector<float> both = a.back();
+      both.insert(both.end(), b.back().begin(), b.back().end());
+      batched.push_back(std::move(both));
+    }
+
+    for (bool reuse_inputs : {false, true}) {
+      const std::vector<float> ref_a = run_blend_3(a[0], a[1], a[2], mask, w, h, channels, levels, 1, reuse_inputs);
+      const std::vector<float> ref_b = run_blend_3(b[0], b[1], b[2], mask, w, h, channels, levels, 1, reuse_inputs);
+      const std::vector<float> out =
+          run_blend_3(batched[0], batched[1], batched[2], mask, w, h, channels, levels, 2, reuse_inputs);
+
+      SCOPED_TRACE("channels=" + std::to_string(channels) + " reuse_inputs=" + std::to_string(reuse_inputs));
+      ASSERT_EQ(out.size(), ref_a.size() + ref_b.size());
+      for (size_t i = 0; i < ref_a.size(); ++i) {
+        ASSERT_EQ(out[i], ref_a[i]) << "slice 0 element " << i;
+        ASSERT_EQ(out[ref_a.size() + i], ref_b[i]) << "slice 1 element " << i;
+      }
+    }
+  }
+}
+
+// `0 * value` is -0.0 when the value is negative, and BatchedBlendKernel3 sums its three
+// products as one expression with no +0.0 seed, so a blended pixel that comes out zero keeps
+// that sign. Substituting zero for a contributor the mask gave no weight would turn it into
+// +0.0 - different bits for float and half outputs, and reachable through this entry point
+// with any caller-supplied mask. Pin master's answer.
+TEST(CudaBlend3AlphaTest, ZeroWeightNegativeContributorKeepsTheSignOfZero) {
+  constexpr int kWidth = 1;
+  constexpr int kHeight = 1;
+  constexpr int kChannels = 3;
+
+  // Weights 0, 0, 1. The surviving contributor is -0.0, so every product is -0.0 and so is the
+  // sum. Had the zero-weight images been skipped, the two skipped products would be +0.0.
+  const std::vector<float> image1{-5.0f, -5.0f, -5.0f};
+  const std::vector<float> image2{-3.0f, -3.0f, -3.0f};
+  const std::vector<float> image3{-0.0f, -0.0f, -0.0f};
+  const std::vector<float> mask{0.0f, 0.0f, 1.0f};
+
+  float *d1 = nullptr, *d2 = nullptr, *d3 = nullptr, *dmask = nullptr, *dout = nullptr;
+  const size_t bytes = image1.size() * sizeof(float);
+  CUDA_CHECK(cudaMalloc(&d1, bytes));
+  CUDA_CHECK(cudaMalloc(&d2, bytes));
+  CUDA_CHECK(cudaMalloc(&d3, bytes));
+  CUDA_CHECK(cudaMalloc(&dmask, mask.size() * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&dout, bytes));
+  CUDA_CHECK(cudaMemcpy(d1, image1.data(), bytes, cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(d2, image2.data(), bytes, cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(d3, image3.data(), bytes, cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(dmask, mask.data(), mask.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+  CUDA_CHECK((cudaBatchedAlphaBlend3<float, float>(
+      d1, d2, d3, dmask, dout, kWidth, kHeight, kChannels, /*batchSize=*/1, /*stream=*/0)));
+  CUDA_CHECK(cudaDeviceSynchronize());
+
+  std::vector<float> out(image1.size(), 1.0f);
+  CUDA_CHECK(cudaMemcpy(out.data(), dout, bytes, cudaMemcpyDeviceToHost));
+  for (int c = 0; c < kChannels; ++c) {
+    EXPECT_EQ(out[c], 0.0f) << "channel " << c;
+    EXPECT_TRUE(std::signbit(out[c])) << "channel " << c << " lost the negative zero";
+  }
+
+  CUDA_CHECK(cudaFree(d1));
+  CUDA_CHECK(cudaFree(d2));
+  CUDA_CHECK(cudaFree(d3));
+  CUDA_CHECK(cudaFree(dmask));
+  CUDA_CHECK(cudaFree(dout));
 }

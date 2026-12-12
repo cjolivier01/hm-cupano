@@ -345,8 +345,7 @@ __global__ void BatchedRemapHardSeamKernelN(
       const int srcX = static_cast<int>(mapX_ptrs[imageIndex][mapIdx]);
       const int srcY = static_cast<int>(mapY_ptrs[imageIndex][mapIdx]);
       const CudaSurface<T> src = inputs[imageIndex];
-      if (srcX != kUnmappedPositionValue && srcX < static_cast<int>(src.width) &&
-          srcY < static_cast<int>(src.height)) {
+      if (srcX != kUnmappedPositionValue && srcX < static_cast<int>(src.width) && srcY < static_cast<int>(src.height)) {
         out_pixel = perform_cast<T_out>(*surface_ptr(src, b, srcX, srcY));
       }
     }
@@ -634,10 +633,9 @@ INSTANTIATE_BATCHED_REMAP_KERNEL_EX_OFFSET_WITH_DEST_MAP(half4, half4)
 // Instantiate for __half input and __half output:
 INSTANTIATE_BATCHED_REMAP_KERNEL_EX_OFFSET_WITH_DEST_MAP(__half, __half)
 
-#define INSTANTIATE_BATCHED_REMAP_HARD_SEAM_2(T)                                                              \
-  template cudaError_t batched_remap_hard_seam_kernel_2(                                                      \
-      const HardSeamSource<T>&, const HardSeamSource<T>&, T, const unsigned char*, CudaSurface<T>, int, \
-      cudaStream_t);
+#define INSTANTIATE_BATCHED_REMAP_HARD_SEAM_2(T)         \
+  template cudaError_t batched_remap_hard_seam_kernel_2( \
+      const HardSeamSource<T>&, const HardSeamSource<T>&, T, const unsigned char*, CudaSurface<T>, int, cudaStream_t);
 
 INSTANTIATE_BATCHED_REMAP_HARD_SEAM_2(uchar3)
 INSTANTIATE_BATCHED_REMAP_HARD_SEAM_2(uchar4)

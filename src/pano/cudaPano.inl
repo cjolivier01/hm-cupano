@@ -313,14 +313,15 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
       sources[i].remapH = remap_x[i]->height();
       sources[i].label = kSeamLabels[i];
     }
-    return CudaStatus(batched_remap_hard_seam_kernel_2<T_input, T_pipeline>(
+    const cudaError_t cuerr = batched_remap_hard_seam_kernel_2<T_input, T_pipeline>(
         sources[0],
         sources[1],
         default_pixel,
         stitch_context.cudaBlendHardSeam->data(),
         canvas->surface(),
         stitch_context.batch_size(),
-        stream));
+        stream);
+    return CudaStatus(cuerr);
   };
 
   if (stitch_context.is_hard_seam()) {

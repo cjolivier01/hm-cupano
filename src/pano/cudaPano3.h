@@ -59,6 +59,12 @@ struct StitchingContext3 {
   // workspace aliases the pyramid scratch onto all of them, so there nothing can be hoisted.
   bool scratch_needs_clear{true};
 
+  // `fused` is a per-call argument, and the two remap routes do not write the same pixels: the
+  // fused kernel leaves the ones with no valid source alone where the reference route fills them
+  // with a default. Hoisting the clear is only sound while the written footprint stays the same,
+  // so switching routes has to clear once more. -1 until the first frame picks a route.
+  int last_remap_route{-1};
+
   // Soft-seam: 3-channel mask; or if hard seam, single-channel:
   std::unique_ptr<CudaMat<T_compute>> cudaBlendSoftSeam;
   std::unique_ptr<CudaMat<unsigned char>> cudaBlendHardSeam;

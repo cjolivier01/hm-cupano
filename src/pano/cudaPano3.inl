@@ -509,6 +509,14 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano3<T_pipeline, T
     if (!canvas->is_valid())
       return CudaStatus(cudaErrorMemoryAllocation, "Could not allocate panorama output");
   }
+  // See StitchingContext3::last_remap_route: the hoisted scratch clear assumes the footprint a
+  // frame writes is the one the last frame wrote, which a route change breaks.
+  const int route = fused ? 1 : 0;
+  if (stitch_context_->last_remap_route != route) {
+    stitch_context_->last_remap_route = route;
+    stitch_context_->scratch_needs_clear = true;
+  }
+
   if (fused)
     return process_optimized(inputImage0, inputImage1, inputImage2, stream, std::move(canvas));
 

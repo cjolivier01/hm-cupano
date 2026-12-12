@@ -396,17 +396,24 @@ std::vector<float> run_blend_n(
 // Every pyramid kernel indexes its buffers by blockIdx.z, and nothing else in this suite runs with
 // more than one slice. Blending two distinct slices together must give each slice exactly what it
 // would have got on its own - bit for bit, since the arithmetic is identical either way.
-TEST(CudaBlendNBatchTest, SlicesAreIndependent) {
+namespace {
+
+template <int N, int C>
+void check_slices_are_independent() {
   constexpr int w = 20;
   constexpr int h = 14;
-  constexpr int N = 4;
-  constexpr int C = 4;
   constexpr int levels = 3;
 
+  // Weights vary along both axes and differ between images, so swapping two images, or reading a
+  // pixel from the wrong row, changes the answer. Period 7 is coprime with w = 20, so no two rows
+  // and no two columns repeat, and the per-image offsets keep at most one weight zero per pixel.
+  // BatchedBlendKernelN normalizes, so they need not sum to one.
   std::vector<float> mask(static_cast<size_t>(w) * h * N);
-  for (size_t p = 0; p < static_cast<size_t>(w) * h; ++p) {
-    for (int i = 0; i < N; ++i) {
-      mask[p * N + i] = static_cast<float>((p + i) % (N + 1)) / static_cast<float>(N);
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; ++x) {
+      for (int i = 0; i < N; ++i) {
+        mask[(static_cast<size_t>(y) * w + x) * N + i] = static_cast<float>((x * 3 + y + i) % 7) / 6.0f;
+      }
     }
   }
 
@@ -424,10 +431,20 @@ TEST(CudaBlendNBatchTest, SlicesAreIndependent) {
     const std::vector<float> ref_b = run_blend_n<N, C>(b, mask, w, h, levels, 1, reuse_inputs);
     const std::vector<float> out = run_blend_n<N, C>(batched, mask, w, h, levels, 2, reuse_inputs);
 
-    ASSERT_EQ(out.size(), ref_a.size() + ref_b.size()) << "reuse_inputs=" << reuse_inputs;
+    SCOPED_TRACE(
+        "N=" + std::to_string(N) + " C=" + std::to_string(C) + " reuse_inputs=" + std::to_string(reuse_inputs));
+    ASSERT_EQ(out.size(), ref_a.size() + ref_b.size());
     for (size_t i = 0; i < ref_a.size(); ++i) {
-      ASSERT_EQ(out[i], ref_a[i]) << "slice 0 element " << i << ", reuse_inputs=" << reuse_inputs;
-      ASSERT_EQ(out[ref_a.size() + i], ref_b[i]) << "slice 1 element " << i << ", reuse_inputs=" << reuse_inputs;
+      ASSERT_EQ(out[i], ref_a[i]) << "slice 0 element " << i;
+      ASSERT_EQ(out[ref_a.size() + i], ref_b[i]) << "slice 1 element " << i;
     }
   }
+}
+
+} // namespace
+
+TEST(CudaBlendNBatchTest, SlicesAreIndependent) {
+  check_slices_are_independent<4, 4>();
+  check_slices_are_independent<4, 3>();
+  check_slices_are_independent<3, 4>();
 }
