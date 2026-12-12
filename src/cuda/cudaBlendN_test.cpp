@@ -337,3 +337,97 @@ TEST(CudaBlendNTest, MaskCachePreservesDynamicMaskCompatibility) {
   cudaFree(d_mask2);
   cudaFree(d_output);
 }
+
+namespace {
+
+// Deterministic, per-slice-distinct test content. The slice index has to change the pixels or a
+// kernel that ignored it would still produce the right answer.
+std::vector<float> make_batch_slice(int w, int h, int channels, int seed) {
+  std::vector<float> v(static_cast<size_t>(w) * h * channels);
+  for (size_t i = 0; i < v.size(); ++i) {
+    const int c = static_cast<int>(i % channels);
+    v[i] = (channels == 4 && c == 3) ? 255.0f : static_cast<float>((i * 37 + seed * 101) % 251);
+  }
+  return v;
+}
+
+template <int N, int C>
+std::vector<float> run_blend_n(
+    const std::vector<std::vector<float>>& imgs,
+    const std::vector<float>& mask,
+    int w,
+    int h,
+    int levels,
+    int batch,
+    bool reuse_inputs) {
+  const size_t pixels = static_cast<size_t>(w) * h * C * batch;
+  std::vector<float*> owned(N, nullptr);
+  std::vector<const float*> d_imgs(N, nullptr);
+  for (int i = 0; i < N; ++i) {
+    EXPECT_EQ(cudaMalloc(&owned[i], imgs[i].size() * sizeof(float)), cudaSuccess);
+    EXPECT_EQ(
+        cudaMemcpy(owned[i], imgs[i].data(), imgs[i].size() * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+    d_imgs[i] = owned[i];
+  }
+  float *dm = nullptr, *dout = nullptr;
+  EXPECT_EQ(cudaMalloc(&dm, mask.size() * sizeof(float)), cudaSuccess);
+  EXPECT_EQ(cudaMalloc(&dout, pixels * sizeof(float)), cudaSuccess);
+  EXPECT_EQ(cudaMemcpy(dm, mask.data(), mask.size() * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+  EXPECT_EQ(cudaMemset(dout, 0, pixels * sizeof(float)), cudaSuccess);
+
+  {
+    CudaBatchLaplacianBlendContextN<float, N> ctx(w, h, levels, batch, reuse_inputs);
+    EXPECT_EQ((cudaBatchedLaplacianBlendWithContextN<float, float, N, C>(d_imgs, dm, dout, ctx, 0)), cudaSuccess);
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  }
+
+  std::vector<float> out(pixels);
+  EXPECT_EQ(cudaMemcpy(out.data(), dout, pixels * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+  for (int i = 0; i < N; ++i) {
+    cudaFree(owned[i]);
+  }
+  cudaFree(dm);
+  cudaFree(dout);
+  return out;
+}
+
+} // namespace
+
+// Every pyramid kernel indexes its buffers by blockIdx.z, and nothing else in this suite runs with
+// more than one slice. Blending two distinct slices together must give each slice exactly what it
+// would have got on its own - bit for bit, since the arithmetic is identical either way.
+TEST(CudaBlendNBatchTest, SlicesAreIndependent) {
+  constexpr int w = 20;
+  constexpr int h = 14;
+  constexpr int N = 4;
+  constexpr int C = 4;
+  constexpr int levels = 3;
+
+  std::vector<float> mask(static_cast<size_t>(w) * h * N);
+  for (size_t p = 0; p < static_cast<size_t>(w) * h; ++p) {
+    for (int i = 0; i < N; ++i) {
+      mask[p * N + i] = static_cast<float>((p + i) % (N + 1)) / static_cast<float>(N);
+    }
+  }
+
+  std::vector<std::vector<float>> a, b, batched;
+  for (int i = 0; i < N; ++i) {
+    a.push_back(make_batch_slice(w, h, C, i + 1));
+    b.push_back(make_batch_slice(w, h, C, i + 11));
+    std::vector<float> both = a.back();
+    both.insert(both.end(), b.back().begin(), b.back().end());
+    batched.push_back(std::move(both));
+  }
+
+  for (bool reuse_inputs : {false, true}) {
+    const std::vector<float> ref_a = run_blend_n<N, C>(a, mask, w, h, levels, 1, reuse_inputs);
+    const std::vector<float> ref_b = run_blend_n<N, C>(b, mask, w, h, levels, 1, reuse_inputs);
+    const std::vector<float> out = run_blend_n<N, C>(batched, mask, w, h, levels, 2, reuse_inputs);
+
+    ASSERT_EQ(out.size(), ref_a.size() + ref_b.size()) << "reuse_inputs=" << reuse_inputs;
+    for (size_t i = 0; i < ref_a.size(); ++i) {
+      ASSERT_EQ(out[i], ref_a[i]) << "slice 0 element " << i << ", reuse_inputs=" << reuse_inputs;
+      ASSERT_EQ(out[ref_a.size() + i], ref_b[i]) << "slice 1 element " << i << ", reuse_inputs=" << reuse_inputs;
+    }
+  }
+}

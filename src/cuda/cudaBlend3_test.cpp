@@ -501,3 +501,99 @@ TEST(CudaBlend3SmallTest, DisabledMaskPyramidCacheTracksInPlaceUpdates) {
     EXPECT_NEAR(value, 100.0f, kEpsilon);
   }
 }
+
+namespace {
+
+// Deterministic, per-slice-distinct test content. The slice index has to change the pixels or a
+// kernel that ignored it would still produce the right answer.
+std::vector<float> make_batch_slice(int w, int h, int channels, int seed) {
+  std::vector<float> v(static_cast<size_t>(w) * h * channels);
+  for (size_t i = 0; i < v.size(); ++i) {
+    const int c = static_cast<int>(i % channels);
+    v[i] = (channels == 4 && c == 3) ? 255.0f : static_cast<float>((i * 37 + seed * 101) % 251);
+  }
+  return v;
+}
+
+std::vector<float> run_blend_3(
+    const std::vector<float>& img1,
+    const std::vector<float>& img2,
+    const std::vector<float>& img3,
+    const std::vector<float>& mask,
+    int w,
+    int h,
+    int channels,
+    int levels,
+    int batch,
+    bool reuse_inputs) {
+  const size_t pixels = static_cast<size_t>(w) * h * channels * batch;
+  float *d1 = nullptr, *d2 = nullptr, *d3 = nullptr, *dm = nullptr, *dout = nullptr;
+  EXPECT_EQ(cudaMalloc(&d1, img1.size() * sizeof(float)), cudaSuccess);
+  EXPECT_EQ(cudaMalloc(&d2, img2.size() * sizeof(float)), cudaSuccess);
+  EXPECT_EQ(cudaMalloc(&d3, img3.size() * sizeof(float)), cudaSuccess);
+  EXPECT_EQ(cudaMalloc(&dm, mask.size() * sizeof(float)), cudaSuccess);
+  EXPECT_EQ(cudaMalloc(&dout, pixels * sizeof(float)), cudaSuccess);
+  EXPECT_EQ(cudaMemcpy(d1, img1.data(), img1.size() * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+  EXPECT_EQ(cudaMemcpy(d2, img2.data(), img2.size() * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+  EXPECT_EQ(cudaMemcpy(d3, img3.data(), img3.size() * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+  EXPECT_EQ(cudaMemcpy(dm, mask.data(), mask.size() * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+  EXPECT_EQ(cudaMemset(dout, 0, pixels * sizeof(float)), cudaSuccess);
+
+  {
+    CudaBatchLaplacianBlendContext3<float> ctx(w, h, levels, batch, reuse_inputs);
+    EXPECT_EQ(
+        (cudaBatchedLaplacianBlendWithContext3<float>(d1, d2, d3, dm, dout, ctx, channels, 0)), cudaSuccess);
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  }
+
+  std::vector<float> out(pixels);
+  EXPECT_EQ(cudaMemcpy(out.data(), dout, pixels * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+  cudaFree(d1);
+  cudaFree(d2);
+  cudaFree(d3);
+  cudaFree(dm);
+  cudaFree(dout);
+  return out;
+}
+
+} // namespace
+
+// Every pyramid kernel indexes its buffers by blockIdx.z, and nothing else in this suite runs with
+// more than one slice. Blending two distinct slices together must give each slice exactly what it
+// would have got on its own - bit for bit, since the arithmetic is identical either way.
+TEST(CudaBlend3BatchTest, SlicesAreIndependent) {
+  constexpr int w = 20;
+  constexpr int h = 14;
+  constexpr int channels = 4;
+  constexpr int levels = 3;
+
+  std::vector<float> mask(static_cast<size_t>(w) * h * 3);
+  for (size_t i = 0; i < mask.size(); i += 3) {
+    const float t = static_cast<float>((i / 3) % 5) / 4.0f;
+    mask[i] = t;
+    mask[i + 1] = (1.0f - t) * 0.5f;
+    mask[i + 2] = (1.0f - t) * 0.5f;
+  }
+
+  std::vector<std::vector<float>> a, b, batched;
+  for (int i = 0; i < 3; ++i) {
+    a.push_back(make_batch_slice(w, h, channels, i + 1));
+    b.push_back(make_batch_slice(w, h, channels, i + 11));
+    std::vector<float> both = a.back();
+    both.insert(both.end(), b.back().begin(), b.back().end());
+    batched.push_back(std::move(both));
+  }
+
+  for (bool reuse_inputs : {false, true}) {
+    const std::vector<float> ref_a = run_blend_3(a[0], a[1], a[2], mask, w, h, channels, levels, 1, reuse_inputs);
+    const std::vector<float> ref_b = run_blend_3(b[0], b[1], b[2], mask, w, h, channels, levels, 1, reuse_inputs);
+    const std::vector<float> out =
+        run_blend_3(batched[0], batched[1], batched[2], mask, w, h, channels, levels, 2, reuse_inputs);
+
+    ASSERT_EQ(out.size(), ref_a.size() + ref_b.size()) << "reuse_inputs=" << reuse_inputs;
+    for (size_t i = 0; i < ref_a.size(); ++i) {
+      ASSERT_EQ(out[i], ref_a[i]) << "slice 0 element " << i << ", reuse_inputs=" << reuse_inputs;
+      ASSERT_EQ(out[ref_a.size() + i], ref_b[i]) << "slice 1 element " << i << ", reuse_inputs=" << reuse_inputs;
+    }
+  }
+}
