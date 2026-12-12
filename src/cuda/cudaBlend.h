@@ -20,6 +20,7 @@
 
 #include <cupano/gpu/gpu_runtime.h>
 
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -64,6 +65,7 @@ struct CudaBatchLaplacianBlendContext {
         imageHeight(image_height),
         batchSize(batch_size),
         reuseInputs(reuse_inputs),
+        imageExtents{ImageExtent{0, 0, image_width, image_height}, ImageExtent{0, 0, image_width, image_height}},
         widths(num_levels),
         heights(num_levels),
         d_gauss1(num_levels, nullptr),
@@ -120,7 +122,22 @@ struct CudaBatchLaplacianBlendContext {
   const int batchSize; ///< Number of images in the batch.
   // Opt-in destructive scratch mode: image inputs must be writable and refilled before every call.
   // Gaussian, Laplacian, blend, and reconstruction values are not retained for diagnostics.
+  //
+  // What it writes is image 1: the blend and the reconstruction run in place over that image and
+  // its pyramid. Image 2 and its pyramid are only read.
   const bool reuseInputs;
+  /// Where each image can be non-zero at full resolution: [0] for image 1, [1] for image 2.
+  ///
+  /// A caller that knows an image is zero outside a rectangle - every channel, alpha included, on
+  /// every call - can say so here before the first blend, and the Gaussian pyramid is then built
+  /// only inside it. Past the rectangle a level would average zeros to zero; the level buffers
+  /// start out zeroed and nothing else writes them, so the result is the same without the work.
+  /// Defaults to the whole image. Latched by the first blend, like the level-0 pointers. With
+  /// reuseInputs set, image 1 is built whole all the same: the blend runs in place over its
+  /// levels, so they do not stay zero.
+  std::array<ImageExtent, 2> imageExtents;
+  /// imageExtents carried down the pyramid, one per level; filled in by the first blend.
+  std::array<std::vector<ImageExtent>, 2> levelExtents;
   hm::gpu::CudaStreamFence completion;
   size_t allocation_size{0}; ///< Total allocated device memory size (in bytes).
 

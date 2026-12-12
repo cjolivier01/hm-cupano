@@ -40,8 +40,14 @@ the functions returning device output remain asynchronous.
 
 Low-level blend contexts expose `reuseInputs`. Their input images must be writable and refilled before each call. Two-/three-image contexts retain their established input-pointer lifetime contract; N-image contexts rebind inputs on each call. Context calls must be serialized. Outputs may alias the supported input scratch or use separate allocations.
 
+They also expose `imageExtents`, one rectangle per image, for a caller that knows an image is zero outside it on every call. The context then builds that image's Gaussian levels only inside the rectangle, halved level by level: a 2x2 block of zeros averages to the zero the level buffer was allocated with, so the result is bit-identical and the downsample skips the rest. The stitchers pass each camera's remap footprint, which on a four-camera rig is 40% of the canvas. Set the extents before the first blend; they default to the whole image.
+
+A compact context writes over its first image and nothing else: the blend and the reconstruction run in place over that image and its pyramid, and the other images and their pyramids are only read. So the first image's levels are built whole whatever its extent.
+
 ## Validation
 
 `rgb10Remap_test` compares packed and staged FP16 images byte-for-byte across pitched, batched inputs, all channel codes, packed alpha values, odd sizes, offsets, invalid coordinates, hard/soft seams, full/minimized blending, compact/standard storage, repeated frames, and 2/3/N cameras. Three-camera parity covers both remap routes. Compact blend tests also compare float and half precision and alternating output allocations. Run with Compute Sanitizer memcheck to check device accesses.
 
 Panorama output tests compare standard borrowed output with owned output byte for byte across 2/3/N cameras, float4/half4, hard/soft seams, repeated frames and both three-camera remap routes. They also check minimized fallback ownership and preservation of explicitly supplied canvases.
+
+`cudaBlend_test` checks that extents change no output bit for 2/3/N images, RGB/RGBA, float/half, standard/compact, one to six levels and extents that are odd, clipped, a single pixel or empty, that a level is written inside its halved extent and nowhere else, and that a compact context leaves every image but the first as it found it.

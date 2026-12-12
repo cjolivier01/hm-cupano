@@ -434,13 +434,27 @@ CudaStatus CudaStitchPanoN<T_pipeline, T_compute>::remap_soft(
 }
 
 template <typename T_pipeline, typename T_compute>
-CudaStatus CudaStitchPanoN<T_pipeline, T_compute>::blend_soft_dispatch(cudaStream_t stream) {
+CudaStatus CudaStitchPanoN<T_pipeline, T_compute>::blend_soft_dispatch(
+    cudaStream_t stream,
+    const cv::Point& blend_origin) {
   const int n = stitch_context_->n_images;
   const int C = detailN::num_channels_v<T_compute>;
   auto d_mask = stitch_context_->cudaBlendSoftSeam.get();
   auto out = stitch_context_->cudaBlendOut->data_raw();
   const int blend_width = stitch_context_->cudaBlendOut->width();
   const int blend_height = stitch_context_->cudaBlendOut->height();
+
+  // A remap writes only inside its camera's grid and the rest of the buffer is kept clear, so the
+  // pyramid has nothing to build out there; see imageExtents.
+  auto set_image_extents = [&](auto& ctx) {
+    if (ctx.initialized)
+      return;
+    for (int i = 0; i < stitch_context_->n_images; ++i) {
+      const auto& mx = *stitch_context_->remap_x[i];
+      ctx.imageExtents[i] =
+          extent_of(cv::Rect(canvas_manager_->canvas_positions()[i] - blend_origin, cv::Size(mx.width(), mx.height())));
+    }
+  };
 
 #define BLEND_N_CASE(NVAL, CH)                                                                    \
   do {                                                                                            \
@@ -457,6 +471,7 @@ CudaStatus CudaStitchPanoN<T_pipeline, T_compute>::blend_soft_dispatch(cudaStrea
     }                                                                                             \
     auto& ctx = std::get<CudaBatchLaplacianBlendContextN<BaseScalar_t<T_compute>, NVAL>>(         \
         stitch_context_->laplacian_blend_context);                                                \
+    set_image_extents(ctx);                                                                       \
     return CudaStatus(                                                                            \
         cudaBatchedLaplacianBlendWithContextN<BaseScalar_t<T_compute>, float, NVAL, CH>(          \
             stitch_context_->cudaFull_raw, d_mask, out, ctx, stream, /*cacheMaskPyramid=*/true)); \
@@ -656,7 +671,7 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPanoN<T_pipeline, T
     stitch_context_->scratch_needs_clear = compact_workspace_;
 
     {
-      CudaStatus s = blend_soft_dispatch(stream);
+      CudaStatus s = blend_soft_dispatch(stream, blend_roi_canvas_.tl());
       if (!s.ok())
         return s;
     }
@@ -705,7 +720,7 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPanoN<T_pipeline, T
   stitch_context_->scratch_needs_clear = compact_workspace_;
 
   {
-    CudaStatus s = blend_soft_dispatch(stream);
+    CudaStatus s = blend_soft_dispatch(stream, cv::Point(0, 0));
     if (!s.ok())
       return s;
   }

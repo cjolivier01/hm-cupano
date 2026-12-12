@@ -25,6 +25,7 @@ namespace detail3 {
 template <typename T_pipeline, typename T_compute>
 CudaStatus blend_soft(
     StitchingContext3<T_pipeline, T_compute>& stitch_context,
+    const CanvasManager3& canvas_manager,
     CudaMat<T_compute>& blended,
     cudaStream_t stream) {
   if (stitch_context.blend().mode == BlendMode::kAlpha) {
@@ -41,13 +42,25 @@ CudaStatus blend_soft(
             stitch_context.batch_size(),
             stream));
   }
+  auto& blend_context = *stitch_context.laplacian_blend_context;
+  if (!blend_context.initialized) {
+    // Either remap route writes only inside a camera's grid and the rest of the buffer is kept
+    // clear, so the pyramid has nothing to build out there; see imageExtents.
+    const cv::Point origin = stitch_context.minimizes_blend ? stitch_context.blend_roi_canvas.tl() : cv::Point(0, 0);
+    const std::array<const CudaMat<uint16_t>*, 3> remap_x = {
+        stitch_context.remap_0_x.get(), stitch_context.remap_1_x.get(), stitch_context.remap_2_x.get()};
+    for (size_t i = 0; i < remap_x.size(); ++i) {
+      blend_context.imageExtents[i] = extent_of(
+          cv::Rect(canvas_manager.canvas_positions()[i] - origin, cv::Size(remap_x[i]->width(), remap_x[i]->height())));
+    }
+  }
   return CudaStatus(cudaBatchedLaplacianBlendWithContext3(
       stitch_context.cudaFull0->data_raw(),
       stitch_context.cudaFull1->data_raw(),
       stitch_context.cudaFull2->data_raw(),
       stitch_context.cudaBlendSoftSeam->data_raw(),
       blended.data_raw(),
-      *stitch_context.laplacian_blend_context,
+      blend_context,
       stitch_context.cudaFull0->channels(),
       stream));
 }
@@ -441,7 +454,7 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano3<T_pipeline, T
   stitch_context.scratch_needs_clear = stitch_context.compact_workspace;
 
   CudaMat<T_compute>& blended = *stitch_context.cudaFull0;
-  CUDA_RETURN_IF_ERROR(detail3::blend_soft(stitch_context, blended, stream));
+  CUDA_RETURN_IF_ERROR(detail3::blend_soft(stitch_context, canvas_manager, blended, stream));
   const cv::Rect write_roi = stitch_context.minimizes_blend
       ? stitch_context.write_roi_canvas
       : cv::Rect(0, 0, stitch_context.cudaFull0->width(), stitch_context.cudaFull0->height());

@@ -397,12 +397,23 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
             stitch_context.batch_size(),
             stream));
   } else {
+    auto& blend_context = *stitch_context.laplacian_blend_context;
+    if (!blend_context.initialized) {
+      // A remap writes only inside its camera's grid and the rest of the buffer is kept clear, so
+      // the pyramid has nothing to build out there; see imageExtents.
+      const cv::Point origin = stitch_context.minimizes_blend ? stitch_context.blend_roi_canvas.tl() : cv::Point(0, 0);
+      for (size_t i = 0; i < inputs.size(); ++i) {
+        blend_context.imageExtents[i] = extent_of(
+            cv::Rect(
+                canvas_manager.canvas_positions()[i] - origin, cv::Size(remap_x[i]->width(), remap_x[i]->height())));
+      }
+    }
     CUDA_RETURN_IF_ERROR(cudaBatchedLaplacianBlendWithContext(
         stitch_context.cudaFull1->data_raw(),
         stitch_context.cudaFull2->data_raw(),
         stitch_context.cudaBlendSoftSeam->data_raw(),
         blended.data_raw(),
-        *stitch_context.laplacian_blend_context,
+        blend_context,
         stitch_context.cudaFull2->channels(),
         stream));
   }

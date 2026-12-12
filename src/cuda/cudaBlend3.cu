@@ -93,9 +93,81 @@ inline __device__ bool is_strange_alpha(const T& alpha) {
 // =============================================================================
 
 // -----------------------------------------------------------------------------
+// One image's share of FusedBatchedDownsampleKernel3: the average of the 2x2 block at (inX, inY).
+// "channels" is either 3 (RGB) or 4 (RGBA). A pixel whose alpha is zero is left out of the
+// average, and the alpha channel is max-pooled.
+template <typename T, typename F_T, int CHANNELS>
+__device__ __forceinline__ Pixel<T, CHANNELS> downsample_pixel(
+    const T* in,
+    int inWidth,
+    int inHeight,
+    int inX,
+    int inY) {
+  // we only average RGB channels
+  const int sumCh = CHANNELS > 3 ? 3 : CHANNELS;
+
+  F_T sums[3] = {0};
+  int count = 0;
+  // max-pooled alpha
+  T alpha = 0;
+
+  // loop over 2x2 block
+#pragma unroll
+  for (int dy = 0; dy < 2; ++dy) {
+#pragma unroll
+    for (int dx = 0; dx < 2; ++dx) {
+      int ix = inX + dx;
+      int iy = inY + dy;
+      if (ix >= inWidth || iy >= inHeight)
+        continue;
+
+      // One wide access instead of one per channel. Same values, same order.
+      const Pixel<T, CHANNELS> p = load_pixel<T, CHANNELS>(in + (iy * inWidth + ix) * CHANNELS);
+
+      bool keep = true;
+      if constexpr (CHANNELS == 4) {
+        T a = p[3];
+        if (static_cast<F_T>(a) > static_cast<F_T>(alpha)) {
+          alpha = a;
+        }
+        keep = (static_cast<F_T>(a) != F_T(0));
+      }
+      if (keep) {
+#pragma unroll
+        for (int c = 0; c < sumCh; ++c)
+          sums[c] += static_cast<F_T>(p[c]);
+        ++count;
+      }
+    }
+  }
+
+  Pixel<T, CHANNELS> out;
+  if (count > 0) {
+#pragma unroll
+    for (int c = 0; c < sumCh; ++c)
+      out[c] = static_cast<T>(sums[c] / count);
+  } else {
+    // no contributing pixels -> zero RGB
+#pragma unroll
+    for (int c = 0; c < sumCh; ++c)
+      out[c] = T(0);
+  }
+  if constexpr (CHANNELS == 4) {
+    out[3] = alpha; // still max-pooled over entire block
+  }
+  return out;
+}
+
+// -----------------------------------------------------------------------------
 // Fused downsample kernel for THREE images (RGB or RGBA).
-// Each output pixel is computed by averaging a 2×2 block in each of the three inputs.
-// "channels" is either 3 (RGB) or 4 (RGBA). Alpha channel is max-pooled.
+// Each output pixel is computed by averaging a 2x2 block in each of the three inputs; see
+// downsample_pixel().
+//
+// `extent1` to `extent3` are where each *output* can be non-zero, and a pixel outside one is
+// neither computed nor stored for that image: its block is all zeros, which average to the zero
+// the level buffer already holds there. See CudaBatchLaplacianBlendContext3::imageExtents. The
+// three images are done one after the other rather than tap by tap, which is the same arithmetic
+// in the same order for each of them.
 template <typename T, typename F_T = float, int CHANNELS>
 __global__ void FusedBatchedDownsampleKernel3(
     const T* __restrict__ input1,
@@ -108,7 +180,10 @@ __global__ void FusedBatchedDownsampleKernel3(
     T* __restrict__ output3,
     int outWidth,
     int outHeight,
-    int batchSize) {
+    int batchSize,
+    ImageExtent extent1,
+    ImageExtent extent2,
+    ImageExtent extent3) {
   int b = blockIdx.z;
   if (b >= batchSize)
     return;
@@ -120,117 +195,23 @@ __global__ void FusedBatchedDownsampleKernel3(
 
   const int inImageSize = inWidth * inHeight * CHANNELS;
   const int outImageSize = outWidth * outHeight * CHANNELS;
-  const T* in1 = input1 + b * inImageSize;
-  const T* in2 = input2 + b * inImageSize;
-  const T* in3 = input3 + b * inImageSize;
-  T* out1 = output1 + b * outImageSize;
-  T* out2 = output2 + b * outImageSize;
-  T* out3 = output3 + b * outImageSize;
+  const int outIdx = (y * outWidth + x) * CHANNELS;
 
-  int inX = x * 2;
-  int inY = y * 2;
-
-  // we only average RGB channels
-  const int sumCh = CHANNELS > 3 ? 3 : CHANNELS;
-
-  // accumulators for each image
-  F_T sums1[3] = {0}, sums2[3] = {0}, sums3[3] = {0};
-  int count1 = 0, count2 = 0, count3 = 0;
-  // max‐pooled alpha
-  T alpha1 = 0, alpha2 = 0, alpha3 = 0;
-
-  // loop over 2×2 block
-#pragma unroll
-  for (int dy = 0; dy < 2; ++dy) {
-#pragma unroll
-    for (int dx = 0; dx < 2; ++dx) {
-      int ix = inX + dx;
-      int iy = inY + dy;
-      if (ix >= inWidth || iy >= inHeight)
-        continue;
-
-      int idx = (iy * inWidth + ix) * CHANNELS;
-
-      // One wide access per image instead of one per channel. Same values, same order.
-      const Pixel<T, CHANNELS> p1 = load_pixel<T, CHANNELS>(in1 + idx);
-      const Pixel<T, CHANNELS> p2 = load_pixel<T, CHANNELS>(in2 + idx);
-      const Pixel<T, CHANNELS> p3 = load_pixel<T, CHANNELS>(in3 + idx);
-
-      // --- IMAGE 1 ---
-      bool keep1 = true;
-      if constexpr (CHANNELS == 4) {
-        T a = p1[3];
-        if (static_cast<F_T>(a) > static_cast<F_T>(alpha1)) {
-          alpha1 = a;
-        }
-        keep1 = (static_cast<F_T>(a) != F_T(0));
-      }
-      if (keep1) {
-#pragma unroll
-        for (int c = 0; c < sumCh; ++c)
-          sums1[c] += static_cast<F_T>(p1[c]);
-        ++count1;
-      }
-
-      // --- IMAGE 2 ---
-      bool keep2 = true;
-      if constexpr (CHANNELS == 4) {
-        T a = p2[3];
-        if (static_cast<F_T>(a) > static_cast<F_T>(alpha2)) {
-          alpha2 = a;
-        }
-        keep2 = (static_cast<F_T>(a) != F_T(0));
-      }
-      if (keep2) {
-#pragma unroll
-        for (int c = 0; c < sumCh; ++c)
-          sums2[c] += static_cast<F_T>(p2[c]);
-        ++count2;
-      }
-
-      // --- IMAGE 3 ---
-      bool keep3 = true;
-      if constexpr (CHANNELS == 4) {
-        T a = p3[3];
-        if (static_cast<F_T>(a) > static_cast<F_T>(alpha3)) {
-          alpha3 = a;
-        }
-        keep3 = (static_cast<F_T>(a) != F_T(0));
-      }
-      if (keep3) {
-#pragma unroll
-        for (int c = 0; c < sumCh; ++c)
-          sums3[c] += static_cast<F_T>(p3[c]);
-        ++count3;
-      }
-    }
+  if (extent_contains(extent1, x, y)) {
+    store_pixel<T, CHANNELS>(
+        output1 + b * outImageSize + outIdx,
+        downsample_pixel<T, F_T, CHANNELS>(input1 + b * inImageSize, inWidth, inHeight, x * 2, y * 2));
   }
-
-  // write out
-  int outIdx = (y * outWidth + x) * CHANNELS;
-
-  // helper lambda to finalize each image
-  auto finalize = [&](T* outImg, F_T sums[3], int count, T alpha) {
-    Pixel<T, CHANNELS> out;
-    if (count > 0) {
-#pragma unroll
-      for (int c = 0; c < sumCh; ++c)
-        out[c] = static_cast<T>(sums[c] / count);
-    } else {
-      // no contributing pixels → zero RGB
-#pragma unroll
-      for (int c = 0; c < sumCh; ++c)
-        out[c] = T(0);
-    }
-    if constexpr (CHANNELS == 4) {
-      out[3] = alpha; // still max‐pooled over entire block
-    }
-    store_pixel<T, CHANNELS>(outImg + outIdx, out);
-  };
-
-  finalize(out1, sums1, count1, alpha1);
-  finalize(out2, sums2, count2, alpha2);
-  finalize(out3, sums3, count3, alpha3);
+  if (extent_contains(extent2, x, y)) {
+    store_pixel<T, CHANNELS>(
+        output2 + b * outImageSize + outIdx,
+        downsample_pixel<T, F_T, CHANNELS>(input2 + b * inImageSize, inWidth, inHeight, x * 2, y * 2));
+  }
+  if (extent_contains(extent3, x, y)) {
+    store_pixel<T, CHANNELS>(
+        output3 + b * outImageSize + outIdx,
+        downsample_pixel<T, F_T, CHANNELS>(input3 + b * inImageSize, inWidth, inHeight, x * 2, y * 2));
+  }
 }
 
 // -----------------------------------------------------------------------------
@@ -1181,6 +1162,8 @@ cudaError_t cudaBatchedLaplacianBlend3(
     int outH = heights[level + 1];
 
     dim3 gridImg((outW + block.x - 1) / block.x, (outH + block.y - 1) / block.y, batchSize);
+    // These buffers are fresh from the allocator, so every pixel of a level has to be written.
+    const ImageExtent whole{0, 0, outW, outH};
     assert(channels == 3 || channels == 4);
     if (channels == 3) {
       // Downsample the three image sets
@@ -1195,7 +1178,10 @@ cudaError_t cudaBatchedLaplacianBlend3(
           d_gauss3[level + 1],
           outW,
           outH,
-          batchSize);
+          batchSize,
+          whole,
+          whole,
+          whole);
     } else {
       // Downsample the three image sets
       FusedBatchedDownsampleKernel3<T, F_T, 4><<<gridImg, block, 0, stream>>>(
@@ -1209,7 +1195,10 @@ cudaError_t cudaBatchedLaplacianBlend3(
           d_gauss3[level + 1],
           outW,
           outH,
-          batchSize);
+          batchSize,
+          whole,
+          whole,
+          whole);
     }
     CUDA_CHECK(cudaGetLastError());
 
@@ -1426,6 +1415,13 @@ cudaError_t cudaBatchedLaplacianBlendWithContext3(
         context.allocation_size += sizeImg;
         CUDA_CHECK(cudaMallocAsync((void**)&context.d_gauss3[level], sizeImg, stream));
         context.allocation_size += sizeImg;
+        // The downsample only ever writes inside levelExtents, and this is the zero it leaves
+        // the rest holding. Once, here: nothing else writes a Gaussian level, apart from a
+        // compact workspace's blend over image 1's, which are built whole for that reason.
+        if (!context.reuseInputs)
+          CUDA_CHECK(cudaMemsetAsync(context.d_gauss1[level], 0, sizeImg, stream));
+        CUDA_CHECK(cudaMemsetAsync(context.d_gauss2[level], 0, sizeImg, stream));
+        CUDA_CHECK(cudaMemsetAsync(context.d_gauss3[level], 0, sizeImg, stream));
         if (!context.reuseInputs) {
           CUDA_CHECK(cudaMallocAsync((void**)&context.d_reconstruct[level], sizeImg, stream));
           context.allocation_size += sizeImg;
@@ -1454,6 +1450,23 @@ cudaError_t cudaBatchedLaplacianBlendWithContext3(
   // SHOWIMGLVL_SCALED(d_gauss1, 0, 10);
   // SHOWIMGLVL(d_gauss2, 0);
   // SHOWIMGLVL(d_gauss3, 0);
+
+  // Outside the block above because cudaBatchedLaplacianBlendOptimized3() may have initialized
+  // this context first. The levels it allocated were never zeroed, so they are rebuilt whole
+  // whatever the caller knows about the images. So are image 1's in a compact workspace, which
+  // blends and reconstructs in place over them; images 2 and 3's only ever hold their Gaussians.
+  if (context.levelExtents[0].empty()) {
+    const ImageExtent whole{0, 0, context.imageWidth, context.imageHeight};
+    for (size_t i = 0; i < context.levelExtents.size(); i++) {
+      const bool zeroed = !context.initialized && !(context.reuseInputs && i == 0);
+      std::vector<ImageExtent>& extents = context.levelExtents[i];
+      extents.resize(context.numLevels);
+      extents[0] = zeroed ? clip_extent(context.imageExtents[i], context.imageWidth, context.imageHeight) : whole;
+      for (int level = 1; level < context.numLevels; level++) {
+        extents[level] = halve_extent(extents[level - 1]);
+      }
+    }
+  }
 
   dim3 block(32, 4, 1);
 
@@ -1502,7 +1515,10 @@ cudaError_t cudaBatchedLaplacianBlendWithContext3(
           context.d_gauss3[level + 1],
           wL,
           hL,
-          context.batchSize);
+          context.batchSize,
+          context.levelExtents[0][level + 1],
+          context.levelExtents[1][level + 1],
+          context.levelExtents[2][level + 1]);
     } else {
       // Downsample the three image sets
       // Downsample the three image sets
@@ -1517,7 +1533,10 @@ cudaError_t cudaBatchedLaplacianBlendWithContext3(
           context.d_gauss3[level + 1],
           wL,
           hL,
-          context.batchSize);
+          context.batchSize,
+          context.levelExtents[0][level + 1],
+          context.levelExtents[1][level + 1],
+          context.levelExtents[2][level + 1]);
     }
 
     // print_min_max(context, context.d_gauss1, 0, channels);

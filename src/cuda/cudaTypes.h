@@ -245,3 +245,45 @@ template <typename T>
 inline size_t total_size(const CudaSurface<T>& surface, int batch_size = 1) {
   return surface.pitch * surface.height * batch_size;
 }
+
+/**
+ * @brief The part of an image, or of one of its pyramid levels, that can hold anything but zero:
+ *        the half-open rectangle [x0, x1) x [y0, y1).
+ *
+ * Small enough to be passed to a kernel by value.
+ */
+struct ImageExtent {
+  int x0, y0, x1, y1;
+};
+
+inline __host__ __device__ bool extent_contains(const ImageExtent& extent, int x, int y) {
+  return x >= extent.x0 && x < extent.x1 && y >= extent.y0 && y < extent.y1;
+}
+
+/// The extent of anything with x, y, width and height, such as a cv::Rect.
+template <typename Rect>
+inline ImageExtent extent_of(const Rect& rect) {
+  return ImageExtent{rect.x, rect.y, rect.x + rect.width, rect.y + rect.height};
+}
+
+/// `extent` clipped to a width x height image; an extent that misses the image comes back empty.
+inline ImageExtent clip_extent(const ImageExtent& extent, int width, int height) {
+  const ImageExtent clipped{
+      extent.x0 > 0 ? extent.x0 : 0,
+      extent.y0 > 0 ? extent.y0 : 0,
+      extent.x1 < width ? extent.x1 : width,
+      extent.y1 < height ? extent.y1 : height};
+  return (clipped.x0 < clipped.x1 && clipped.y0 < clipped.y1) ? clipped : ImageExtent{0, 0, 0, 0};
+}
+
+/**
+ * @brief The extent one pyramid level down from a clipped `extent`.
+ *
+ * A level is built by averaging 2x2 blocks, and a block of zeros averages to zero, so a pixel of
+ * the next level can be non-zero only where its block touches the extent: columns
+ * [x0 / 2, (x1 + 1) / 2), and rows likewise. That never reaches past the next level's own size,
+ * which is the source's halved and rounded up.
+ */
+inline ImageExtent halve_extent(const ImageExtent& extent) {
+  return ImageExtent{extent.x0 / 2, extent.y0 / 2, (extent.x1 + 1) / 2, (extent.y1 + 1) / 2};
+}

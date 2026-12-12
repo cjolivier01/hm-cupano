@@ -3,6 +3,8 @@
 
 #include <cupano/gpu/cudaStreamFence.h>
 
+#include "cupano/cuda/cudaTypes.h"
+
 #include <cupano/gpu/gpu_runtime.h>
 #include <array>
 #include <cassert>
@@ -23,7 +25,22 @@ struct CudaBatchLaplacianBlendContextN {
   const int imageHeight;
   const int batchSize;
   // Destructive scratch mode: writable inputs must be refilled before every call.
+  //
+  // What it writes is the first image: the blend and the reconstruction run in place over that
+  // image and its pyramid. The other images and their pyramids are only read.
   const bool reuseInputs;
+  // Where each image can be non-zero at full resolution, one entry per image.
+  //
+  // A caller that knows an image is zero outside a rectangle - every channel, alpha included, on
+  // every call - can say so here before the first blend, and the Gaussian pyramid is then built
+  // only inside it. Past the rectangle a level would average zeros to zero; the level buffers
+  // start out zeroed and nothing else writes them, so the result is the same without the work.
+  // Defaults to the whole image. Latched by the first blend. With reuseInputs set, the first
+  // image is built whole all the same: the blend runs in place over its levels, so they do not
+  // stay zero.
+  std::array<ImageExtent, N_IMAGES> imageExtents;
+  // imageExtents carried down the pyramid, one per level; filled in by the first blend.
+  std::array<std::vector<ImageExtent>, N_IMAGES> levelExtents;
   hm::gpu::CudaStreamFence completion;
   size_t allocation_size{0};
 
@@ -73,6 +90,7 @@ struct CudaBatchLaplacianBlendContextN {
     for (int i = 0; i < N_IMAGES; ++i) {
       d_gauss[i].assign(levels, nullptr);
       d_lap[i].assign(levels, nullptr);
+      imageExtents[i] = ImageExtent{0, 0, w, h};
     }
   }
 
