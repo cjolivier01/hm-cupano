@@ -26,6 +26,11 @@ namespace detail3 {
 // The blend writes over image 0 in cudaFull0, and the caller then copies the result to the
 // canvas - unless the canvas can take it as it comes, in which case the blend writes the canvas
 // and there is nothing to copy. A canvas borrowed from the workspace is cudaFull0 to begin with.
+//
+// A canvas of the pipeline's own pixel type can take it too when it is the size of the workspace:
+// the blend's last kernel then converts each pixel as it stores it, which is all the copy would
+// have done; see blend_converts_to().
+//
 // A minimized blend never writes the canvas. Its workspace is the blend ROI, and a canvas of just
 // that size is one it could address, but the canvas holds the hard-seam baseline by now and
 // takes only the write ROI from the blend.
@@ -38,12 +43,13 @@ CudaStatusOr<bool> blend_soft(
     cudaStream_t stream) {
   CudaMat<T_compute>& blended = *stitch_context.cudaFull0;
   const bool blend_to_canvas = !stitch_context.minimizes_blend && is_flat_like(canvas, blended);
+  const bool convert_to_canvas = !stitch_context.minimizes_blend && blend_converts_to(canvas, blended);
   BaseScalar_t<T_compute>* blend_out = blended.data_raw();
   if constexpr (std::is_same_v<T_pipeline, T_compute>) {
     if (blend_to_canvas)
       blend_out = canvas.data_raw();
   }
-  stitch_context.blend_wrote_scratch = blend_out == blended.data_raw() ||
+  stitch_context.blend_wrote_scratch = (!convert_to_canvas && blend_out == blended.data_raw()) ||
       (stitch_context.compact_workspace && stitch_context.blend().mode == BlendMode::kLaplacian);
   // A borrowed canvas is a view of cudaFull0's memory, which the blend has just written. It is
   // returned as it is: there is nothing to copy. The view has the canvas's shape and cudaFull0
@@ -52,6 +58,22 @@ CudaStatusOr<bool> blend_soft(
   // put them, and copying cudaFull0 onto itself would not mend that.
   const bool canvas_holds_result = blend_to_canvas || static_cast<const void*>(canvas.data_raw()) == blended.data_raw();
   if (stitch_context.blend().mode == BlendMode::kAlpha) {
+    if (convert_to_canvas) {
+      if constexpr (kBlendConvertsTo<T_pipeline, T_compute>) {
+        CUDA_RETURN_IF_ERROR((cudaBatchedAlphaBlendToCanvas3<BaseScalar_t<T_compute>, T_pipeline>(
+            stitch_context.cudaFull0->data_raw(),
+            stitch_context.cudaFull1->data_raw(),
+            stitch_context.cudaFull2->data_raw(),
+            stitch_context.cudaBlendSoftSeam->data_raw(),
+            canvas.surface(),
+            stitch_context.cudaFull0->width(),
+            stitch_context.cudaFull0->height(),
+            stitch_context.cudaFull0->channels(),
+            stitch_context.batch_size(),
+            stream)));
+      }
+      return true;
+    }
     CUDA_RETURN_IF_ERROR(
         cudaBatchedAlphaBlend3<BaseScalar_t<T_compute>>(
             stitch_context.cudaFull0->data_raw(),
@@ -82,6 +104,20 @@ CudaStatusOr<bool> blend_soft(
       blend_context.imageExtents[i] = extent_of(
           cv::Rect(canvas_manager.canvas_positions()[i] - origin, cv::Size(remap_x[i]->width(), remap_y[i]->height())));
     }
+  }
+  if (convert_to_canvas) {
+    if constexpr (kBlendConvertsTo<T_pipeline, T_compute>) {
+      CUDA_RETURN_IF_ERROR((cudaBatchedLaplacianBlendToCanvas3<BaseScalar_t<T_compute>, T_pipeline>(
+          stitch_context.cudaFull0->data_raw(),
+          stitch_context.cudaFull1->data_raw(),
+          stitch_context.cudaFull2->data_raw(),
+          stitch_context.cudaBlendSoftSeam->data_raw(),
+          canvas.surface(),
+          blend_context,
+          stitch_context.cudaFull0->channels(),
+          stream)));
+    }
+    return true;
   }
   CUDA_RETURN_IF_ERROR(cudaBatchedLaplacianBlendWithContext3(
       stitch_context.cudaFull0->data_raw(),

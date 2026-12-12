@@ -437,7 +437,8 @@ template <typename T_pipeline, typename T_compute>
 CudaStatus CudaStitchPanoN<T_pipeline, T_compute>::blend_soft_dispatch(
     cudaStream_t stream,
     const cv::Point& blend_origin,
-    BaseScalar_t<T_compute>* out) {
+    BaseScalar_t<T_compute>* out,
+    CudaMat<T_pipeline>* canvas) {
   const int n = stitch_context_->n_images;
   const int C = detailN::num_channels_v<T_compute>;
   auto d_mask = stitch_context_->cudaBlendSoftSeam.get();
@@ -459,25 +460,45 @@ CudaStatus CudaStitchPanoN<T_pipeline, T_compute>::blend_soft_dispatch(
     }
   };
 
-#define BLEND_N_CASE(NVAL, CH)                                                                    \
-  do {                                                                                            \
-    if (blend_.mode == BlendMode::kAlpha) {                                                       \
-      return CudaStatus(                                                                          \
-          cudaBatchedAlphaBlendN<BaseScalar_t<T_compute>, float, NVAL, CH>(                       \
-              stitch_context_->d_blend_inputs.get(),                                              \
-              d_mask,                                                                             \
-              out,                                                                                \
-              blend_width,                                                                        \
-              blend_height,                                                                       \
-              stitch_context_->batch_size(),                                                      \
-              stream));                                                                           \
-    }                                                                                             \
-    auto& ctx = std::get<CudaBatchLaplacianBlendContextN<BaseScalar_t<T_compute>, NVAL>>(         \
-        stitch_context_->laplacian_blend_context);                                                \
-    set_image_extents(ctx);                                                                       \
-    return CudaStatus(                                                                            \
-        cudaBatchedLaplacianBlendWithContextN<BaseScalar_t<T_compute>, float, NVAL, CH>(          \
-            stitch_context_->cudaFull_raw, d_mask, out, ctx, stream, /*cacheMaskPyramid=*/true)); \
+#define BLEND_N_CASE(NVAL, CH)                                                                                      \
+  do {                                                                                                              \
+    if (blend_.mode == BlendMode::kAlpha) {                                                                         \
+      if constexpr (kBlendConvertsTo<T_pipeline, T_compute>) {                                                      \
+        if (canvas) {                                                                                               \
+          return CudaStatus(                                                                                        \
+              cudaBatchedAlphaBlendToCanvasN<BaseScalar_t<T_compute>, T_pipeline, float, NVAL, CH>(                 \
+                  stitch_context_->d_blend_inputs.get(),                                                            \
+                  d_mask,                                                                                           \
+                  canvas->surface(),                                                                                \
+                  blend_width,                                                                                      \
+                  blend_height,                                                                                     \
+                  stitch_context_->batch_size(),                                                                    \
+                  stream));                                                                                         \
+        }                                                                                                           \
+      }                                                                                                             \
+      return CudaStatus(                                                                                            \
+          cudaBatchedAlphaBlendN<BaseScalar_t<T_compute>, float, NVAL, CH>(                                         \
+              stitch_context_->d_blend_inputs.get(),                                                                \
+              d_mask,                                                                                               \
+              out,                                                                                                  \
+              blend_width,                                                                                          \
+              blend_height,                                                                                         \
+              stitch_context_->batch_size(),                                                                        \
+              stream));                                                                                             \
+    }                                                                                                               \
+    auto& ctx = std::get<CudaBatchLaplacianBlendContextN<BaseScalar_t<T_compute>, NVAL>>(                           \
+        stitch_context_->laplacian_blend_context);                                                                  \
+    set_image_extents(ctx);                                                                                         \
+    if constexpr (kBlendConvertsTo<T_pipeline, T_compute>) {                                                        \
+      if (canvas) {                                                                                                 \
+        return CudaStatus(                                                                                          \
+            cudaBatchedLaplacianBlendToCanvasN<BaseScalar_t<T_compute>, T_pipeline, float, NVAL, CH>(               \
+                stitch_context_->cudaFull_raw, d_mask, canvas->surface(), ctx, stream, /*cacheMaskPyramid=*/true)); \
+      }                                                                                                             \
+    }                                                                                                               \
+    return CudaStatus(                                                                                              \
+        cudaBatchedLaplacianBlendWithContextN<BaseScalar_t<T_compute>, float, NVAL, CH>(                            \
+            stitch_context_->cudaFull_raw, d_mask, out, ctx, stream, /*cacheMaskPyramid=*/true));                   \
   } while (0)
 
   if (C == 3) {
@@ -728,23 +749,30 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPanoN<T_pipeline, T
   // The blend writes cudaBlendOut, and the result is then copied to the canvas - unless the
   // canvas can take it as it comes, in which case the blend writes the canvas and there is
   // nothing to copy. A canvas borrowed from the workspace is cudaBlendOut to begin with.
+  //
+  // A canvas of the pipeline's own pixel type can take it too when it is the size of the
+  // workspace: the blend's last kernel then converts each pixel as it stores it, which is all
+  // the copy would have done; see blend_converts_to().
   const bool blend_to_canvas = is_flat_like(*canvas, *stitch_context_->cudaBlendOut);
+  const bool convert_to_canvas = blend_converts_to(*canvas, *stitch_context_->cudaBlendOut);
   BaseScalar_t<T_compute>* blend_out = stitch_context_->cudaBlendOut->data_raw();
   if constexpr (std::is_same_v<T_pipeline, T_compute>) {
     if (blend_to_canvas)
       blend_out = canvas->data_raw();
   }
-  stitch_context_->blend_wrote_scratch = blend_out == stitch_context_->cudaFull[0]->data_raw() ||
+  stitch_context_->blend_wrote_scratch =
+      (!convert_to_canvas && blend_out == stitch_context_->cudaFull[0]->data_raw()) ||
       (compact_workspace_ && blend_.mode == BlendMode::kLaplacian);
   {
-    CudaStatus s = blend_soft_dispatch(stream, cv::Point(0, 0), blend_out);
+    CudaStatus s = blend_soft_dispatch(stream, cv::Point(0, 0), blend_out, convert_to_canvas ? canvas.get() : nullptr);
     if (!s.ok())
       return s;
   }
 
   // A borrowed canvas is a view of cudaBlendOut's memory, which the blend has just written. It is
   // returned as it is: there is nothing to copy.
-  if (blend_to_canvas || static_cast<const void*>(canvas->data_raw()) == stitch_context_->cudaBlendOut->data_raw())
+  if (blend_to_canvas || convert_to_canvas ||
+      static_cast<const void*>(canvas->data_raw()) == stitch_context_->cudaBlendOut->data_raw())
     return std::move(canvas);
   {
     auto cuerr = copy_roi_batched<T_compute, T_pipeline>(

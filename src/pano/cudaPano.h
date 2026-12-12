@@ -55,7 +55,7 @@ struct StitchingContext {
   // of the stitcher, so pixels outside it keep whatever the first clear left there.
   bool scratch_needs_clear{true};
   // cudaFull1 is the one buffer something else does write, end to end: the blend, when its
-  // result goes there rather than straight to the canvas (see is_flat_like()), and a compact
+  // result goes there rather than straight to the canvas (see is_flat_like() and blend_converts_to()), and a compact
   // workspace's Laplacian blend in any case, which runs in place over image 1's pyramid. Set by
   // a frame that did either, and then the next frame has to clear it. cudaFull2 is only read.
   bool blend_wrote_scratch{false};

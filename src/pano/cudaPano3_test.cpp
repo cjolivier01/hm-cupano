@@ -1903,3 +1903,163 @@ TEST(CudaStitchPano3_Extent, UnmappedBorderAroundACameraChangesNothingCompact) {
   check_extents_are_remap_footprints_3(/*minimize_blend=*/false, /*compact_workspace=*/true);
   check_extents_are_remap_footprints_3(/*minimize_blend=*/true, /*compact_workspace=*/true);
 }
+
+namespace {
+
+// The ways an 8-bit canvas gets a soft blend computed in floating point. A canvas the size of the
+// panorama is written by the blend itself, which converts each pixel as it stores it - padded
+// rows or not, and the canvas the stitcher allocates when it is handed none is one of those. A
+// canvas of any other size gets the blend's scratch, converted by a copy.
+enum class ConvertedRoute { kFitted, kPadded, kManaged, kLarger };
+
+const char* route_name(ConvertedRoute route) {
+  switch (route) {
+    case ConvertedRoute::kFitted:
+      return "fitted";
+    case ConvertedRoute::kPadded:
+      return "padded";
+    case ConvertedRoute::kManaged:
+      return "managed";
+    default:
+      return "larger";
+  }
+}
+
+// A canvas nothing has written yet, filled with a value that is not black.
+template <typename T>
+std::unique_ptr<hm::CudaMat<T>> make_stale_canvas(int width, int height) {
+  auto canvas = std::make_unique<hm::CudaMat<T>>(1, width, height);
+  EXPECT_EQ(cudaMemset(canvas->data(), 0x5a, canvas->size()), cudaSuccess);
+  return canvas;
+}
+
+// Every value a byte holds, and nothing two cameras or two frames share.
+cv::Mat make_pattern_image_u8(int w, int h, int idx) {
+  cv::Mat img(h, w, CV_8UC4);
+  for (int y = 0; y < h; ++y) {
+    auto* row = img.ptr<cv::Vec4b>(y);
+    for (int x = 0; x < w; ++x) {
+      row[x][0] = static_cast<unsigned char>(x * 7 + y * 13 + idx * 37);
+      row[x][1] = static_cast<unsigned char>(x * 11 + y * 5 + idx * 59);
+      row[x][2] = static_cast<unsigned char>(x * 3 + y * 17 + idx * 83);
+      row[x][3] = 255;
+    }
+  }
+  return img;
+}
+
+// As check_output_routes_agree_3(), for a pipeline whose canvas is not the compute type: the
+// pixels do not depend on the route a frame takes or on the one the frame before it took. The
+// blend that writes the canvas leaves the scratch alone, the copy route blends in it, and a
+// compact Laplacian blend runs over it either way, so each order leaves the next frame's remap a
+// different buffer to start from.
+template <typename Compute>
+void check_converted_routes_agree_3(bool compact_workspace) {
+  using hm::pano::BlendSettings;
+  using Stitcher = hm::pano::cuda::CudaStitchPano3<uchar4, Compute>;
+  constexpr int n = 3;
+  constexpr unsigned char stale = 0x5a;
+  const int w = 97, h = 35, stride = 24, canvas_width = w + 2 * stride;
+  // Camera i covers [i * stride, i * stride + w), and labels 0 and 1 each stop one pixel short of
+  // their owner's right edge.
+  cv::Mat seam(h, canvas_width, CV_8U, cv::Scalar(2));
+  seam.colRange(0, w - 1).setTo(0);
+  seam.colRange(w - 1, stride + w - 1).setTo(1);
+  const auto masks = make_masks3(
+      {cv::Size(w, h), cv::Size(w, h), cv::Size(w, h)},
+      {cv::Point(0, 0), cv::Point(stride, 0), cv::Point(2 * stride, 0)},
+      seam);
+  const size_t row_bytes = canvas_width * sizeof(uchar4);
+  const int padded_pitch = static_cast<int>(row_bytes + 5 * sizeof(uchar4));
+  hm::CudaMat<unsigned char> padded_rows(1, padded_pitch, h);
+  ASSERT_TRUE(padded_rows.is_valid());
+
+  const auto run = [&](Stitcher& stitcher, ConvertedRoute route, bool fused, int frame, cv::Mat* result) {
+    std::vector<std::unique_ptr<hm::CudaMat<uchar4>>> inputs;
+    for (int i = 0; i < n; ++i)
+      inputs.push_back(std::make_unique<hm::CudaMat<uchar4>>(make_pattern_image_u8(w, h, n * frame + i)));
+    std::unique_ptr<hm::CudaMat<uchar4>> canvas;
+    if (route == ConvertedRoute::kFitted)
+      canvas = make_stale_canvas<uchar4>(canvas_width, h);
+    if (route == ConvertedRoute::kLarger)
+      canvas = make_stale_canvas<uchar4>(canvas_width + 3, h + 2);
+    if (route == ConvertedRoute::kPadded) {
+      CUDA_CHECK(cudaMemset(padded_rows.data(), stale, padded_rows.size()));
+      canvas =
+          std::make_unique<hm::CudaMat<uchar4>>(hm::SurfaceInfo{canvas_width, h, padded_pitch, padded_rows.data()}, 1);
+    }
+    const void* supplied = canvas ? canvas->data() : nullptr;
+    auto out = stitcher.process(*inputs[0], *inputs[1], *inputs[2], 0, std::move(canvas), fused);
+    ASSERT_TRUE(out.ok()) << out.status().message();
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const auto pano = out.ConsumeValueOrDie();
+    if (supplied) {
+      ASSERT_EQ(pano->data(), supplied);
+    }
+    // The whole canvas, padding included, to see what was left alone; row by row, because
+    // download() does not follow a padded pitch.
+    cv::Mat all(pano->height(), pano->pitch(), CV_8U);
+    CUDA_CHECK(cudaMemcpy2D(
+        all.data, all.step, pano->data(), pano->pitch(), pano->pitch(), pano->height(), cudaMemcpyDeviceToHost));
+    *result = all(cv::Rect(0, 0, static_cast<int>(row_bytes), h)).clone();
+    if (route == ConvertedRoute::kManaged)
+      return;
+    // Nothing past the panorama: a larger canvas's margin, a padded one's padding.
+    cv::Mat margin = all.clone();
+    margin(cv::Rect(0, 0, static_cast<int>(row_bytes), h)).setTo(stale);
+    ASSERT_EQ(cv::countNonZero(margin != stale), 0) << route_name(route) << " canvas written outside the panorama";
+  };
+
+  const std::array<ConvertedRoute, 4> routes = {
+      ConvertedRoute::kFitted, ConvertedRoute::kPadded, ConvertedRoute::kManaged, ConvertedRoute::kLarger};
+  const std::vector<std::pair<const char*, BlendSettings>> blends = {
+      {"one level", BlendSettings(1)}, {"four levels", BlendSettings(4)}, {"alpha", BlendSettings::Alpha(0.2f)}};
+  for (const auto& [name, blend] : blends) {
+    for (const bool fused : {true, false}) {
+      SCOPED_TRACE(std::string(name) + (fused ? " fused" : " reference"));
+      std::vector<cv::Mat> results;
+      std::vector<std::string> labels;
+      // Every stitcher stays alive until the comparison, so none inherits another's scratch.
+      std::vector<std::unique_ptr<Stitcher>> stitchers;
+      for (const ConvertedRoute earlier : routes) {
+        for (const ConvertedRoute later : routes) {
+          for (const int earlier_frame : {1, 2}) {
+            stitchers.push_back(
+                std::make_unique<Stitcher>(1, blend, masks, true, 0, /*minimize_blend=*/false, compact_workspace));
+            Stitcher& stitcher = *stitchers.back();
+            ASSERT_TRUE(stitcher.status().ok()) << stitcher.status().message();
+            cv::Mat ignored, result;
+            run(stitcher, earlier, fused, earlier_frame, &ignored);
+            run(stitcher, later, fused, 0, &result);
+            ASSERT_FALSE(::testing::Test::HasFatalFailure());
+            results.push_back(result);
+            labels.push_back(
+                std::string(route_name(later)) + " after frame " + std::to_string(earlier_frame) + " " +
+                route_name(earlier));
+          }
+        }
+      }
+      for (size_t i = 1; i < results.size(); ++i) {
+        EXPECT_EQ(std::memcmp(results[0].data, results[i].data, results[0].total() * results[0].elemSize()), 0)
+            << labels[i] << " differs from " << labels[0];
+      }
+      // The comparison would pass on canvases no route had written; a written pixel is opaque.
+      std::vector<cv::Mat> planes;
+      cv::split(results[0].reshape(4), planes);
+      EXPECT_EQ(cv::countNonZero(planes[3] != 255), 0) << "pixels left unwritten in the panorama";
+    }
+  }
+}
+
+} // namespace
+
+TEST(CudaStitchPano3_Output, EveryConvertedRouteGivesTheSamePixelsFloat4) {
+  check_converted_routes_agree_3<float4>(/*compact_workspace=*/false);
+}
+TEST(CudaStitchPano3_Output, EveryConvertedRouteGivesTheSamePixelsHalf3) {
+  check_converted_routes_agree_3<half3>(/*compact_workspace=*/false);
+}
+TEST(CudaStitchPano3_Output, EveryCompactConvertedRouteGivesTheSamePixels) {
+  check_converted_routes_agree_3<float4>(/*compact_workspace=*/true);
+  check_converted_routes_agree_3<half3>(/*compact_workspace=*/true);
+}
