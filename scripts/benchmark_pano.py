@@ -53,6 +53,18 @@ class BenchmarkResult:
     ms_per_frame: float | None
     ok: bool
     note: str = ""
+    pixel_types: str = "u8-f32"
+
+
+# Input/canvas/compute pixel types the C++ binaries can be asked for. The last three are what
+# production instantiates (hstream's STITCHER_FP32, STITCHER_FP16 and STITCHER_RGB10_FP16, the
+# last of which its AMD video stages also use), so a number measured only on u8-f32 does not
+# describe the configuration most frames actually go through.
+PIXEL_TYPES = ("u8-f32", "u8-f16", "f16-f16", "rgb10-f16")
+
+# The Triton stitchers take their canvas type from the input tensor and always accumulate in
+# float32, so only this one has a Python counterpart to compare against.
+PYTHON_PIXEL_TYPES = "u8-f32"
 
 
 BINARY_SPECS = {
@@ -369,6 +381,7 @@ def benchmark_cpp(
     directory: Path,
     levels: int,
     config: BenchmarkConfig | None = None,
+    pixel_types: str = "u8-f32",
 ) -> BenchmarkResult:
     config = config or two_image_config()
     image_path = directory / ("left.png" if config.layout == "2x" else "image0.png")
@@ -388,6 +401,7 @@ def benchmark_cpp(
         # blend path being measured: at 2048x1024 with one level, the baseline remap is ~64% of
         # the frame and the blend kernel ~14%. Benchmark the full-canvas blend instead.
         "--minimize=0",
+        f"--pixel-types={pixel_types}",
     ]
     if config.binary_kind == "n":
         command.append(f"--num-images={config.num_images}")
@@ -398,11 +412,28 @@ def benchmark_cpp(
             raise RuntimeError(f"Unable to parse C++ benchmark output:\n{output}")
         fps = float(match.group(1))
         return BenchmarkResult(
-            width, height, levels, config.label, "cpp", fps, 1000.0 / fps, True
+            width,
+            height,
+            levels,
+            config.label,
+            "cpp",
+            fps,
+            1000.0 / fps,
+            True,
+            pixel_types=pixel_types,
         )
     except Exception as exc:  # pragma: no cover - exercised through command execution
         return BenchmarkResult(
-            width, height, levels, config.label, "cpp", None, None, False, str(exc)
+            width,
+            height,
+            levels,
+            config.label,
+            "cpp",
+            None,
+            None,
+            False,
+            str(exc),
+            pixel_types=pixel_types,
         )
 
 
@@ -414,10 +445,20 @@ def configuration_sort_key(configuration: str) -> tuple[int, int]:
     return (2, int(configuration[1:]))
 
 
+def pixel_types_sort_key(pixel_types: str) -> int:
+    return PIXEL_TYPES.index(pixel_types) if pixel_types in PIXEL_TYPES else len(PIXEL_TYPES)
+
+
 def summarize_rows(results: Iterable[BenchmarkResult]) -> list[dict[str, object]]:
-    grouped: dict[tuple[int, int, int, str], dict[str, object]] = {}
+    grouped: dict[tuple[int, int, int, str, str], dict[str, object]] = {}
     for result in results:
-        key = (result.width, result.height, result.levels, result.configuration)
+        key = (
+            result.width,
+            result.height,
+            result.levels,
+            result.configuration,
+            result.pixel_types,
+        )
         row = grouped.setdefault(
             key,
             {
@@ -425,6 +466,7 @@ def summarize_rows(results: Iterable[BenchmarkResult]) -> list[dict[str, object]
                 "height": result.height,
                 "levels": result.levels,
                 "configuration": result.configuration,
+                "pixel_types": result.pixel_types,
             },
         )
         row[f"{result.engine}_fps"] = result.fps
@@ -446,6 +488,7 @@ def summarize_rows(results: Iterable[BenchmarkResult]) -> list[dict[str, object]
             int(item["height"]),
             int(item["levels"]),
             configuration_sort_key(str(item["configuration"])),
+            pixel_types_sort_key(str(item["pixel_types"])),
         ),
     )
 
@@ -463,6 +506,7 @@ def print_table(rows: list[dict[str, object]]) -> None:
         ("size", lambda row: f"{row['width']}x{row['height']}"),
         ("levels", lambda row: row["levels"]),
         ("config", lambda row: row["configuration"]),
+        ("types", lambda row: row["pixel_types"]),
         ("cpp_fps", lambda row: row.get("cpp_fps")),
         ("python_fps", lambda row: row.get("python_fps")),
         ("cpp/python", lambda row: row.get("cpp_over_python")),
@@ -509,6 +553,13 @@ def parse_args() -> argparse.Namespace:
         choices=("2x", "3x", "nx"),
         default=["2x", "3x", "nx"],
         help="Camera configurations to benchmark",
+    )
+    parser.add_argument(
+        "--pixel-types",
+        nargs="+",
+        choices=PIXEL_TYPES,
+        default=list(PIXEL_TYPES),
+        help="Input/canvas/compute pixel type combinations for the C++ benchmark",
     )
     parser.add_argument(
         "--n-images",
@@ -624,22 +675,30 @@ def main() -> int:
                 work_dir, width, height, overlap, config
             )
             for levels in args.levels:
-                results.append(
-                    benchmark_cpp(
-                        binaries[config.binary_kind], directory, levels, config
+                for pixel_types in args.pixel_types:
+                    results.append(
+                        benchmark_cpp(
+                            binaries[config.binary_kind],
+                            directory,
+                            levels,
+                            config,
+                            pixel_types,
+                        )
                     )
-                )
-                results.append(
-                    benchmark_python(
-                        directory,
-                        levels,
-                        device,
-                        args.iterations,
-                        args.warmup,
-                        enable_cuda_graphs=not args.disable_cuda_graphs,
-                        config=config,
+                # Run once rather than once per pixel type: the Triton path has no equivalent
+                # knob, so the extra runs would be the same measurement relabelled.
+                if PYTHON_PIXEL_TYPES in args.pixel_types:
+                    results.append(
+                        benchmark_python(
+                            directory,
+                            levels,
+                            device,
+                            args.iterations,
+                            args.warmup,
+                            enable_cuda_graphs=not args.disable_cuda_graphs,
+                            config=config,
+                        )
                     )
-                )
 
     rows = summarize_rows(results)
     print_table(rows)

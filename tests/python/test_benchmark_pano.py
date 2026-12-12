@@ -80,11 +80,14 @@ def test_n_camera_cpp_benchmark_passes_image_count(monkeypatch, tmp_path: Path) 
 
     monkeypatch.setattr(benchmark, "run_capture", capture)
     config = benchmark.BenchmarkConfig("n4", 4, "nx", "n", True)
-    result = benchmark.benchmark_cpp(Path("/bin/true"), tmp_path, 6, config)
+    result = benchmark.benchmark_cpp(
+        Path("/bin/true"), tmp_path, 6, config, "f16-f16"
+    )
 
     assert result.ok
     assert result.configuration == "n4"
     assert result.fps == 25.0
+    assert result.pixel_types == "f16-f16"
     assert commands == [
         [
             "/bin/true",
@@ -95,9 +98,24 @@ def test_n_camera_cpp_benchmark_passes_image_count(monkeypatch, tmp_path: Path) 
             # The benchmark measures the full-canvas blend, not the seam-ROI blend the
             # binaries default to.
             "--minimize=0",
+            "--pixel-types=f16-f16",
             "--num-images=4",
         ]
     ]
+
+
+def test_summary_keeps_pixel_type_variants_separate() -> None:
+    # One configuration measured at several pixel types is several rows, not one row whose
+    # numbers depend on which variant was appended last.
+    results = [
+        benchmark.BenchmarkResult(
+            256, 32, 1, "2x", "cpp", fps, 1000.0 / fps, True, pixel_types=types
+        )
+        for types, fps in zip(benchmark.PIXEL_TYPES, (100.0, 200.0, 300.0, 400.0))
+    ]
+    rows = benchmark.summarize_rows(results)
+    assert [row["pixel_types"] for row in rows] == list(benchmark.PIXEL_TYPES)
+    assert [row["cpp_fps"] for row in rows] == [100.0, 200.0, 300.0, 400.0]
 
 
 def test_python_n_benchmark_uses_generic_n_api(monkeypatch, tmp_path: Path) -> None:

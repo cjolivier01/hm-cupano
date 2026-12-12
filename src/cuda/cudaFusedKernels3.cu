@@ -375,6 +375,10 @@ CudaStatus launchFusedRemapHardSeam3(
 INSTANTIATE_FUSED_KERNELS(uchar3, float3)
 INSTANTIATE_FUSED_KERNELS(uchar3, float4)
 INSTANTIATE_FUSED_KERNELS(uchar4, float4)
+// The two-camera stitcher has carried <uchar4, half3> since the remap kernels were instantiated
+// for it; the three-camera one never got the fused half of the pair, so naming that combination
+// linked everywhere except here. Keep the three camera counts offering the same set.
+INSTANTIATE_FUSED_KERNELS(uchar4, half3)
 INSTANTIATE_FUSED_KERNELS(float3, float3)
 INSTANTIATE_FUSED_KERNELS(float4, float4)
 INSTANTIATE_FUSED_KERNELS(half4, half4)

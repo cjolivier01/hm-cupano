@@ -1,3 +1,4 @@
+#include "benchPixelTypes.h"
 #include "cupano/cuda/cudaStatus.h"
 #include "cupano/pano/controlMasks3.h"
 #include "cupano/pano/cudaMat.h"
@@ -32,6 +33,107 @@ std::vector<cv::Mat> as_batch(const cv::Mat& mat, int batch_size) {
   return batch;
 }
 
+namespace {
+
+// Everything the run needs that does not depend on the pixel types, so the templated part below
+// stays limited to the part that actually varies between configurations.
+struct Options {
+  bool perf = false;
+  bool show = false;
+  std::string output;
+  int batch_size = 1;
+  int minimize_blend = 1;
+  int compact_workspace = 0;
+  int iterations = 100;
+  hm::pano::BlendSettings blend_settings{0};
+};
+
+template <typename T_input, typename T_pipeline, typename T_compute>
+int run(
+    const Options& options,
+    const cv::Mat& sample_img_image_0,
+    const cv::Mat& sample_img_image_1,
+    const cv::Mat& sample_img_image_2,
+    const hm::pano::ControlMasks3& control_masks,
+    cudaStream_t stream) {
+  hm::pano::cuda::CudaStitchPano3<T_pipeline, T_compute> pano(
+      options.batch_size,
+      options.blend_settings,
+      control_masks,
+      /*quiet=*/false,
+      /*max_output_width=*/0,
+      /*minimize_blend=*/options.minimize_blend != 0,
+      /*compact_workspace=*/options.compact_workspace != 0);
+  if (!pano.status().ok()) {
+    std::cerr << pano.status().message() << std::endl;
+    return pano.status().code();
+  }
+
+  std::cout << "Canvas size: " << pano.canvas_width() << " x " << pano.canvas_height() << std::endl;
+
+  hm::CudaMat<T_input> inputImage0(as_batch(hm::bench::to_input_mat<T_input>(sample_img_image_0), options.batch_size));
+  hm::CudaMat<T_input> inputImage1(as_batch(hm::bench::to_input_mat<T_input>(sample_img_image_1), options.batch_size));
+  hm::CudaMat<T_input> inputImage2(as_batch(hm::bench::to_input_mat<T_input>(sample_img_image_2), options.batch_size));
+
+  auto canvas = std::make_unique<hm::CudaMat<T_pipeline>>(pano.batch_size(), pano.canvas_width(), pano.canvas_height());
+
+  auto blendedCanvasResult = pano.process(inputImage0, inputImage1, inputImage2, stream, std::move(canvas));
+  if (!blendedCanvasResult.ok()) {
+    std::cerr << blendedCanvasResult.status().message() << std::endl;
+    return blendedCanvasResult.status().code();
+  }
+  canvas = blendedCanvasResult.ConsumeValueOrDie();
+
+  cudaStreamSynchronize(stream);
+
+  if (options.show) {
+    hm::utils::display_scaled_image("canvas", hm::bench::to_writable_mat(canvas->download()), 0.25, /*wait=*/true);
+    usleep(10000);
+  }
+
+  if (options.perf) {
+    // steady_clock, not system_clock: the latter is not monotonic. And keep sub-millisecond
+    // resolution - truncating to whole milliseconds over 100 frames quantizes the result to
+    // ~0.2%, which is coarser than most of what this benchmark is used to detect.
+    const auto start = std::chrono::steady_clock::now();
+
+    size_t frame_count = options.iterations > 0 ? static_cast<size_t>(options.iterations) : 100;
+    for (size_t i = 0; i < frame_count; ++i) {
+      canvas = pano.process(inputImage0, inputImage1, inputImage2, stream, std::move(canvas)).ConsumeValueOrDie();
+      cudaStreamSynchronize(stream);
+    }
+
+    const auto stop = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(stop - start).count();
+    const double frames = static_cast<double>(frame_count) * pano.batch_size();
+    const double sec_per_frame = (ms / 1000.0) / frames;
+    std::cout << "Blend speed: " << (1.0 / sec_per_frame) << "fps"
+              << " (" << (ms / frames) << " ms/frame)" << std::endl;
+  }
+  // Dumped after the timing loop, not before it: with --perf this writes the steady-state frame
+  // rather than the first one, which is what catches scratch a later frame inherits from an
+  // earlier one. Without --perf there is only ever one frame and nothing changes.
+  if (!options.output.empty()) {
+    cv::imwrite(options.output, hm::bench::to_writable_mat(canvas->download()));
+  }
+
+  return cudaSuccess;
+}
+
+int dispatch(
+    hm::bench::PixelTypes pixel_types,
+    const Options& options,
+    const cv::Mat& sample_img_image_0,
+    const cv::Mat& sample_img_image_1,
+    const cv::Mat& sample_img_image_2,
+    const hm::pano::ControlMasks3& control_masks,
+    cudaStream_t stream) {
+  BENCH_DISPATCH_PIXEL_TYPES(
+      pixel_types, options, sample_img_image_0, sample_img_image_1, sample_img_image_2, control_masks, stream);
+}
+
+} // namespace
+
 int main(int argc, char** argv) {
   // Usage check.
 
@@ -56,6 +158,7 @@ int main(int argc, char** argv) {
   int minimize_blend = 1;
   int compact_workspace = 0;
   int iterations = 100;
+  std::string pixel_types_name = "u8-f32";
 
   // Define the long options.
   // The 'val' field provides a short option equivalent.
@@ -73,6 +176,7 @@ int main(int argc, char** argv) {
       {"minimize", required_argument, 0, 'M'}, // --minimize 0|1
       {"compact", required_argument, 0, 'C'}, // --compact 0|1
       {"iterations", required_argument, 0, 'i'}, // --iterations <value>
+      {"pixel-types", required_argument, 0, 'T'}, // --pixel-types <name>
       {0, 0, 0, 0} // End-of-array marker
   };
 
@@ -80,7 +184,7 @@ int main(int argc, char** argv) {
   // 's' for --show (no argument),
   // 'g:' means option 'g' requires an argument,
   // 'd:' means option 'd' requires an argument.
-  const char* short_opts = "spg:d:o:c:l:b:m:f:M:C:i:";
+  const char* short_opts = "spg:d:o:c:l:b:m:f:M:C:i:T:";
 
   int option_index = 0;
   int opt;
@@ -104,6 +208,9 @@ int main(int argc, char** argv) {
         break;
       case 'i': // --iterations
         iterations = std::atoi(optarg);
+        break;
+      case 'T': // --pixel-types
+        pixel_types_name = optarg;
         break;
       case 'b':
         batch_size = std::atoi(optarg);
@@ -131,8 +238,8 @@ int main(int argc, char** argv) {
                   << " [--show] [--perf] [--game-id <id>] [--directory <dir>] [--cuda-device <value>]"
                      " [--output <value>] [--levels <value>] [--batch-size <value>]"
                      " [--blend-mode hard|laplacian|alpha|auto] [--feather <fraction>] [--minimize 0|1]"
-                     " [--compact 0|1] [--iterations <value>]"
-                  << std::endl;
+                     " [--compact 0|1] [--iterations <value>] [--pixel-types "
+                  << hm::bench::pixel_types_usage() << "]" << std::endl;
         exit(EXIT_FAILURE);
       default:
         break;
@@ -188,23 +295,12 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  // Configurable parameter: number of pyramid levels.
-#if 1
-#if 1
-  using T_pipeline = uchar4;
-  // using T_pipeline = uchar3;
-  // using T_pipeline = float3;
-  using T_compute = float4;
-  // using T_compute = float3;
-  // using T_compute = half3;
-#else
-  using T_pipeline = float3;
-  using T_compute = float3;
-#endif
-#else
-  using T_pipeline = float;
-  using T_compute = __half;
-#endif
+  hm::bench::PixelTypes pixel_types = hm::bench::PixelTypes::kU8F32;
+  if (!hm::bench::parse_pixel_types(pixel_types_name, &pixel_types)) {
+    std::cerr << "Unknown --pixel-types: " << pixel_types_name << " (expected " << hm::bench::pixel_types_usage() << ")"
+              << std::endl;
+    return 1;
+  }
 
   hm::pano::BlendSettings blend_settings(num_levels);
   if (blend_mode == "hard") {
@@ -218,85 +314,21 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  hm::pano::cuda::CudaStitchPano3<T_pipeline, T_compute> pano(
-      batch_size,
-      blend_settings,
-      control_masks,
-      /*quiet=*/false,
-      /*max_output_width=*/0,
-      /*minimize_blend=*/minimize_blend != 0,
-      /*compact_workspace=*/compact_workspace != 0);
-  if (!pano.status().ok()) {
-    std::cerr << pano.status().message() << std::endl;
-    return pano.status().code();
-  }
+  Options options;
+  options.perf = perf;
+  options.show = show;
+  options.output = output;
+  options.batch_size = batch_size;
+  options.minimize_blend = minimize_blend;
+  options.compact_workspace = compact_workspace;
+  options.iterations = iterations;
+  options.blend_settings = blend_settings;
 
-  std::cout << "Canvas size: " << pano.canvas_width() << " x " << pano.canvas_height() << std::endl;
-
-  const int cvPipelineType = cudaPixelTypeToCvType(hm::CudaTypeToPixelType<T_pipeline>::value);
-
-  if (sample_img_image_0.type() != cvPipelineType) {
-    if (std::is_floating_point<BaseScalar_t<T_pipeline>>()) {
-      sample_img_image_0.convertTo(sample_img_image_0, cvPipelineType, 1.0 / 255.0);
-      sample_img_image_1.convertTo(sample_img_image_1, cvPipelineType, 1.0 / 255.0);
-      sample_img_image_2.convertTo(sample_img_image_1, cvPipelineType, 1.0 / 255.0);
-    } else {
-      if (sizeof(T_pipeline) / sizeof(BaseScalar_t<T_pipeline>) == 4) {
-        cv::cvtColor(sample_img_image_0, sample_img_image_0, cv::COLOR_BGR2BGRA);
-        cv::cvtColor(sample_img_image_1, sample_img_image_1, cv::COLOR_BGR2BGRA);
-        cv::cvtColor(sample_img_image_2, sample_img_image_2, cv::COLOR_BGR2BGRA);
-      }
-    }
-  }
-
-  hm::CudaMat<T_pipeline> inputImage0(as_batch(sample_img_image_0, batch_size));
-  hm::CudaMat<T_pipeline> inputImage1(as_batch(sample_img_image_1, batch_size));
-  hm::CudaMat<T_pipeline> inputImage2(as_batch(sample_img_image_2, batch_size));
-
-  auto canvas = std::make_unique<hm::CudaMat<T_pipeline>>(pano.batch_size(), pano.canvas_width(), pano.canvas_height());
-
-  auto blendedCanvasResult = pano.process(inputImage0, inputImage1, inputImage2, stream, std::move(canvas));
-  if (!blendedCanvasResult.ok()) {
-    std::cerr << blendedCanvasResult.status().message() << std::endl;
-    return blendedCanvasResult.status().code();
-  }
-  canvas = blendedCanvasResult.ConsumeValueOrDie();
-
-  cudaStreamSynchronize(stream);
-
-  if (show) {
-    SHOW_SCALED(canvas, 0.25);
-    // hm::utils::show_surface("Canvas", canvas->surface(), /*wait=*/true);
-    usleep(10000);
-  }
-
-  if (perf) {
-    // steady_clock, not system_clock: the latter is not monotonic. And keep sub-millisecond
-    // resolution - truncating to whole milliseconds over 100 frames quantizes the result to
-    // ~0.2%, which is coarser than most of what this benchmark is used to detect.
-    const auto start = std::chrono::steady_clock::now();
-
-    size_t frame_count = iterations > 0 ? static_cast<size_t>(iterations) : 100;
-    for (size_t i = 0; i < frame_count; ++i) {
-      canvas = pano.process(inputImage0, inputImage1, inputImage2, stream, std::move(canvas)).ConsumeValueOrDie();
-      cudaStreamSynchronize(stream);
-    }
-
-    const auto stop = std::chrono::steady_clock::now();
-    const double ms = std::chrono::duration<double, std::milli>(stop - start).count();
-    const double frames = static_cast<double>(frame_count) * pano.batch_size();
-    const double sec_per_frame = (ms / 1000.0) / frames;
-    std::cout << "Blend speed: " << (1.0 / sec_per_frame) << "fps"
-              << " (" << (ms / frames) << " ms/frame)" << std::endl;
-  }
-  // Dumped after the timing loop, not before it: with --perf this writes the steady-state frame
-  // rather than the first one, which is what catches scratch a later frame inherits from an
-  // earlier one. Without --perf there is only ever one frame and nothing changes.
-  if (!output.empty()) {
-    cv::imwrite(output, canvas->download());
-  }
+  std::cout << "Pixel types: " << hm::bench::pixel_types_name(pixel_types) << std::endl;
+  const int rc =
+      dispatch(pixel_types, options, sample_img_image_0, sample_img_image_1, sample_img_image_2, control_masks, stream);
 
   cudaStreamDestroy(stream);
 
-  return cudaSuccess;
+  return rc;
 }

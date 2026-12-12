@@ -15,6 +15,7 @@ BENCHMARK_SIZES ?= 512x256 1024x512 2048x1024
 BENCHMARK_LEVELS ?= 0 1 6
 BENCHMARK_CONFIGS ?= 2x 3x nx
 BENCHMARK_N_IMAGES ?= 2 3 4
+BENCHMARK_PIXEL_TYPES ?= u8-f32 u8-f16 f16-f16 rgb10-f16
 BENCHMARK_ITERATIONS ?= 100
 BENCHMARK_WARMUP ?= 10
 BENCHMARK_OUTPUT_JSON ?=
@@ -60,6 +61,7 @@ $(PYTHON) "$(TOPDIR)/scripts/benchmark_pano.py" \
 	--levels $(BENCHMARK_LEVELS) \
 	--configs $(BENCHMARK_CONFIGS) \
 	--n-images $(BENCHMARK_N_IMAGES) \
+	--pixel-types $(BENCHMARK_PIXEL_TYPES) \
 	--iterations $(BENCHMARK_ITERATIONS) \
 	--warmup $(BENCHMARK_WARMUP) \
 	$(if $(BENCHMARK_OUTPUT_JSON),--output-json "$(BENCHMARK_OUTPUT_JSON)") \
@@ -158,6 +160,7 @@ print_targets:
 		'BENCHMARK_LEVELS Override blend levels (default: 0 1 6).' \
 		'BENCHMARK_CONFIGS Override camera configurations (default: 2x 3x nx).' \
 		'BENCHMARK_N_IMAGES Override N-camera counts (default: 2 3 4).' \
+		'BENCHMARK_PIXEL_TYPES Override input/canvas/compute types (default: u8-f32 u8-f16 f16-f16 rgb10-f16).' \
 		'BENCHMARK_ITERATIONS Override Python iterations per point (default: 100).' \
 		'BENCHMARK_WARMUP Override Python warm-up iterations per point (default: 10).' \
 		'BENCHMARK_OUTPUT_JSON Write benchmark results to this JSON file when set.' \
