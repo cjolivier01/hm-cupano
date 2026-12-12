@@ -190,6 +190,10 @@ __global__ void BatchedComputeLaplacianKernelN(
       keep01 = L01[3] != T(0);
       keep11 = L11[3] != T(0);
     }
+    // dx and dy are each 0 or 0.5, so the four weights are exact and, with every neighbour kept,
+    // sum to exactly 1. Dividing by that returns the numerator unchanged, so the division is
+    // skipped rather than approximated.
+    const bool all_kept = keep00 && keep10 && keep01 && keep11;
 
 #pragma unroll
     for (int c = 0; c < CHANNELS; ++c) {
@@ -219,7 +223,11 @@ __global__ void BatchedComputeLaplacianKernelN(
             sW += w11;
             sV += v11 * w11;
           }
-          up = (sW > 0 ? sV / sW : F_T(0));
+          if (all_kept) {
+            up = sV;
+          } else {
+            up = (sW > 0 ? sV / sW : F_T(0));
+          }
         } else {
           F_T v0 = v00 * (1 - dx) + v10 * dx;
           F_T v1 = v01 * (1 - dx) + v11 * dx;
@@ -428,6 +436,10 @@ __device__ __forceinline__ Pixel<T, CHANNELS> blend_laplacian_pixel_n(
       keep01 = L01[3] != T(0);
       keep11 = L11[3] != T(0);
     }
+    // dx and dy are each 0 or 0.5, so the four weights are exact and, with every neighbour kept,
+    // sum to exactly 1. Dividing by that returns the numerator unchanged, so the division is
+    // skipped rather than approximated.
+    const bool all_kept = keep00 && keep10 && keep01 && keep11;
 
     Pixel<T, CHANNELS> lap;
 #pragma unroll
@@ -458,7 +470,11 @@ __device__ __forceinline__ Pixel<T, CHANNELS> blend_laplacian_pixel_n(
             sW += w11;
             sV += v11 * w11;
           }
-          up = (sW > 0 ? sV / sW : F_T(0));
+          if (all_kept) {
+            up = sV;
+          } else {
+            up = (sW > 0 ? sV / sW : F_T(0));
+          }
         } else {
           F_T v0 = v00 * (1 - dx) + v10 * dx;
           F_T v1 = v01 * (1 - dx) + v11 * dx;
@@ -662,6 +678,10 @@ void BatchedReconstructKernelN(
       weightSum += w01;
     if (keep11)
       weightSum += w11;
+    // With every neighbour kept the weights sum to exactly 1, and a division by 1 changes
+    // nothing. That takes the clamp on gxi/gyi not firing, which is what keeps dx and dy at 0 or
+    // 0.5; on a pyramid level, where the low level is half the high one rounded up, it cannot.
+    const bool all_kept = keep00 && keep10 && keep01 && keep11;
 
     constexpr int color_channels = CHANNELS == 4 ? 3 : CHANNELS;
     for (int c = 0; c < color_channels; ++c) {
@@ -679,7 +699,12 @@ void BatchedReconstructKernelN(
       try_add(L01, keep01, w01);
       try_add(L11, keep11, w11);
 
-      F_T interp = (weightSum > F_T(0)) ? (sum / weightSum) : F_T(0);
+      F_T interp;
+      if (all_kept) {
+        interp = sum;
+      } else {
+        interp = (weightSum > F_T(0)) ? (sum / weightSum) : F_T(0);
+      }
       outPtr[c] = static_cast<T>(interp + static_cast<F_T>(lap[c]));
     }
     if constexpr (CHANNELS == 4)
@@ -749,6 +774,10 @@ __device__ __forceinline__ Pixel<T, CHANNELS> reconstruct_pixel_1(
     weightSum += w01;
   if (keep11)
     weightSum += w11;
+  // With every neighbour kept the weights sum to exactly 1, and a division by 1 changes nothing.
+  // That takes the clamp on gxi/gyi not firing, which is what keeps dx and dy at 0 or 0.5; on a
+  // pyramid level, where the low level is half the high one rounded up, it cannot.
+  const bool all_kept = keep00 && keep10 && keep01 && keep11;
 
   constexpr int color_channels = CHANNELS == 4 ? 3 : CHANNELS;
 #pragma unroll
@@ -767,7 +796,12 @@ __device__ __forceinline__ Pixel<T, CHANNELS> reconstruct_pixel_1(
     try_add(L01, keep01, w01);
     try_add(L11, keep11, w11);
 
-    F_T interp = (weightSum > F_T(0)) ? (sum / weightSum) : F_T(0);
+    F_T interp;
+    if (all_kept) {
+      interp = sum;
+    } else {
+      interp = (weightSum > F_T(0)) ? (sum / weightSum) : F_T(0);
+    }
     outPix[c] = static_cast<T>(interp + static_cast<F_T>(lap[c]));
   }
   if constexpr (CHANNELS == 4)

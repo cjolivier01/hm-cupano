@@ -443,6 +443,10 @@ __device__ __forceinline__ Pixel<T, CHANNELS> compute_laplacian_pixel(
     keep01 = !is_zero(p01[aOff]);
     keep11 = !is_zero(p11[aOff]);
   }
+  // dx and dy are each 0 or 0.5, so the four weights are exact and, with every neighbour kept,
+  // sum to exactly 1. Dividing by that returns the numerator unchanged, so the division is skipped
+  // rather than approximated.
+  const bool all_kept = keep00 && keep10 && keep01 && keep11;
 
   Pixel<T, CHANNELS> out;
 #pragma unroll
@@ -478,7 +482,11 @@ __device__ __forceinline__ Pixel<T, CHANNELS> compute_laplacian_pixel(
           sumV += v11 * w11;
         }
 
-        upVal = (sumW > 0) ? (sumV / sumW) : F_T(0);
+        if (all_kept) {
+          upVal = sumV;
+        } else {
+          upVal = (sumW > 0) ? (sumV / sumW) : F_T(0);
+        }
       } else {
         // standard bilinear
         F_T v0 = v00 * (1 - dx) + v10 * dx;
@@ -849,6 +857,11 @@ __device__ __forceinline__ Pixel<T, CHANNELS> reconstruct_pixel(
     weightSum += w01;
   if (keep11)
     weightSum += w11;
+  // As in compute_laplacian_pixel(): with every neighbour kept the weights sum to exactly 1, and
+  // a division by 1 changes nothing. Here that takes the clamp on gxi/gyi not firing, which is
+  // what keeps dx and dy at 0 or 0.5; on a pyramid level, where the low level is half the high
+  // one rounded up, it cannot.
+  const bool all_kept = keep00 && keep10 && keep01 && keep11;
 
   constexpr int color_channels = channels == 4 ? 3 : channels;
   Pixel<T, CHANNELS> out;
@@ -870,7 +883,12 @@ __device__ __forceinline__ Pixel<T, CHANNELS> reconstruct_pixel(
     try_add(p11, keep11, w11);
 
     // Normalize or fall back
-    F_T upVal = (weightSum > F_T(0)) ? (sum / weightSum) : F_T(0);
+    F_T upVal;
+    if (all_kept) {
+      upVal = sum;
+    } else {
+      upVal = (weightSum > F_T(0)) ? (sum / weightSum) : F_T(0);
+    }
 
     // Add Laplacian detail
     F_T computedValue = upVal + static_cast<F_T>(pLap[c]);
