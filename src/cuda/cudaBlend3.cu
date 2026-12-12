@@ -449,25 +449,26 @@ __global__ void BatchedBlendKernel3(
   // Compute flat index into each image’s pixel (all channels)
   int idx = (y * width + x) * channels;
 
-  // `blended` may alias an input, so all three pixels are read before anything is written.
-  const Pixel<T, CHANNELS> q1 = load_pixel<T, CHANNELS>(lap1Image + idx);
-  const Pixel<T, CHANNELS> q2 = load_pixel<T, CHANNELS>(lap2Image + idx);
-  const Pixel<T, CHANNELS> q3 = load_pixel<T, CHANNELS>(lap3Image + idx);
+  auto zero_pixel = []() {
+    Pixel<T, CHANNELS> z;
+#pragma unroll
+    for (int c = 0; c < CHANNELS; ++c)
+      z[c] = static_cast<T>(0);
+    return z;
+  };
+
   Pixel<T, CHANNELS> outPix;
 
-  // If we have 4‐channel input, check each lap‐image’s alpha‐channel (c==3).
-  // If that alpha is zero, we zero out its mask‐weight. Then renormalize.
+  // If we have 4-channel input, an image whose alpha is zero here is invalid and loses its mask
+  // weight; the survivors are then renormalized. Only images the mask gave a non-zero weight are
+  // read: a zero-weight image cannot change `sum` whatever its alpha is, and its alpha matters
+  // only to the fallback below, which reads all three itself.
   if constexpr (channels == 4) {
-    // Read each lap‐image’s alpha at this pixel
-    T alpha1 = q1[3];
-    T alpha2 = q2[3];
-    T alpha3 = q3[3];
-
-    if (alpha1 == static_cast<T>(0))
+    if (m1 != static_cast<F_T>(0) && lap1Image[idx + 3] == static_cast<T>(0))
       m1 = static_cast<F_T>(0);
-    if (alpha2 == static_cast<T>(0))
+    if (m2 != static_cast<F_T>(0) && lap2Image[idx + 3] == static_cast<T>(0))
       m2 = static_cast<F_T>(0);
-    if (alpha3 == static_cast<T>(0))
+    if (m3 != static_cast<F_T>(0) && lap3Image[idx + 3] == static_cast<T>(0))
       m3 = static_cast<F_T>(0);
     assert(m1 >= 0 && m1 <= 1);
     assert(m2 >= 0 && m2 <= 1);
@@ -481,101 +482,53 @@ __global__ void BatchedBlendKernel3(
     } else {
       // Mask selected only invalid pixels; fall back to any valid contributor.
       // This matches the 2-image behavior in cudaBlend.cu (transparent pixels lose regardless of mask).
-      const Pixel<T, CHANNELS>* src = nullptr;
+      const T* src = nullptr;
       T amax = static_cast<T>(0);
-      if (alpha1 > amax) {
-        amax = alpha1;
-        src = &q1;
+      if (lap1Image[idx + 3] > amax) {
+        amax = lap1Image[idx + 3];
+        src = lap1Image;
       }
-      if (alpha2 > amax) {
-        amax = alpha2;
-        src = &q2;
+      if (lap2Image[idx + 3] > amax) {
+        amax = lap2Image[idx + 3];
+        src = lap2Image;
       }
-      if (alpha3 > amax) {
-        amax = alpha3;
-        src = &q3;
+      if (lap3Image[idx + 3] > amax) {
+        amax = lap3Image[idx + 3];
+        src = lap3Image;
       }
-
-      if (!src) {
-        // All contributors invalid.
-#pragma unroll
-        for (int c = 0; c < channels; ++c)
-          outPix[c] = static_cast<T>(0);
-      } else {
-        // Copy the whole pixel (RGBA) from the chosen contributor.
-#pragma unroll
-        for (int c = 0; c < channels; ++c)
-          outPix[c] = (*src)[c];
-      }
+      // Copy the whole pixel (RGBA) from the chosen contributor, or zero if all are invalid.
+      outPix = src ? load_pixel<T, CHANNELS>(src + idx) : zero_pixel();
       store_pixel<T, CHANNELS>(blendImage + idx, outPix);
       return;
     }
-    // If sum == 0, all three were skipped; leave m1=m2=m3=0 → contribution is zero.
-    // printf("d=%p, x=%d, y=%d, b=%d, m1=%f, m2=%f, m3=%f\n", blended, (int)x, (int)y, (int)b, (float)m1, (float)m2,
-    // (float)m3);
-    // float summation = m1 + m2 + m3;
-    // if (std::abs(1.0f - summation) > 0.01f && summation > 0.01f) {
-    // if (y == height * 2 / 3) {
-    //   printf(
-    //       "d=%p, x=%d, y=%d, b=%d, m1=%f, m2=%f, m3=%f\n",
-    //       blended,
-    //       (int)x,
-    //       (int)y,
-    //       (int)b,
-    //       (float)m1,
-    //       (float)m2,
-    //       (float)m3);
-    // }
   }
 
-  // We only blend up to min(4,channels). In practice, for channels==4: blend_channels=4.
-  constexpr int blend_channels = channels < 3 ? channels : 3;
+  // `blended` may alias an input, so every pixel this thread needs is read before it writes. An
+  // image the blend gives zero weight contributed `0 * value` to every channel, so it is not read
+  // at all - over most of a panorama the seam mask leaves only one or two of the three.
+  const Pixel<T, CHANNELS> q1 = (m1 != static_cast<F_T>(0)) ? load_pixel<T, CHANNELS>(lap1Image + idx) : zero_pixel();
+  const Pixel<T, CHANNELS> q2 = (m2 != static_cast<F_T>(0)) ? load_pixel<T, CHANNELS>(lap2Image + idx) : zero_pixel();
+  const Pixel<T, CHANNELS> q3 = (m3 != static_cast<F_T>(0)) ? load_pixel<T, CHANNELS>(lap3Image + idx) : zero_pixel();
 
-  // Perform weighted sum over (up to) 4 channels; color channels (0..2) use m1/m2/m3.
+  // Color channels (0..2) use m1/m2/m3; alpha is handled separately below.
+  constexpr int blend_channels = channels < 3 ? channels : 3;
 #pragma unroll
   for (int c = 0; c < blend_channels; c++) {
-    F_T v1 = static_cast<F_T>(q1[c]);
-    F_T v2 = static_cast<F_T>(q2[c]);
-    F_T v3 = static_cast<F_T>(q3[c]);
-
-    // if (v1 < 0 || v1 > 255) {
-    //   printf("v1=%f at w=%d, h=%d\n", (float)v1, (int)width, (int)height);
-    // }
-
-    // assert(v1 >= 0 && v1 <= 255);
-    // assert(v2 >= 0 && v2 <= 255);
-    // assert(v3 >= 0 && v3 <= 255);
-
-    // v1 = clamp(F_T(0), v1, F_T(255));
-    // v2 = clamp(F_T(0), v2, F_T(255));
-    // v3 = clamp(F_T(0), v3, F_T(255));
-
-    // v1 = 0;
-    // v2 = 0;
-    // v3 = 0;
-
-    F_T blendedVal = m1 * v1 + m2 * v2 + m3 * v3;
-    // printf("pos=%d, pix1=%f, pix2=%f, pix3=%f -> blended=%f\n", (int)idx + c, (float)v1, (float)v2, (float)v3,
-    // (float)blendedVal);
-    // blendedVal = clamp(F_T(0), blendedVal, F_T(255));
-    // if (v < 0)
-    //   printf("v=%f", (float)v);
-    // else if (v > 255) v = 255;
-    outPix[c] = static_cast<T>(blendedVal);
+    const F_T v1 = static_cast<F_T>(q1[c]);
+    const F_T v2 = static_cast<F_T>(q2[c]);
+    const F_T v3 = static_cast<F_T>(q3[c]);
+    outPix[c] = static_cast<T>(m1 * v1 + m2 * v2 + m3 * v3);
   }
 
   if constexpr (channels == 4) {
     // Alpha is max pooled over contributing (non-zero weight) pixels.
-    const T alpha1 = q1[3];
-    const T alpha2 = q2[3];
-    const T alpha3 = q3[3];
     T alpha_out = static_cast<T>(0);
-    if (m1 > static_cast<F_T>(0) && static_cast<F_T>(alpha1) > static_cast<F_T>(alpha_out))
-      alpha_out = alpha1;
-    if (m2 > static_cast<F_T>(0) && static_cast<F_T>(alpha2) > static_cast<F_T>(alpha_out))
-      alpha_out = alpha2;
-    if (m3 > static_cast<F_T>(0) && static_cast<F_T>(alpha3) > static_cast<F_T>(alpha_out))
-      alpha_out = alpha3;
+    if (m1 > static_cast<F_T>(0) && static_cast<F_T>(q1[3]) > static_cast<F_T>(alpha_out))
+      alpha_out = q1[3];
+    if (m2 > static_cast<F_T>(0) && static_cast<F_T>(q2[3]) > static_cast<F_T>(alpha_out))
+      alpha_out = q2[3];
+    if (m3 > static_cast<F_T>(0) && static_cast<F_T>(q3[3]) > static_cast<F_T>(alpha_out))
+      alpha_out = q3[3];
     outPix[3] = alpha_out;
   }
   store_pixel<T, CHANNELS>(blendImage + idx, outPix);
@@ -625,12 +578,22 @@ __global__ void FusedBatchedLaplacianBlendKernel3(
   const T* maskImage = mask + (y * width + x) * 3; // 3 weights per pixel
   T* blendImage = blended + b * imageSize;
 
-  const Pixel<T, CHANNELS> q1 = compute_laplacian_pixel<T, F_T, CHANNELS>(
-      gaussHigh1 + b * imageSize, width, gaussLow1 + b * lowImageSize, lowWidth, lowHeight, x, y);
-  const Pixel<T, CHANNELS> q2 = compute_laplacian_pixel<T, F_T, CHANNELS>(
-      gaussHigh2 + b * imageSize, width, gaussLow2 + b * lowImageSize, lowWidth, lowHeight, x, y);
-  const Pixel<T, CHANNELS> q3 = compute_laplacian_pixel<T, F_T, CHANNELS>(
-      gaussHigh3 + b * imageSize, width, gaussLow3 + b * lowImageSize, lowWidth, lowHeight, x, y);
+  const T* high1 = gaussHigh1 + b * imageSize;
+  const T* high2 = gaussHigh2 + b * imageSize;
+  const T* high3 = gaussHigh3 + b * imageSize;
+
+  // One image's Laplacian pixel on demand. Only the images the blend actually weights are built,
+  // which saves four low-resolution taps and a bilinear upsample per skipped image.
+  auto laplacian = [&](const T* high, const T* low) {
+    return compute_laplacian_pixel<T, F_T, CHANNELS>(high, width, low + b * lowImageSize, lowWidth, lowHeight, x, y);
+  };
+  auto zero_pixel = []() {
+    Pixel<T, CHANNELS> z;
+#pragma unroll
+    for (int c = 0; c < CHANNELS; ++c)
+      z[c] = static_cast<T>(0);
+    return z;
+  };
 
   // Fetch mask weights (cast to F_T)
   F_T m1 = static_cast<F_T>(maskImage[0]);
@@ -639,19 +602,17 @@ __global__ void FusedBatchedLaplacianBlendKernel3(
 
   Pixel<T, CHANNELS> outPix;
 
-  // If we have 4‐channel input, check each lap‐image’s alpha‐channel (c==3).
-  // If that alpha is zero, we zero out its mask‐weight. Then renormalize.
+  // If we have 4-channel input, an image whose alpha is zero here is invalid and loses its mask
+  // weight; the survivors are then renormalized. The Laplacian passes alpha straight through, so
+  // this reads the Gaussian alpha rather than building a Laplacian first - and only for images
+  // the mask gave a non-zero weight, since a zero-weight image cannot change `sum` whatever its
+  // alpha is. Its alpha matters only to the fallback, which reads all three itself.
   if constexpr (channels == 4) {
-    // Read each lap‐image’s alpha at this pixel
-    T alpha1 = q1[3];
-    T alpha2 = q2[3];
-    T alpha3 = q3[3];
-
-    if (alpha1 == static_cast<T>(0))
+    if (m1 != static_cast<F_T>(0) && high1[idx + 3] == static_cast<T>(0))
       m1 = static_cast<F_T>(0);
-    if (alpha2 == static_cast<T>(0))
+    if (m2 != static_cast<F_T>(0) && high2[idx + 3] == static_cast<T>(0))
       m2 = static_cast<F_T>(0);
-    if (alpha3 == static_cast<T>(0))
+    if (m3 != static_cast<F_T>(0) && high3[idx + 3] == static_cast<T>(0))
       m3 = static_cast<F_T>(0);
     assert(m1 >= 0 && m1 <= 1);
     assert(m2 >= 0 && m2 <= 1);
@@ -665,101 +626,54 @@ __global__ void FusedBatchedLaplacianBlendKernel3(
     } else {
       // Mask selected only invalid pixels; fall back to any valid contributor.
       // This matches the 2-image behavior in cudaBlend.cu (transparent pixels lose regardless of mask).
-      const Pixel<T, CHANNELS>* src = nullptr;
+      const T* srcHigh = nullptr;
+      const T* srcLow = nullptr;
       T amax = static_cast<T>(0);
-      if (alpha1 > amax) {
-        amax = alpha1;
-        src = &q1;
+      if (high1[idx + 3] > amax) {
+        amax = high1[idx + 3];
+        srcHigh = high1;
+        srcLow = gaussLow1;
       }
-      if (alpha2 > amax) {
-        amax = alpha2;
-        src = &q2;
+      if (high2[idx + 3] > amax) {
+        amax = high2[idx + 3];
+        srcHigh = high2;
+        srcLow = gaussLow2;
       }
-      if (alpha3 > amax) {
-        amax = alpha3;
-        src = &q3;
+      if (high3[idx + 3] > amax) {
+        amax = high3[idx + 3];
+        srcHigh = high3;
+        srcLow = gaussLow3;
       }
-
-      if (!src) {
-        // All contributors invalid.
-#pragma unroll
-        for (int c = 0; c < channels; ++c)
-          outPix[c] = static_cast<T>(0);
-      } else {
-        // Copy the whole pixel (RGBA) from the chosen contributor.
-#pragma unroll
-        for (int c = 0; c < channels; ++c)
-          outPix[c] = (*src)[c];
-      }
+      // Copy the whole pixel (RGBA) from the chosen contributor, or zero if all are invalid.
+      outPix = srcHigh ? laplacian(srcHigh, srcLow) : zero_pixel();
       store_pixel<T, CHANNELS>(blendImage + idx, outPix);
       return;
     }
-    // If sum == 0, all three were skipped; leave m1=m2=m3=0 → contribution is zero.
-    // printf("d=%p, x=%d, y=%d, b=%d, m1=%f, m2=%f, m3=%f\n", blended, (int)x, (int)y, (int)b, (float)m1, (float)m2,
-    // (float)m3);
-    // float summation = m1 + m2 + m3;
-    // if (std::abs(1.0f - summation) > 0.01f && summation > 0.01f) {
-    // if (y == height * 2 / 3) {
-    //   printf(
-    //       "d=%p, x=%d, y=%d, b=%d, m1=%f, m2=%f, m3=%f\n",
-    //       blended,
-    //       (int)x,
-    //       (int)y,
-    //       (int)b,
-    //       (float)m1,
-    //       (float)m2,
-    //       (float)m3);
-    // }
   }
 
-  // We only blend up to min(4,channels). In practice, for channels==4: blend_channels=4.
-  constexpr int blend_channels = channels < 3 ? channels : 3;
+  const Pixel<T, CHANNELS> q1 = (m1 != static_cast<F_T>(0)) ? laplacian(high1, gaussLow1) : zero_pixel();
+  const Pixel<T, CHANNELS> q2 = (m2 != static_cast<F_T>(0)) ? laplacian(high2, gaussLow2) : zero_pixel();
+  const Pixel<T, CHANNELS> q3 = (m3 != static_cast<F_T>(0)) ? laplacian(high3, gaussLow3) : zero_pixel();
 
-  // Perform weighted sum over (up to) 4 channels; color channels (0..2) use m1/m2/m3.
+  // Color channels (0..2) use m1/m2/m3; alpha is handled separately below.
+  constexpr int blend_channels = channels < 3 ? channels : 3;
 #pragma unroll
   for (int c = 0; c < blend_channels; c++) {
-    F_T v1 = static_cast<F_T>(q1[c]);
-    F_T v2 = static_cast<F_T>(q2[c]);
-    F_T v3 = static_cast<F_T>(q3[c]);
-
-    // if (v1 < 0 || v1 > 255) {
-    //   printf("v1=%f at w=%d, h=%d\n", (float)v1, (int)width, (int)height);
-    // }
-
-    // assert(v1 >= 0 && v1 <= 255);
-    // assert(v2 >= 0 && v2 <= 255);
-    // assert(v3 >= 0 && v3 <= 255);
-
-    // v1 = clamp(F_T(0), v1, F_T(255));
-    // v2 = clamp(F_T(0), v2, F_T(255));
-    // v3 = clamp(F_T(0), v3, F_T(255));
-
-    // v1 = 0;
-    // v2 = 0;
-    // v3 = 0;
-
-    F_T blendedVal = m1 * v1 + m2 * v2 + m3 * v3;
-    // printf("pos=%d, pix1=%f, pix2=%f, pix3=%f -> blended=%f\n", (int)idx + c, (float)v1, (float)v2, (float)v3,
-    // (float)blendedVal);
-    // blendedVal = clamp(F_T(0), blendedVal, F_T(255));
-    // if (v < 0)
-    //   printf("v=%f", (float)v);
-    // else if (v > 255) v = 255;
-    outPix[c] = static_cast<T>(blendedVal);
+    const F_T v1 = static_cast<F_T>(q1[c]);
+    const F_T v2 = static_cast<F_T>(q2[c]);
+    const F_T v3 = static_cast<F_T>(q3[c]);
+    outPix[c] = static_cast<T>(m1 * v1 + m2 * v2 + m3 * v3);
   }
 
   if constexpr (channels == 4) {
     // Alpha is max pooled over contributing (non-zero weight) pixels.
-    const T alpha1 = q1[3];
-    const T alpha2 = q2[3];
-    const T alpha3 = q3[3];
     T alpha_out = static_cast<T>(0);
-    if (m1 > static_cast<F_T>(0) && static_cast<F_T>(alpha1) > static_cast<F_T>(alpha_out))
-      alpha_out = alpha1;
-    if (m2 > static_cast<F_T>(0) && static_cast<F_T>(alpha2) > static_cast<F_T>(alpha_out))
-      alpha_out = alpha2;
-    if (m3 > static_cast<F_T>(0) && static_cast<F_T>(alpha3) > static_cast<F_T>(alpha_out))
-      alpha_out = alpha3;
+    if (m1 > static_cast<F_T>(0) && static_cast<F_T>(q1[3]) > static_cast<F_T>(alpha_out))
+      alpha_out = q1[3];
+    if (m2 > static_cast<F_T>(0) && static_cast<F_T>(q2[3]) > static_cast<F_T>(alpha_out))
+      alpha_out = q2[3];
+    if (m3 > static_cast<F_T>(0) && static_cast<F_T>(q3[3]) > static_cast<F_T>(alpha_out))
+      alpha_out = q3[3];
     outPix[3] = alpha_out;
   }
   store_pixel<T, CHANNELS>(blendImage + idx, outPix);

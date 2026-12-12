@@ -265,23 +265,23 @@ __global__ void BatchedBlendKernelN(
 
   // Alpha-aware weight renormalization: if an input pixel has alpha==0, ignore it.
   // This prevents darkening from blending in zero-valued pixels outside a remapped region.
-  // Only the alpha component is needed here; the colour components are read below by the single
-  // whole-pixel load per contributor, which hits the same cache line.
+  //
+  // Only contributors the mask already gave a non-zero weight are read here. A contributor the
+  // mask zeroed adds nothing to sumW2 whatever its alpha is, and reading its alpha would touch
+  // its cache line - the whole point of skipping it below. The max-alpha scan over *every*
+  // contributor, which the fallback needs and which the mask weight does not gate, moves into
+  // the fallback branch where it is the only thing that runs.
   if constexpr (CHANNELS == 4) {
     F_T sumW2 = 0;
-    T max_alpha = T(0);
-    int max_alpha_index = -1;
 #pragma unroll
     for (int i = 0; i < N_IMAGES; ++i) {
-      const T a = laplacians[i][base + 3];
-      if (a > max_alpha) {
-        max_alpha = a;
-        max_alpha_index = i;
-      }
-      if (static_cast<F_T>(a) == F_T(0)) {
+      if (w[i] == F_T(0))
+        continue;
+      if (static_cast<F_T>(laplacians[i][base + 3]) == F_T(0)) {
         w[i] = F_T(0);
+      } else {
+        sumW2 += w[i];
       }
-      sumW2 += w[i];
     }
     if (sumW2 > F_T(0)) {
 #pragma unroll
@@ -291,6 +291,16 @@ __global__ void BatchedBlendKernelN(
     } else {
       // Mask selected only transparent pixels; fall back to the valid contributor with the highest alpha.
       // This matches the alpha validity semantics used by the 2- and 3-image blend paths.
+      T max_alpha = T(0);
+      int max_alpha_index = -1;
+#pragma unroll
+      for (int i = 0; i < N_IMAGES; ++i) {
+        const T a = laplacians[i][base + 3];
+        if (a > max_alpha) {
+          max_alpha = a;
+          max_alpha_index = i;
+        }
+      }
       Pixel<T, CHANNELS> fallback;
       if (max_alpha_index >= 0 && max_alpha != T(0)) {
         fallback = load_pixel<T, CHANNELS>(laplacians[max_alpha_index] + base);
@@ -466,22 +476,21 @@ __global__ void FusedBatchedLaplacianBlendKernelN(
   };
 
   // Alpha-aware weight renormalization. The Laplacian copies alpha straight through
-  // (lap[3] == H[3]), so the pre-pass needs only the high-level alpha, not a full Laplacian.
+  // (lap[3] == H[3]), so this needs only the high-level alpha, not a full Laplacian - and only
+  // for contributors the mask gave a non-zero weight, since a zeroed one adds nothing to sumW2
+  // whatever its alpha is. The max-alpha scan over every contributor, which only the fallback
+  // needs, lives in the fallback branch.
   if constexpr (CHANNELS == 4) {
     F_T sumW2 = 0;
-    T max_alpha = T(0);
-    int max_alpha_index = -1;
 #pragma unroll
     for (int i = 0; i < N_IMAGES; ++i) {
-      const T a = gaussHigh[i][baseH + 3];
-      if (a > max_alpha) {
-        max_alpha = a;
-        max_alpha_index = i;
-      }
-      if (static_cast<F_T>(a) == F_T(0)) {
+      if (w[i] == F_T(0))
+        continue;
+      if (static_cast<F_T>(gaussHigh[i][baseH + 3]) == F_T(0)) {
         w[i] = F_T(0);
+      } else {
+        sumW2 += w[i];
       }
-      sumW2 += w[i];
     }
     if (sumW2 > F_T(0)) {
 #pragma unroll
@@ -489,6 +498,16 @@ __global__ void FusedBatchedLaplacianBlendKernelN(
         w[i] /= sumW2;
       }
     } else {
+      T max_alpha = T(0);
+      int max_alpha_index = -1;
+#pragma unroll
+      for (int i = 0; i < N_IMAGES; ++i) {
+        const T a = gaussHigh[i][baseH + 3];
+        if (a > max_alpha) {
+          max_alpha = a;
+          max_alpha_index = i;
+        }
+      }
       // Cold path: the mask selected only transparent pixels. Recompute just the winning
       // contributor's Laplacian rather than keeping all N live for a branch almost never taken.
       Pixel<T, CHANNELS> fallback;

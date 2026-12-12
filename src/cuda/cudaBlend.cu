@@ -677,11 +677,26 @@ __global__ void FusedBatchedLaplacianBlendKernel(
   const int highImageSize = highWidth * highHeight * channels;
   const int lowImageSize = lowWidth * lowHeight * channels;
   const int idx = (y * highWidth + x) * channels;
+  const T* high1 = gaussHigh1 + b * highImageSize;
+  const T* high2 = gaussHigh2 + b * highImageSize;
 
-  const Pixel<T, CHANNELS> p1 = compute_laplacian_pixel<T, F_T, CHANNELS>(
-      gaussHigh1 + b * highImageSize, highWidth, gaussLow1 + b * lowImageSize, lowWidth, lowHeight, x, y);
-  const Pixel<T, CHANNELS> p2 = compute_laplacian_pixel<T, F_T, CHANNELS>(
-      gaussHigh2 + b * highImageSize, highWidth, gaussLow2 + b * lowImageSize, lowWidth, lowHeight, x, y);
+  // Each image's Laplacian pixel on demand. Only the ones the blend actually weights are built,
+  // which saves the four low-resolution taps and the bilinear upsample for the other.
+  auto laplacian1 = [&]() {
+    return compute_laplacian_pixel<T, F_T, CHANNELS>(
+        high1, highWidth, gaussLow1 + b * lowImageSize, lowWidth, lowHeight, x, y);
+  };
+  auto laplacian2 = [&]() {
+    return compute_laplacian_pixel<T, F_T, CHANNELS>(
+        high2, highWidth, gaussLow2 + b * lowImageSize, lowWidth, lowHeight, x, y);
+  };
+  auto zero_pixel = []() {
+    Pixel<T, CHANNELS> z;
+#pragma unroll
+    for (int c = 0; c < CHANNELS; c++)
+      z[c] = T(0);
+    return z;
+  };
 
   constexpr const F_T F_ONE = static_cast<F_T>(1.0);
   const F_T m = static_cast<F_T>(mask[y * highWidth + x]);
@@ -690,19 +705,25 @@ __global__ void FusedBatchedLaplacianBlendKernel(
 
   Pixel<T, CHANNELS> out;
   if constexpr (channels == 4) {
-    const T alpha1 = p1[3];
-    const T alpha2 = p2[3];
+    // The Laplacian copies alpha straight through, so the validity test reads the Gaussian alpha
+    // and does not need the Laplacian built first.
+    const T alpha1 = high1[idx + 3];
+    const T alpha2 = high2[idx + 3];
     if (is_zero(alpha1)) {
+      const Pixel<T, CHANNELS> p2 = laplacian2();
 #pragma unroll
       for (int c = 0; c < channels; c++) {
         out[c] = static_cast<T>(static_cast<F_T>(p2[c]));
       }
     } else if (is_zero(alpha2)) {
+      const Pixel<T, CHANNELS> p1 = laplacian1();
 #pragma unroll
       for (int c = 0; c < channels; c++) {
         out[c] = static_cast<T>(static_cast<F_T>(p1[c]));
       }
     } else {
+      const Pixel<T, CHANNELS> p1 = (m != F_T(0)) ? laplacian1() : zero_pixel();
+      const Pixel<T, CHANNELS> p2 = (mm1 != F_T(0)) ? laplacian2() : zero_pixel();
 #pragma unroll
       for (int c = 0; c < max_channel; c++) {
         out[c] = static_cast<T>(m * static_cast<F_T>(p1[c]) + mm1 * static_cast<F_T>(p2[c]));
@@ -711,6 +732,8 @@ __global__ void FusedBatchedLaplacianBlendKernel(
       out[3] = alpha2;
     }
   } else {
+    const Pixel<T, CHANNELS> p1 = (m != F_T(0)) ? laplacian1() : zero_pixel();
+    const Pixel<T, CHANNELS> p2 = (mm1 != F_T(0)) ? laplacian2() : zero_pixel();
 #pragma unroll
     for (int c = 0; c < max_channel; c++) {
       out[c] = static_cast<T>(m * static_cast<F_T>(p1[c]) + mm1 * static_cast<F_T>(p2[c]));
