@@ -372,7 +372,7 @@ cudaError_t batched_remap_kernel_ex(
     T_in deflt,
     int batchSize,
     cudaStream_t stream) {
-  dim3 blockDim(16, 16, 1);
+  dim3 blockDim(32, 8, 1);
   dim3 gridDim((destW + blockDim.x - 1) / blockDim.x, (destH + blockDim.y - 1) / blockDim.y, batchSize);
   BatchedRemapKernelEx<T_in, T_out>
       <<<gridDim, blockDim, 0, stream>>>(d_src, srcW, srcH, d_dest, destW, destH, d_mapX, d_mapY, deflt, batchSize);
@@ -397,7 +397,7 @@ cudaError_t batched_remap_kernel_ex_offset(
     int offsetY,
     bool no_unmapped_write,
     cudaStream_t stream) {
-  dim3 blockDim(16, 16, 1);
+  dim3 blockDim(32, 8, 1);
   dim3 gridDim((remapW + blockDim.x - 1) / blockDim.x, (remapH + blockDim.y - 1) / blockDim.y, batchSize);
   BatchedRemapKernelExOffset<T_in, T_out><<<gridDim, blockDim, 0, stream>>>(
       src, dest, d_mapX, d_mapY, deflt, batchSize, remapW, remapH, offsetX, offsetY, no_unmapped_write);
@@ -429,7 +429,7 @@ cudaError_t batched_remap_kernel_ex_offset_roi(
   if (roiX + roiW > remapW || roiY + roiH > remapH)
     return cudaErrorInvalidValue;
 
-  dim3 blockDim(16, 16, 1);
+  dim3 blockDim(32, 8, 1);
   dim3 gridDim((roiW + blockDim.x - 1) / blockDim.x, (roiH + blockDim.y - 1) / blockDim.y, batchSize);
   BatchedRemapKernelExOffsetROI<T_in, T_out><<<gridDim, blockDim, 0, stream>>>(
       src,
@@ -468,7 +468,7 @@ cudaError_t batched_remap_kernel_ex_offset_with_dest_map(
     int offsetX,
     int offsetY,
     cudaStream_t stream) {
-  dim3 blockDim(16, 16, 1);
+  dim3 blockDim(32, 8, 1);
   dim3 gridDim((remapW + blockDim.x - 1) / blockDim.x, (remapH + blockDim.y - 1) / blockDim.y, batchSize);
   BatchedRemapKernelExOffsetWithDestMap<T_in, T_out><<<gridDim, blockDim, 0, stream>>>(
       src, dest, d_mapX, d_mapY, deflt, this_image_index, dest_image_map, batchSize, remapW, remapH, offsetX, offsetY);
@@ -484,7 +484,7 @@ cudaError_t batched_remap_hard_seam_kernel_2(
     CudaSurface<T_out> dest,
     int batchSize,
     cudaStream_t stream) {
-  dim3 blockDim(16, 16, 1);
+  dim3 blockDim(32, 8, 1);
   dim3 gridDim(
       (static_cast<int>(dest.width) + blockDim.x - 1) / blockDim.x,
       (static_cast<int>(dest.height) + blockDim.y - 1) / blockDim.y,
@@ -506,7 +506,7 @@ cudaError_t batched_remap_hard_seam_kernel_n(
     CudaSurface<T_out> dest,
     int batchSize,
     cudaStream_t stream) {
-  dim3 blockDim(16, 16, 1);
+  dim3 blockDim(32, 8, 1);
   dim3 gridDim(
       (static_cast<int>(dest.width) + blockDim.x - 1) / blockDim.x,
       (static_cast<int>(dest.height) + blockDim.y - 1) / blockDim.y,

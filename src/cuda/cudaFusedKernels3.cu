@@ -249,7 +249,7 @@ CudaStatus launchFusedRemapToFullKernel3(
     int output_origin_y,
     const CanvasManager3& canvas_manager,
     cudaStream_t stream) {
-  dim3 block(16, 16);
+  dim3 block(32, 8);
   dim3 grid(
       (cudaFull0.width() + block.x - 1) / block.x,
       (cudaFull0.height() + block.y - 1) / block.y,
@@ -303,7 +303,7 @@ CudaStatus launchFusedRemapHardSeam3(
     CudaMat<T_output>& canvas,
     const CanvasManager3& canvas_manager,
     cudaStream_t stream) {
-  dim3 block(16, 16);
+  dim3 block(32, 8);
   dim3 grid(
       (canvas.width() + block.x - 1) / block.x, (canvas.height() + block.y - 1) / block.y, inputImage0.batch_size());
 
