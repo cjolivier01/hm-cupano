@@ -504,6 +504,14 @@ cudaError_t cudaBatchedLaplacianBlendOptimized3(
   // any repeat call that passes the same pointers, this assigns the values that were already
   // there. (The reference blender, cudaBatchedLaplacianBlendWithContext3(), takes the other
   // route and asserts the pointers have not changed.)
+  //
+  // That split leaves the reverse order unfixed: once this has rebound level 0, a later
+  // reference call on the same context builds from these images rather than its own, because it
+  // never re-reads its arguments. With asserts on it aborts there, which is how a test build
+  // sees it. Closing that properly means giving the reference blenders the same rebind, which
+  // also means moving their mask-pyramid cache check ahead of it the way
+  // cudaBatchedLaplacianBlendWithContextN() does - a change to the two hot paths, not worth
+  // folding into this one.
   context.d_maskPyr[0] = const_cast<T*>(d_mask);
   context.d_gauss1[0] = const_cast<T*>(d_image1);
   context.d_gauss2[0] = const_cast<T*>(d_image2);
