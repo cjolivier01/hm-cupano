@@ -896,3 +896,56 @@ TEST(CudaPanoNHardSeamTest, UnmappedSamplesComeOutBlackWithoutACanvasClear) {
   }
   EXPECT_NE(out.at<cv::Vec4f>(hole.y, hole.x + hole.width + 1), cv::Vec4f(0.0f, 0.0f, 0.0f, 0.0f));
 }
+
+// A compact workspace aliases the blend output onto cudaFull[0], so its per-frame clear cannot be
+// hoisted to the first frame the way a standard workspace hoists it: on the next frame everything
+// outside camera 0's remap footprint would arrive holding the last frame's panorama instead of
+// zero. Nothing else here notices, because every other fixture keeps each label region well inside
+// its owner's footprint and no pyramid level reaches past it. Put label 0's edge one pixel inside
+// camera 0's, feed the same frame repeatedly, and require every frame to match a standard
+// workspace, which does not alias and so is right to hoist.
+TEST(CudaPanoNCompactTest, ScratchIsClearedEveryFrame) {
+  constexpr int w = 97, h = 35, n = 4, stride = 24, levels = 4;
+  constexpr int canvas_width = w + stride * (n - 1);
+  // Camera i covers [i * stride, i * stride + w). Every label region sits inside its owner's, and
+  // label 0 ends at camera 0's last column, so the Gaussian pyramid reaches across the edge.
+  const std::array<int, n> label_end = {w - 1, 121, 145, canvas_width};
+  cv::Mat seam(h, canvas_width, CV_8U, cv::Scalar(0));
+  for (int i = 0, x0 = 0; i < n; x0 = label_end[i], ++i) {
+    ASSERT_GE(x0, i * stride);
+    ASSERT_LE(label_end[i], i * stride + w);
+    seam.colRange(x0, label_end[i]).setTo(i);
+  }
+  const auto masks =
+      make_masks({{w, h}, {w, h}, {w, h}, {w, h}}, {{0, 0}, {stride, 0}, {2 * stride, 0}, {3 * stride, 0}}, seam);
+
+  hm::pano::cuda::CudaStitchPanoN<float4, float4> reference(1, levels, masks, false, true, 0, false);
+  hm::pano::cuda::CudaStitchPanoN<float4, float4> compact(1, levels, masks, false, true, 0, true);
+  ASSERT_TRUE(reference.status().ok()) << reference.status().message();
+  ASSERT_TRUE(compact.status().ok()) << compact.status().message();
+
+  std::vector<cv::Mat> imgs;
+  for (int i = 0; i < n; ++i)
+    imgs.push_back(make_pattern_image_f4(w, h, i));
+  auto up = upload_inputs(imgs);
+
+  cv::Mat expected;
+  for (int frame = 0; frame < 3; ++frame) {
+    SCOPED_TRACE("frame " + std::to_string(frame));
+    auto reference_out = reference.process(up.ptrs, /*stream=*/0, nullptr);
+    ASSERT_TRUE(reference_out.ok()) << reference_out.status().message();
+    auto compact_out = compact.process(up.ptrs, /*stream=*/0, nullptr);
+    ASSERT_TRUE(compact_out.ok()) << compact_out.status().message();
+    CUDA_CHECK(cudaDeviceSynchronize());
+    // Download before the next call: a compact result is a view onto scratch that call reuses.
+    const cv::Mat a = reference_out.ConsumeValueOrDie()->download();
+    const cv::Mat b = compact_out.ConsumeValueOrDie()->download();
+    expect_bytes_equal(a, b, canvas_width, h, "compact vs standard");
+    // And the standard workspace is itself frame-independent, so one expectation covers both.
+    if (frame == 0) {
+      expected = a.clone();
+    } else {
+      expect_bytes_equal(expected, a, canvas_width, h, "standard workspace across frames");
+    }
+  }
+}

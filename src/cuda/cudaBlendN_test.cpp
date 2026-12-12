@@ -340,18 +340,70 @@ TEST(CudaBlendNTest, MaskCachePreservesDynamicMaskCompatibility) {
 
 namespace {
 
+// Leaving alpha at 255 everywhere, which this fixture used to do, never reaches
+// BatchedBlendKernelN's fallback: that branch wants every contributor the mask gave weight to be
+// transparent. These two periods carve out the pixels that do reach it, and the mask below has to
+// agree with them, so both sides read the same rule.
+//
+// At a fallback pixel the mask is one-hot on a transparent contributor and its neighbour is the
+// only opaque image, so the fallback has to scan past the mask to find it. At an all-transparent
+// pixel there is nothing to find and the fallback owes black. Everything else gets a per-image
+// pattern that leaves a mix.
+constexpr size_t kFallbackPeriod = 17;
+constexpr size_t kAllTransparentPeriod = 13;
+
+bool is_fallback_pixel(size_t pixel) {
+  return pixel % kFallbackPeriod == 0;
+}
+
+int fallback_owner(size_t pixel, int n_images) {
+  return static_cast<int>(pixel % static_cast<size_t>(n_images));
+}
+
+float alpha_for(size_t pixel, int image_index, int n_images) {
+  if (image_index < 0)
+    return 255.0f;
+  if (is_fallback_pixel(pixel))
+    return image_index == (fallback_owner(pixel, n_images) + 1) % n_images ? 255.0f : 0.0f;
+  if (pixel % kAllTransparentPeriod == 0)
+    return 0.0f;
+  return (pixel + static_cast<size_t>(image_index) * 5) % 4 == 0 ? 0.0f : 255.0f;
+}
+
 // Deterministic, per-slice-distinct test content. The slice index has to change the pixels or a
-// kernel that ignored it would still produce the right answer.
-std::vector<float> make_batch_slice(int w, int h, int channels, int seed) {
+// kernel that ignored it would still produce the right answer. Pass image_index < 0 to keep every
+// pixel opaque.
+std::vector<float> make_batch_slice(int w, int h, int channels, int seed, int image_index = -1, int n_images = 1) {
   std::vector<float> v(static_cast<size_t>(w) * h * channels);
   for (size_t i = 0; i < v.size(); ++i) {
     const int c = static_cast<int>(i % channels);
-    v[i] = (channels == 4 && c == 3) ? 255.0f : static_cast<float>((i * 37 + seed * 101) % 251);
+    if (channels == 4 && c == 3) {
+      v[i] = alpha_for(i / channels, image_index, n_images);
+    } else {
+      v[i] = static_cast<float>((i * 37 + seed * 101) % 251);
+    }
   }
   return v;
 }
 
-template <int N, int C>
+float widen(float v) {
+  return v;
+}
+float widen(__half v) {
+  return __half2float(v);
+}
+
+template <typename T>
+std::vector<T> narrow(const std::vector<float>& values) {
+  std::vector<T> out(values.size());
+  for (size_t i = 0; i < values.size(); ++i)
+    out[i] = static_cast<T>(values[i]);
+  return out;
+}
+
+// Returns the blend widened back to float. The conversion is exact in that direction, so the
+// comparison stays bit for bit whatever T is.
+template <typename T, int N, int C>
 std::vector<float> run_blend_n(
     const std::vector<std::vector<float>>& imgs,
     const std::vector<float>& mask,
@@ -361,33 +413,37 @@ std::vector<float> run_blend_n(
     int batch,
     bool reuse_inputs) {
   const size_t pixels = static_cast<size_t>(w) * h * C * batch;
-  std::vector<float*> owned(N, nullptr);
-  std::vector<const float*> d_imgs(N, nullptr);
+  std::vector<T*> owned(N, nullptr);
+  std::vector<const T*> d_imgs(N, nullptr);
   for (int i = 0; i < N; ++i) {
-    EXPECT_EQ(cudaMalloc(&owned[i], imgs[i].size() * sizeof(float)), cudaSuccess);
-    EXPECT_EQ(
-        cudaMemcpy(owned[i], imgs[i].data(), imgs[i].size() * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+    const std::vector<T> host = narrow<T>(imgs[i]);
+    EXPECT_EQ(cudaMalloc(&owned[i], host.size() * sizeof(T)), cudaSuccess);
+    EXPECT_EQ(cudaMemcpy(owned[i], host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice), cudaSuccess);
     d_imgs[i] = owned[i];
   }
-  float *dm = nullptr, *dout = nullptr;
-  EXPECT_EQ(cudaMalloc(&dm, mask.size() * sizeof(float)), cudaSuccess);
-  EXPECT_EQ(cudaMalloc(&dout, pixels * sizeof(float)), cudaSuccess);
-  EXPECT_EQ(cudaMemcpy(dm, mask.data(), mask.size() * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
-  EXPECT_EQ(cudaMemset(dout, 0, pixels * sizeof(float)), cudaSuccess);
+  const std::vector<T> host_mask = narrow<T>(mask);
+  T *dm = nullptr, *dout = nullptr;
+  EXPECT_EQ(cudaMalloc(&dm, host_mask.size() * sizeof(T)), cudaSuccess);
+  EXPECT_EQ(cudaMalloc(&dout, pixels * sizeof(T)), cudaSuccess);
+  EXPECT_EQ(cudaMemcpy(dm, host_mask.data(), host_mask.size() * sizeof(T), cudaMemcpyHostToDevice), cudaSuccess);
+  EXPECT_EQ(cudaMemset(dout, 0, pixels * sizeof(T)), cudaSuccess);
 
   {
-    CudaBatchLaplacianBlendContextN<float, N> ctx(w, h, levels, batch, reuse_inputs);
-    EXPECT_EQ((cudaBatchedLaplacianBlendWithContextN<float, float, N, C>(d_imgs, dm, dout, ctx, 0)), cudaSuccess);
+    CudaBatchLaplacianBlendContextN<T, N> ctx(w, h, levels, batch, reuse_inputs);
+    EXPECT_EQ((cudaBatchedLaplacianBlendWithContextN<T, float, N, C>(d_imgs, dm, dout, ctx, 0)), cudaSuccess);
     EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
   }
 
-  std::vector<float> out(pixels);
-  EXPECT_EQ(cudaMemcpy(out.data(), dout, pixels * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+  std::vector<T> raw(pixels);
+  EXPECT_EQ(cudaMemcpy(raw.data(), dout, pixels * sizeof(T), cudaMemcpyDeviceToHost), cudaSuccess);
   for (int i = 0; i < N; ++i) {
     cudaFree(owned[i]);
   }
   cudaFree(dm);
   cudaFree(dout);
+  std::vector<float> out(pixels);
+  for (size_t i = 0; i < pixels; ++i)
+    out[i] = widen(raw[i]);
   return out;
 }
 
@@ -398,11 +454,10 @@ std::vector<float> run_blend_n(
 // would have got on its own - bit for bit, since the arithmetic is identical either way.
 namespace {
 
-template <int N, int C>
+template <typename T, int N, int C>
 void check_slices_are_independent() {
   constexpr int w = 20;
   constexpr int h = 14;
-  constexpr int levels = 3;
 
   // Weights vary along both axes and differ between images, so swapping two images, or reading a
   // pixel from the wrong row, changes the answer. Period 7 is coprime with w = 20, so no two rows
@@ -411,32 +466,41 @@ void check_slices_are_independent() {
   std::vector<float> mask(static_cast<size_t>(w) * h * N);
   for (int y = 0; y < h; ++y) {
     for (int x = 0; x < w; ++x) {
+      const size_t pixel = static_cast<size_t>(y) * w + x;
       for (int i = 0; i < N; ++i) {
-        mask[(static_cast<size_t>(y) * w + x) * N + i] = static_cast<float>((x * 3 + y + i) % 7) / 6.0f;
+        mask[pixel * N + i] = is_fallback_pixel(pixel) ? (i == fallback_owner(pixel, N) ? 1.0f : 0.0f)
+                                                       : static_cast<float>((x * 3 + y + i) % 7) / 6.0f;
       }
     }
   }
 
   std::vector<std::vector<float>> a, b, batched;
   for (int i = 0; i < N; ++i) {
-    a.push_back(make_batch_slice(w, h, C, i + 1));
-    b.push_back(make_batch_slice(w, h, C, i + 11));
+    a.push_back(make_batch_slice(w, h, C, i + 1, i, N));
+    b.push_back(make_batch_slice(w, h, C, i + 11, i, N));
     std::vector<float> both = a.back();
     both.insert(both.end(), b.back().begin(), b.back().end());
     batched.push_back(std::move(both));
   }
 
-  for (bool reuse_inputs : {false, true}) {
-    const std::vector<float> ref_a = run_blend_n<N, C>(a, mask, w, h, levels, 1, reuse_inputs);
-    const std::vector<float> ref_b = run_blend_n<N, C>(b, mask, w, h, levels, 1, reuse_inputs);
-    const std::vector<float> out = run_blend_n<N, C>(batched, mask, w, h, levels, 2, reuse_inputs);
+  // A single-level pyramid skips the Gaussian, Laplacian and reconstruction launches entirely and
+  // runs only the blend, so it indexes slices through a different set of kernels. It is also the
+  // only level at which the alpha pattern above survives intact, which is what puts the
+  // fallback arm of BatchedBlendKernelN in a batch of two.
+  for (int levels : {1, 3}) {
+    for (bool reuse_inputs : {false, true}) {
+      const std::vector<float> ref_a = run_blend_n<T, N, C>(a, mask, w, h, levels, 1, reuse_inputs);
+      const std::vector<float> ref_b = run_blend_n<T, N, C>(b, mask, w, h, levels, 1, reuse_inputs);
+      const std::vector<float> out = run_blend_n<T, N, C>(batched, mask, w, h, levels, 2, reuse_inputs);
 
-    SCOPED_TRACE(
-        "N=" + std::to_string(N) + " C=" + std::to_string(C) + " reuse_inputs=" + std::to_string(reuse_inputs));
-    ASSERT_EQ(out.size(), ref_a.size() + ref_b.size());
-    for (size_t i = 0; i < ref_a.size(); ++i) {
-      ASSERT_EQ(out[i], ref_a[i]) << "slice 0 element " << i;
-      ASSERT_EQ(out[ref_a.size() + i], ref_b[i]) << "slice 1 element " << i;
+      SCOPED_TRACE(
+          "N=" + std::to_string(N) + " C=" + std::to_string(C) + " levels=" + std::to_string(levels) +
+          " reuse_inputs=" + std::to_string(reuse_inputs));
+      ASSERT_EQ(out.size(), ref_a.size() + ref_b.size());
+      for (size_t i = 0; i < ref_a.size(); ++i) {
+        ASSERT_EQ(out[i], ref_a[i]) << "slice 0 element " << i;
+        ASSERT_EQ(out[ref_a.size() + i], ref_b[i]) << "slice 1 element " << i;
+      }
     }
   }
 }
@@ -444,7 +508,13 @@ void check_slices_are_independent() {
 } // namespace
 
 TEST(CudaBlendNBatchTest, SlicesAreIndependent) {
-  check_slices_are_independent<4, 4>();
-  check_slices_are_independent<4, 3>();
-  check_slices_are_independent<3, 4>();
+  check_slices_are_independent<float, 4, 4>();
+  check_slices_are_independent<float, 4, 3>();
+  check_slices_are_independent<float, 3, 4>();
+}
+
+TEST(CudaBlendNBatchTest, SlicesAreIndependentHalf) {
+  check_slices_are_independent<__half, 4, 4>();
+  check_slices_are_independent<__half, 4, 3>();
+  check_slices_are_independent<__half, 3, 4>();
 }

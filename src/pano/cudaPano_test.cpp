@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include <opencv2/core.hpp>
+#include <opencv2/imgcodecs.hpp>
 
 #include <chrono>
 #include <cstring>
@@ -845,4 +846,108 @@ TEST(CudaPanoHardSeamTest, UnmappedSamplesComeOutBlackWithoutACanvasClear) {
   }
   // And the rest of the canvas is real content, not the poison the canvas arrived with.
   EXPECT_NE(out.at<cv::Vec4f>(hole.y, hole.x + hole.width + 1), cv::Vec4f(0.0f, 0.0f, 0.0f, 0.0f));
+}
+
+namespace {
+
+cv::Mat read_dumped_level(const std::filesystem::path& dir, const std::string& label, int level, int expected_type) {
+  const std::filesystem::path path = dir / label / ("level_" + std::to_string(level) + "_batch_0.tiff");
+  EXPECT_TRUE(std::filesystem::exists(path)) << "missing " << path.string();
+  if (!std::filesystem::exists(path))
+    return {};
+  const cv::Mat image = cv::imread(path.string(), cv::IMREAD_UNCHANGED);
+  EXPECT_FALSE(image.empty()) << "unreadable " << path.string();
+  EXPECT_EQ(image.type(), expected_type) << path.string();
+  return image;
+}
+
+} // namespace
+
+// cudaMaterializeLaplacianPyramids() is the only writer of d_lap1/d_lap2 and of the finer d_blend
+// levels now that the per-frame path keeps those values in registers, and this dump is its only
+// caller. Its failure is silent: write_image_pyramid_level() returns OK on a null pointer, so a
+// materialize that did nothing still yields a dump directory and an ok() status - just with no
+// lap1/, no lap2/ and a single blend level. Nothing else here would notice. Read the dump back.
+TEST(CudaPanoDumpTest, MaterializedPyramidsAreWrittenAndConsistent) {
+  constexpr int kWidth = 128;
+  constexpr int kHeight = 64;
+  constexpr int kX2 = 64;
+  constexpr int kLevels = 3;
+  const int canvas_width = kWidth + kX2;
+
+  cv::Mat seam(kHeight, canvas_width, CV_8U, cv::Scalar(0));
+  seam.colRange(0, canvas_width / 2).setTo(1);
+  const ControlMasks masks = make_masks(kWidth, kHeight, kX2, seam);
+
+  hm::pano::cuda::CudaStitchPano<float4, float4> pano(
+      /*batch_size=*/1, /*num_levels=*/kLevels, masks, /*quiet=*/true, /*minimize_blend=*/false);
+  ASSERT_TRUE(pano.status().ok()) << pano.status().message();
+
+  auto left = upload<float4>(make_pattern_image_f4(kWidth, kHeight, 0));
+  auto right = upload<float4>(make_pattern_image_f4(kWidth, kHeight, 1));
+  auto out_or = pano.process(*left, *right, 0, make_stale_canvas<float4>(pano.canvas_width(), pano.canvas_height()));
+  ASSERT_TRUE(out_or.ok()) << out_or.status().message();
+  CUDA_CHECK(cudaDeviceSynchronize());
+
+  const auto dir = make_temp_dir("cuda_pano_materialize");
+  ASSERT_TRUE(pano.dump_soft_blend_pyramid(dir.string(), /*stream=*/0).ok());
+
+  int saturated_to_image1 = 0;
+  int saturated_to_image2 = 0;
+  for (int level = 0; level < kLevels; ++level) {
+    SCOPED_TRACE("level " + std::to_string(level));
+    const cv::Mat gauss1 = read_dumped_level(dir, "gauss1", level, CV_32FC4);
+    const cv::Mat gauss2 = read_dumped_level(dir, "gauss2", level, CV_32FC4);
+    const cv::Mat lap1 = read_dumped_level(dir, "lap1", level, CV_32FC4);
+    const cv::Mat lap2 = read_dumped_level(dir, "lap2", level, CV_32FC4);
+    const cv::Mat blend = read_dumped_level(dir, "blend", level, CV_32FC4);
+    ASSERT_FALSE(lap1.empty());
+    ASSERT_FALSE(lap2.empty());
+    ASSERT_FALSE(blend.empty());
+    ASSERT_EQ(lap1.size(), gauss1.size());
+
+    if (level == kLevels - 1) {
+      // The deepest level has no finer Gaussian above it, so its Laplacian is the Gaussian itself.
+      EXPECT_EQ(max_abs_diff(gauss1, lap1), 0.0f);
+      EXPECT_EQ(max_abs_diff(gauss2, lap2), 0.0f);
+      continue;
+    }
+    // Every other level went through the Laplacian kernel, which subtracts something nonzero from
+    // this pattern. A stray memcpy, or a buffer left as cudaMallocAsync returned it, would not
+    // produce a difference here and a matching blend below.
+    EXPECT_GT(max_abs_diff(gauss1, lap1), 0.0f);
+    EXPECT_GT(max_abs_diff(gauss2, lap2), 0.0f);
+
+    // Where a mask level is saturated the blend owes exactly one side's Laplacian, whatever the
+    // weighting does in between. Pixels where either alpha is zero take the kernel's skip branch
+    // instead, so leave those out rather than restate the rule here.
+    const cv::Mat mask =
+        cv::imread((dir / "mask" / ("level_" + std::to_string(level) + ".tiff")).string(), cv::IMREAD_UNCHANGED);
+    ASSERT_FALSE(mask.empty());
+    ASSERT_EQ(mask.type(), CV_32FC1);
+    ASSERT_EQ(mask.size(), lap1.size());
+    for (int y = 0; y < mask.rows; ++y) {
+      const float* mrow = mask.ptr<float>(y);
+      const cv::Vec4f* l1 = lap1.ptr<cv::Vec4f>(y);
+      const cv::Vec4f* l2 = lap2.ptr<cv::Vec4f>(y);
+      const cv::Vec4f* bl = blend.ptr<cv::Vec4f>(y);
+      for (int x = 0; x < mask.cols; ++x) {
+        if (l1[x][3] == 0.0f || l2[x][3] == 0.0f)
+          continue;
+        const cv::Vec4f& expected = mrow[x] == 1.0f ? l1[x] : l2[x];
+        if (mrow[x] != 1.0f && mrow[x] != 0.0f)
+          continue;
+        (mrow[x] == 1.0f ? saturated_to_image1 : saturated_to_image2)++;
+        for (int c = 0; c < 3; ++c) {
+          ASSERT_FLOAT_EQ(bl[x][c], expected[c]) << "(" << x << "," << y << ") ch " << c;
+        }
+      }
+    }
+  }
+  // The comparison above is only worth anything if it ran on both sides of the seam.
+  EXPECT_GT(saturated_to_image1, 0);
+  EXPECT_GT(saturated_to_image2, 0);
+
+  std::error_code ec;
+  std::filesystem::remove_all(dir, ec);
 }
