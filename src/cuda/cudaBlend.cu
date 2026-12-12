@@ -1499,6 +1499,13 @@ cudaError_t cudaMaterializeLaplacianPyramids(
   if (!context.initialized || context.reuseInputs)
     return cudaErrorInvalidValue;
 
+  // This allocates context-owned buffers and launches kernels on the caller's stream, so the
+  // context's completion event has to cover them: the destructor orders its frees on that event,
+  // and the caller is allowed to destroy its stream first. Every other entry point that touches
+  // the context does the same.
+  CUDA_CHECK(context.completion.initialize());
+  hm::gpu::CudaStreamFence::RecordOnExit record_completion(context.completion, stream);
+
   // The per-frame path writes none of these, so a standard workspace does not allocate them.
   // They belong to the context once made, and are freed with it.
   for (int level = 0; level < context.numLevels; level++) {
