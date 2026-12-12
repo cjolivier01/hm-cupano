@@ -43,9 +43,9 @@ struct StitchingContextN {
   bool scratch_needs_clear{true};
   // cudaFull[0] is the one buffer something else can write, end to end, and only in a compact
   // workspace: the blend, when its result goes to cudaBlendOut - which is cudaFull[0] there -
-  // rather than straight to the canvas, and the Laplacian blend in any case, which runs in place
-  // over image 0's pyramid. Set by a frame that did either, and then the next frame has to clear
-  // it. The other buffers are only read.
+  // rather than straight to the canvas, and a Laplacian blend of more than one level in any
+  // case, which runs in place over image 0's pyramid. Set by a frame that did either, and then
+  // the next frame has to clear it. The other buffers are only read.
   bool blend_wrote_scratch{false};
   // Cached raw pointers to cudaFull buffers for blending (length N).
   std::vector<const BaseScalar_t<T_compute>*> cudaFull_raw;

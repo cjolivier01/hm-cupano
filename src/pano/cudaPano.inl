@@ -404,8 +404,12 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
     if (blend_to_canvas)
       blend_out = canvas->data_raw();
   }
+  // A compact Laplacian blend also runs in place over cudaFull1 and its pyramid, wherever its
+  // result goes. With one level there is no pyramid: the blend reads cudaFull1 and writes the
+  // output, and that is all.
   stitch_context.blend_wrote_scratch = (!convert_to_canvas && blend_out == blended.data_raw()) ||
-      (stitch_context.compact_workspace && stitch_context.blend().mode == BlendMode::kLaplacian);
+      (stitch_context.compact_workspace && stitch_context.blend().mode == BlendMode::kLaplacian &&
+       stitch_context.blend().num_levels > 1);
   if (stitch_context.blend().mode == BlendMode::kAlpha) {
     if (convert_to_canvas) {
       if constexpr (kBlendConvertsTo<T_pipeline, T_compute>) {

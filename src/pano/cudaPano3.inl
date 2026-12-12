@@ -49,8 +49,12 @@ CudaStatusOr<bool> blend_soft(
     if (blend_to_canvas)
       blend_out = canvas.data_raw();
   }
+  // A compact Laplacian blend also runs in place over cudaFull0 and its pyramid, wherever its
+  // result goes. With one level there is no pyramid: the blend reads cudaFull0 and writes the
+  // output, and that is all.
   stitch_context.blend_wrote_scratch = (!convert_to_canvas && blend_out == blended.data_raw()) ||
-      (stitch_context.compact_workspace && stitch_context.blend().mode == BlendMode::kLaplacian);
+      (stitch_context.compact_workspace && stitch_context.blend().mode == BlendMode::kLaplacian &&
+       stitch_context.blend().num_levels > 1);
   // A borrowed canvas is a view of cudaFull0's memory, which the blend has just written. It is
   // returned as it is: there is nothing to copy. The view has the canvas's shape and cudaFull0
   // the seam image's, which nothing holds to the canvas's size. With a seam image of another
