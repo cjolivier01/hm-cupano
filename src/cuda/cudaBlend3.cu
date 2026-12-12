@@ -547,45 +547,32 @@ __global__ void BatchedBlendKernel3(
 // `blended` is not __restrict__: in compact mode it aliases gaussHigh1. All three Laplacians are
 // computed before anything is written, which is what makes the aliasing safe - the same property
 // BatchedBlendKernel3 already relied on.
+//
+// One blended Laplacian pixel. Factored out so the fused Laplacian+blend+reconstruct kernel below
+// consumes the identical value from the identical expression. All pointers are already advanced to
+// this thread's batch slice.
 template <typename T, typename F_T, int CHANNELS>
-__global__ void FusedBatchedLaplacianBlendKernel3(
-    const T* gaussHigh1,
-    const T* __restrict__ gaussLow1,
-    const T* gaussHigh2,
-    const T* __restrict__ gaussLow2,
-    const T* gaussHigh3,
-    const T* __restrict__ gaussLow3,
-    const T* __restrict__ mask, // [H×W×3], single (non-batched) mask
-    T* blended, // output [batch × H × W × channels]
+__device__ __forceinline__ Pixel<T, CHANNELS> blend_laplacian_pixel3(
+    const T* high1,
+    const T* low1,
+    const T* high2,
+    const T* low2,
+    const T* high3,
+    const T* low3,
+    const T* mask, // [H×W×3], single (non-batched) mask
     int width,
-    int height,
     int lowWidth,
     int lowHeight,
-    int batchSize) {
+    int x,
+    int y) {
   constexpr int channels = CHANNELS;
-  int b = blockIdx.z;
-  if (b >= batchSize)
-    return;
-
-  int x = blockIdx.x * blockDim.x + threadIdx.x;
-  int y = blockIdx.y * blockDim.y + threadIdx.y;
-  if (x >= width || y >= height)
-    return;
-
-  const int imageSize = width * height * channels;
-  const int lowImageSize = lowWidth * lowHeight * channels;
   const int idx = (y * width + x) * channels;
   const T* maskImage = mask + (y * width + x) * 3; // 3 weights per pixel
-  T* blendImage = blended + b * imageSize;
-
-  const T* high1 = gaussHigh1 + b * imageSize;
-  const T* high2 = gaussHigh2 + b * imageSize;
-  const T* high3 = gaussHigh3 + b * imageSize;
 
   // One image's Laplacian pixel on demand. Only the images the blend actually weights are built,
   // which saves four low-resolution taps and a bilinear upsample per skipped image.
   auto laplacian = [&](const T* high, const T* low) {
-    return compute_laplacian_pixel<T, F_T, CHANNELS>(high, width, low + b * lowImageSize, lowWidth, lowHeight, x, y);
+    return compute_laplacian_pixel<T, F_T, CHANNELS>(high, width, low, lowWidth, lowHeight, x, y);
   };
   auto zero_pixel = []() {
     Pixel<T, CHANNELS> z;
@@ -632,28 +619,26 @@ __global__ void FusedBatchedLaplacianBlendKernel3(
       if (high1[idx + 3] > amax) {
         amax = high1[idx + 3];
         srcHigh = high1;
-        srcLow = gaussLow1;
+        srcLow = low1;
       }
       if (high2[idx + 3] > amax) {
         amax = high2[idx + 3];
         srcHigh = high2;
-        srcLow = gaussLow2;
+        srcLow = low2;
       }
       if (high3[idx + 3] > amax) {
         amax = high3[idx + 3];
         srcHigh = high3;
-        srcLow = gaussLow3;
+        srcLow = low3;
       }
       // Copy the whole pixel (RGBA) from the chosen contributor, or zero if all are invalid.
-      outPix = srcHigh ? laplacian(srcHigh, srcLow) : zero_pixel();
-      store_pixel<T, CHANNELS>(blendImage + idx, outPix);
-      return;
+      return srcHigh ? laplacian(srcHigh, srcLow) : zero_pixel();
     }
   }
 
-  const Pixel<T, CHANNELS> q1 = (m1 != static_cast<F_T>(0)) ? laplacian(high1, gaussLow1) : zero_pixel();
-  const Pixel<T, CHANNELS> q2 = (m2 != static_cast<F_T>(0)) ? laplacian(high2, gaussLow2) : zero_pixel();
-  const Pixel<T, CHANNELS> q3 = (m3 != static_cast<F_T>(0)) ? laplacian(high3, gaussLow3) : zero_pixel();
+  const Pixel<T, CHANNELS> q1 = (m1 != static_cast<F_T>(0)) ? laplacian(high1, low1) : zero_pixel();
+  const Pixel<T, CHANNELS> q2 = (m2 != static_cast<F_T>(0)) ? laplacian(high2, low2) : zero_pixel();
+  const Pixel<T, CHANNELS> q3 = (m3 != static_cast<F_T>(0)) ? laplacian(high3, low3) : zero_pixel();
 
   // Color channels (0..2) use m1/m2/m3; alpha is handled separately below.
   constexpr int blend_channels = channels < 3 ? channels : 3;
@@ -676,48 +661,68 @@ __global__ void FusedBatchedLaplacianBlendKernel3(
       alpha_out = q3[3];
     outPix[3] = alpha_out;
   }
-  store_pixel<T, CHANNELS>(blendImage + idx, outPix);
+  return outPix;
 }
 
-// -----------------------------------------------------------------------------
-// Batched reconstruction kernel (same as two-image version).
-// Reconstructs the high-res image from a lower-res blended pyramid and adds the Laplacian.
 template <typename T, typename F_T, int CHANNELS>
-__global__
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
-// SM 12.0 has 1536 resident threads per SM. Keep the 128-thread
-// reconstruction blocks within the register budget for all 12 blocks.
-__launch_bounds__(128, 12)
-#endif
-void BatchedReconstructKernel(
-    const T* __restrict__ lowerRes,
+__global__ void FusedBatchedLaplacianBlendKernel3(
+    const T* gaussHigh1,
+    const T* __restrict__ gaussLow1,
+    const T* gaussHigh2,
+    const T* __restrict__ gaussLow2,
+    const T* gaussHigh3,
+    const T* __restrict__ gaussLow3,
+    const T* __restrict__ mask, // [H×W×3], single (non-batched) mask
+    T* blended, // output [batch × H × W × channels]
+    int width,
+    int height,
     int lowWidth,
     int lowHeight,
-    const T* lap,
-    int highWidth,
-    int highHeight,
-    T* reconstruction,
     int batchSize) {
   constexpr int channels = CHANNELS;
-  assert(lowerRes != reconstruction);
-  // lap can equal reconstruction in destructive scratch mode.
-
   int b = blockIdx.z;
   if (b >= batchSize)
     return;
 
   int x = blockIdx.x * blockDim.x + threadIdx.x;
   int y = blockIdx.y * blockDim.y + threadIdx.y;
-  if (x >= highWidth || y >= highHeight)
+  if (x >= width || y >= height)
     return;
 
-  int lowImageSize = lowWidth * lowHeight * channels;
-  int highImageSize = highWidth * highHeight * channels;
+  const int imageSize = width * height * channels;
+  const int lowImageSize = lowWidth * lowHeight * channels;
+  const int idx = (y * width + x) * channels;
 
-  const T* lowImage = lowerRes + b * lowImageSize;
-  const T* lapImage = lap + b * highImageSize;
-  T* reconImage = reconstruction + b * highImageSize;
+  const Pixel<T, CHANNELS> outPix = blend_laplacian_pixel3<T, F_T, CHANNELS>(
+      gaussHigh1 + b * imageSize,
+      gaussLow1 + b * lowImageSize,
+      gaussHigh2 + b * imageSize,
+      gaussLow2 + b * lowImageSize,
+      gaussHigh3 + b * imageSize,
+      gaussLow3 + b * lowImageSize,
+      mask,
+      width,
+      lowWidth,
+      lowHeight,
+      x,
+      y);
+  store_pixel<T, CHANNELS>(blended + b * imageSize + idx, outPix);
+}
 
+// -----------------------------------------------------------------------------
+// One reconstructed pixel: bilinear upsample of `lowImage` at (x,y) plus the already-blended
+// Laplacian pixel `pLap`. Factored out of BatchedReconstructKernel so the fused
+// Laplacian+blend+reconstruct kernel adds the detail from the identical expression rather than
+// from a second copy that could drift. `lowImage` is already advanced to this thread's batch slice.
+template <typename T, typename F_T, int CHANNELS>
+__device__ __forceinline__ Pixel<T, CHANNELS> reconstruct_pixel(
+    const T* lowImage,
+    int lowWidth,
+    int lowHeight,
+    int x,
+    int y,
+    const Pixel<T, CHANNELS>& pLap) {
+  constexpr int channels = CHANNELS;
   const F_T F_ONE = static_cast<F_T>(1.0);
 
   // No center alignment — pure top-left pixel mapping.
@@ -729,7 +734,6 @@ void BatchedReconstructKernel(
   const F_T dx = static_cast<F_T>(x - 2 * gxi) * static_cast<F_T>(0.5f);
   const F_T dy = static_cast<F_T>(y - 2 * gyi) * static_cast<F_T>(0.5f);
 
-  const int idxOut = (y * highWidth + x) * channels;
   const int idx00 = (gyi * lowWidth + gxi) * channels;
   const int idx10 = (gyi * lowWidth + gxi1) * channels;
   const int idx01 = (gyi1 * lowWidth + gxi) * channels;
@@ -739,8 +743,6 @@ void BatchedReconstructKernel(
   const Pixel<T, CHANNELS> p10 = load_pixel<T, CHANNELS>(lowImage + idx10);
   const Pixel<T, CHANNELS> p01 = load_pixel<T, CHANNELS>(lowImage + idx01);
   const Pixel<T, CHANNELS> p11 = load_pixel<T, CHANNELS>(lowImage + idx11);
-  // `lap` can equal `reconstruction`, so read it before writing.
-  const Pixel<T, CHANNELS> pLap = load_pixel<T, CHANNELS>(lapImage + idxOut);
 
   const F_T w00 = (F_ONE - dx) * (F_ONE - dy);
   const F_T w10 = dx * (F_ONE - dy);
@@ -795,20 +797,125 @@ void BatchedReconstructKernel(
     out[c] = static_cast<T>(computedValue);
   }
 
-  // Alpha needs no interpolation. Handle it after the color loop so the
-  // diagnostic does not keep interpolation state live across its call.
+  // Alpha needs no interpolation.
+  if constexpr (channels == 4) {
+    out[3] = static_cast<T>(static_cast<F_T>(pLap[3]));
+  }
+  return out;
+}
+
+// -----------------------------------------------------------------------------
+// Batched reconstruction kernel (same as two-image version).
+// Reconstructs the high-res image from a lower-res blended pyramid and adds the Laplacian.
+template <typename T, typename F_T, int CHANNELS>
+__global__
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
+// SM 12.0 has 1536 resident threads per SM. Keep the 128-thread
+// reconstruction blocks within the register budget for all 12 blocks.
+__launch_bounds__(128, 12)
+#endif
+void BatchedReconstructKernel(
+    const T* __restrict__ lowerRes,
+    int lowWidth,
+    int lowHeight,
+    const T* lap,
+    int highWidth,
+    int highHeight,
+    T* reconstruction,
+    int batchSize) {
+  constexpr int channels = CHANNELS;
+  assert(lowerRes != reconstruction);
+  // lap can equal reconstruction in destructive scratch mode.
+
+  int b = blockIdx.z;
+  if (b >= batchSize)
+    return;
+
+  int x = blockIdx.x * blockDim.x + threadIdx.x;
+  int y = blockIdx.y * blockDim.y + threadIdx.y;
+  if (x >= highWidth || y >= highHeight)
+    return;
+
+  const int lowImageSize = lowWidth * lowHeight * channels;
+  const int highImageSize = highWidth * highHeight * channels;
+  const int idxOut = (y * highWidth + x) * channels;
+
+  // `lap` can equal `reconstruction`, so read it before writing.
+  const Pixel<T, CHANNELS> pLap = load_pixel<T, CHANNELS>(lap + b * highImageSize + idxOut);
+  const Pixel<T, CHANNELS> out =
+      reconstruct_pixel<T, F_T, CHANNELS>(lowerRes + b * lowImageSize, lowWidth, lowHeight, x, y, pLap);
+  store_pixel<T, CHANNELS>(reconstruction + b * highImageSize + idxOut, out);
+
+#ifdef PRINT_STRANGE_ALPHAS
   if constexpr (channels == 4) {
     const F_T alpha = static_cast<F_T>(pLap[3]);
-    out[3] = static_cast<T>(alpha);
-    store_pixel<T, CHANNELS>(reconImage + idxOut, out);
-#ifdef PRINT_STRANGE_ALPHAS
     if (alpha != F_T(0) && alpha != F_T(255)) {
       printf("BatchedReconstructKernel(): Strange alpha %f\n", static_cast<float>(alpha));
     }
-#endif
-  } else {
-    store_pixel<T, CHANNELS>(reconImage + idxOut, out);
   }
+#endif
+}
+
+// -----------------------------------------------------------------------------
+// Fused Laplacian + blend + reconstruct.
+//
+// Same result as FusedBatchedLaplacianBlendKernel3 followed by BatchedReconstructKernel, without
+// materializing the blended Laplacian pyramid: the blended pixel stays in registers and the
+// reconstruction's detail term reads it from there. That removes one full-resolution write and one
+// full-resolution read per pyramid level.
+//
+// Runs the pyramid bottom-up, so it needs every image's Gaussian at `level + 1` to still hold the
+// Gaussian. Compact workspaces alias the reconstruction onto gauss1, which that order would
+// clobber, so they keep the two-pass route.
+//
+// `reconstruction` is not __restrict__: it may alias gaussHigh1. Everything is read before
+// anything is written, as in the two kernels this replaces.
+template <typename T, typename F_T, int CHANNELS>
+__global__ void FusedBatchedLaplacianBlendReconstructKernel3(
+    const T* gaussHigh1,
+    const T* __restrict__ gaussLow1,
+    const T* gaussHigh2,
+    const T* __restrict__ gaussLow2,
+    const T* gaussHigh3,
+    const T* __restrict__ gaussLow3,
+    const T* __restrict__ mask,
+    const T* __restrict__ reconLow,
+    T* reconstruction,
+    int width,
+    int height,
+    int lowWidth,
+    int lowHeight,
+    int batchSize) {
+  constexpr int channels = CHANNELS;
+  int b = blockIdx.z;
+  if (b >= batchSize)
+    return;
+
+  int x = blockIdx.x * blockDim.x + threadIdx.x;
+  int y = blockIdx.y * blockDim.y + threadIdx.y;
+  if (x >= width || y >= height)
+    return;
+
+  const int imageSize = width * height * channels;
+  const int lowImageSize = lowWidth * lowHeight * channels;
+  const int idx = (y * width + x) * channels;
+
+  const Pixel<T, CHANNELS> pLap = blend_laplacian_pixel3<T, F_T, CHANNELS>(
+      gaussHigh1 + b * imageSize,
+      gaussLow1 + b * lowImageSize,
+      gaussHigh2 + b * imageSize,
+      gaussLow2 + b * lowImageSize,
+      gaussHigh3 + b * imageSize,
+      gaussLow3 + b * lowImageSize,
+      mask,
+      width,
+      lowWidth,
+      lowHeight,
+      x,
+      y);
+  const Pixel<T, CHANNELS> out =
+      reconstruct_pixel<T, F_T, CHANNELS>(reconLow + b * lowImageSize, lowWidth, lowHeight, x, y, pLap);
+  store_pixel<T, CHANNELS>(reconstruction + b * imageSize + idx, out);
 }
 } // namespace
 
@@ -1270,7 +1377,10 @@ cudaError_t cudaBatchedLaplacianBlendWithContext3(
   // Ascending level order is required (and was already required by the split kernels in compact
   // mode): level L reads Gaussian level L+1 as its upsample taps, and in compact mode level L+1's
   // own output aliases that buffer.
-  for (int level = 0; level < last; level++) {
+  //
+  // A standard workspace skips this loop entirely and folds the blend into the reconstruction
+  // below, because there the reconstruction has its own buffers and the bottom-up order is safe.
+  for (int level = 0; context.reuseInputs && level < last; level++) {
     int wH = context.widths[level];
     int hH = context.heights[level];
     int wL = context.widths[level + 1];
@@ -1348,11 +1458,32 @@ cudaError_t cudaBatchedLaplacianBlendWithContext3(
 
     dim3 gridRecon((wH + block.x - 1) / block.x, (hH + block.y - 1) / block.y, context.batchSize);
 
-#define LAUNCH_RECONSTRUCT3(C)                                     \
+    if (context.reuseInputs) {
+#define LAUNCH_RECONSTRUCT3(C)                                          \
   BatchedReconstructKernel<T, F_T, C><<<gridRecon, block, 0, stream>>>( \
       d_reconstruct, wL, hL, context.d_blend[level], wH, hH, d_temp, context.batchSize)
-    DISPATCH_CHANNELS_3_4(channels, LAUNCH_RECONSTRUCT3);
+      DISPATCH_CHANNELS_3_4(channels, LAUNCH_RECONSTRUCT3);
 #undef LAUNCH_RECONSTRUCT3
+    } else {
+#define LAUNCH_FUSED_RECONSTRUCT3(C)                                                       \
+  FusedBatchedLaplacianBlendReconstructKernel3<T, F_T, C><<<gridRecon, block, 0, stream>>>( \
+      context.d_gauss1[level],                                                             \
+      context.d_gauss1[level + 1],                                                         \
+      context.d_gauss2[level],                                                             \
+      context.d_gauss2[level + 1],                                                         \
+      context.d_gauss3[level],                                                             \
+      context.d_gauss3[level + 1],                                                         \
+      context.d_maskPyr[level],                                                            \
+      d_reconstruct,                                                                       \
+      d_temp,                                                                              \
+      wH,                                                                                  \
+      hH,                                                                                  \
+      wL,                                                                                  \
+      hL,                                                                                  \
+      context.batchSize)
+      DISPATCH_CHANNELS_3_4(channels, LAUNCH_FUSED_RECONSTRUCT3);
+#undef LAUNCH_FUSED_RECONSTRUCT3
+    }
 
     CUDA_CHECK(cudaGetLastError());
 
