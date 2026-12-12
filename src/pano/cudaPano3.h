@@ -65,6 +65,11 @@ struct StitchingContext3 {
   // every canvas pixel; this is only about the scratch the soft seam remaps into.) Hoisting the
   // clear is only sound while the written footprint stays the same, so switching routes has to
   // clear once more. -1 until the first frame picks a route.
+  //
+  // That is the CUDA kernel. The CPU/Vulkan mirror of the fused route writes a default for an
+  // unsourceable pixel the way the reference route does, so there the two footprints already
+  // agree and the extra clear is redundant rather than needed. Re-arming on both backends keeps
+  // one rule.
   int last_remap_route{-1};
 
   // Soft-seam: 3-channel mask; or if hard seam, single-channel:

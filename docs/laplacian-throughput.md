@@ -19,8 +19,10 @@ reported local storage remains zero and its diagnostic stack remains 8 bytes.
 This removes the register limit on theoretical occupancy for that kernel; it
 does not guarantee 100% achieved occupancy or whole-program SM activity.
 
-The bound is on `BatchedReconstructKernel{,1}`, which a standard workspace no
-longer launches: it reconstructs inside
+The bound is on `BatchedReconstructKernel{,1,N}`. A standard workspace no
+longer launches the first two, and nothing launches `BatchedReconstructKernelN`
+at all - the N-camera path reconstructs with `BatchedReconstructKernel1` over
+its single blended pyramid. The standard workspace reconstructs inside
 `FusedBatchedLaplacianBlendReconstructKernel{,3,N}` instead, and compact
 workspaces keep the two-pass route. The fused kernels carry no bound. They also
 compute the Laplacian and the blend, so they need more registers - with CUDA

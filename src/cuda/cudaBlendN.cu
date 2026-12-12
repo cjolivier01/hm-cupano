@@ -578,6 +578,11 @@ __global__ void FusedBatchedLaplacianBlendKernelN(
 // -----------------------------------------------------------------------------
 // 5) Reconstruction: upsample low + add Laplacian for N_IMAGES inputs
 // -----------------------------------------------------------------------------
+//
+// Nothing in this tree launches this. The N-camera reconstruction runs
+// BatchedReconstructKernel1 over the single blended pyramid instead, in both workspace modes, so
+// this is weaker than the "a standard workspace never launches this" note the other reconstruct
+// kernels carry. It stays because cudaBlendN.h declares it.
 template <typename T, typename F_T, int N_IMAGES, int CHANNELS>
 __global__
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
