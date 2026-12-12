@@ -85,6 +85,7 @@ using gpu_bfloat16 = hip_bfloat16;
 #define cudaEventDisableTiming hipEventDisableTiming
 #define cudaMemset hipMemset
 #define cudaMemsetAsync hipMemsetAsync
+#define cudaMemset2DAsync hipMemset2DAsync
 #define cudaMemcpy hipMemcpy
 #define cudaMemcpyAsync hipMemcpyAsync
 #define cudaMemcpy2D hipMemcpy2D

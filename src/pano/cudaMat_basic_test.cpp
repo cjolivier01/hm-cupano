@@ -48,6 +48,48 @@ TEST(CudaMatBasic, ExplicitStreamsAndHostCopies) {
   EXPECT_EQ(cudaSuccess, cudaDeviceSynchronize());
 }
 
+// clear_outside() stands in for a whole-buffer clear ahead of a write that covers `keep`, so it
+// owes zero to every pixel outside the rectangle and must not touch one inside it - on each image
+// of a batch, for a rectangle that hangs over an edge, and for one that misses the image, where
+// there is nothing to keep.
+TEST(CudaMatBasic, ClearOutsideZeroesEverythingButTheKeptRectangle) {
+  constexpr int W = 37;
+  constexpr int H = 23;
+  const cv::Rect image(0, 0, W, H);
+  cv::Mat fill(H, W, CV_32FC4);
+  for (int y = 0; y < H; ++y) {
+    for (int x = 0; x < W; ++x) {
+      fill.at<cv::Vec4f>(y, x) = cv::Vec4f(1.0f + x, 1.0f + y, 1.0f + x + y, 255.0f);
+    }
+  }
+  const std::vector<cv::Rect> keeps = {
+      cv::Rect(5, 4, 11, 7), // interior: all four strips
+      image, // nothing to clear
+      cv::Rect(0, 0, 9, H), // left column band
+      cv::Rect(20, 0, 17, H), // right column band
+      cv::Rect(0, 6, W, 5), // row band
+      cv::Rect(-5, -3, 12, 9), // hangs over the top-left corner
+      cv::Rect(30, 18, 50, 50), // hangs over the bottom-right corner
+      cv::Rect(W, 0, 4, 4), // misses the image
+      cv::Rect(3, 3, 0, 5), // empty
+  };
+  for (const cv::Rect& keep : keeps) {
+    SCOPED_TRACE(testing::Message() << "keep " << keep);
+    CudaMat<float4> gpu(std::vector<cv::Mat>{fill, fill}, /*copy=*/true);
+    ASSERT_EQ(cudaSuccess, gpu.clear_outside(keep, cudaStream_t{}));
+    ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+
+    cv::Mat expected(H, W, CV_32FC4, cv::Scalar::all(0));
+    const cv::Rect kept = keep & image;
+    if (!kept.empty()) {
+      fill(kept).copyTo(expected(kept));
+    }
+    for (int b = 0; b < gpu.batch_size(); ++b) {
+      EXPECT_EQ(cv::norm(expected, gpu.download(b), cv::NORM_INF), 0) << "batch item " << b;
+    }
+  }
+}
+
 #if GPU_BACKEND_CUDA
 TEST(CudaMatBasic, ExplicitStreamAllocationAndFreeCanBeCaptured) {
   cudaStream_t stream;

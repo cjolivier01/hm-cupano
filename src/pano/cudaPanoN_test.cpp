@@ -6,6 +6,8 @@
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "cupano/gpu/gpu_runtime.h"
@@ -948,4 +950,90 @@ TEST(CudaPanoNCompactTest, ScratchIsClearedEveryFrame) {
       expect_bytes_equal(expected, a, canvas_width, h, "standard workspace across frames");
     }
   }
+}
+
+namespace {
+
+// The same demand put the other way round, and with frames that differ: what a stitcher returns
+// for a frame must not depend on the frames before it. A compact workspace aliases the blend
+// output onto camera 0's canvas, so beyond camera 0's right edge that canvas holds the previous
+// panorama until the clear takes it back to transparent; a standard one writes its output
+// elsewhere and clears each canvas once. Each label here stops one pixel short of its owner's
+// right edge, so the pyramid reads across it. Two stitchers get a different frame each and then
+// the same one.
+//
+// Comparing against a stitcher that has seen nothing would prove less. Its scratch comes from the
+// allocator, which hands back the block the last stitcher of that shape freed, so a clear that
+// missed a strip would miss it in both and the two would still agree.
+template <typename Pixel>
+void check_result_depends_on_current_frame_only_n(bool compact_workspace, bool minimize_blend) {
+  using hm::pano::BlendSettings;
+  constexpr int n = 4;
+  const int w = minimize_blend ? 513 : 97, h = 35;
+  const int stride = minimize_blend ? 400 : 24;
+  const int canvas_width = w + stride * (n - 1);
+  cv::Mat seam(h, canvas_width, CV_8U, cv::Scalar(n - 1));
+  for (int i = 0; i + 1 < n; ++i)
+    seam.colRange(i == 0 ? 0 : (i - 1) * stride + w - 1, i * stride + w - 1).setTo(i);
+  std::vector<cv::Size> sizes(n, cv::Size(w, h));
+  std::vector<cv::Point> positions;
+  for (int i = 0; i < n; ++i)
+    positions.emplace_back(stride * i, 0);
+  const auto masks = make_masks(sizes, positions, seam);
+  const std::vector<std::pair<const char*, BlendSettings>> blends = {
+      {"one level", BlendSettings(1)}, {"four levels", BlendSettings(4)}, {"alpha", BlendSettings::Alpha(0.2f)}};
+  for (const auto& [name, blend] : blends) {
+    SCOPED_TRACE(name);
+    std::vector<cv::Mat> results;
+    // Both stitchers stay alive until the comparison, so neither inherits the other's scratch.
+    std::vector<std::unique_ptr<hm::pano::cuda::CudaStitchPanoN<Pixel, Pixel>>> stitchers;
+    for (const int earlier_frame : {1, 2}) {
+      stitchers.push_back(
+          std::make_unique<hm::pano::cuda::CudaStitchPanoN<Pixel, Pixel>>(
+              1, blend, masks, minimize_blend, true, 0, compact_workspace));
+      auto& stitcher = *stitchers.back();
+      ASSERT_TRUE(stitcher.status().ok()) << stitcher.status().message();
+      if (minimize_blend && blend.mode == hm::pano::BlendMode::kLaplacian) {
+        ASSERT_TRUE(stitcher.minimizes_blend()) << "fixture too small for the blend ROI to engage";
+      }
+      for (const int frame : {earlier_frame, 0}) {
+        std::vector<std::unique_ptr<hm::CudaMat<Pixel>>> inputs;
+        std::vector<const hm::CudaMat<Pixel>*> ptrs;
+        for (int i = 0; i < n; ++i) {
+          cv::Mat host = make_pattern_image_f4(w, h, n * frame + i);
+          if (sizeof(Pixel) == 8)
+            host.convertTo(host, CV_16FC4);
+          inputs.push_back(std::make_unique<hm::CudaMat<Pixel>>(host));
+          ptrs.push_back(inputs.back().get());
+        }
+        auto out = stitcher.process(ptrs, 0, nullptr);
+        ASSERT_TRUE(out.ok()) << out.status().message();
+        CUDA_CHECK(cudaDeviceSynchronize());
+        // Download before the next call: a compact result is a view onto scratch that call reuses.
+        const cv::Mat host = out.ConsumeValueOrDie()->download();
+        if (frame == 0)
+          results.push_back(host.clone());
+      }
+    }
+    ASSERT_EQ(results.size(), 2u);
+    expect_bytes_equal(results[0], results[1], canvas_width, h, "after different earlier frames");
+  }
+}
+
+} // namespace
+
+TEST(CudaPanoNWorkspaceTest, ResultDependsOnCurrentFrameOnlyFloat4) {
+  check_result_depends_on_current_frame_only_n<float4>(/*compact_workspace=*/false, /*minimize_blend=*/false);
+}
+TEST(CudaPanoNWorkspaceTest, CompactResultDependsOnCurrentFrameOnlyFloat4) {
+  check_result_depends_on_current_frame_only_n<float4>(/*compact_workspace=*/true, /*minimize_blend=*/false);
+}
+TEST(CudaPanoNWorkspaceTest, CompactResultDependsOnCurrentFrameOnlyHalf4) {
+  check_result_depends_on_current_frame_only_n<half4>(/*compact_workspace=*/true, /*minimize_blend=*/false);
+}
+TEST(CudaPanoNWorkspaceTest, MinimizedResultDependsOnCurrentFrameOnly) {
+  check_result_depends_on_current_frame_only_n<float4>(/*compact_workspace=*/false, /*minimize_blend=*/true);
+}
+TEST(CudaPanoNWorkspaceTest, CompactMinimizedResultDependsOnCurrentFrameOnly) {
+  check_result_depends_on_current_frame_only_n<float4>(/*compact_workspace=*/true, /*minimize_blend=*/true);
 }

@@ -170,6 +170,17 @@ inline RemapRoi remap_roi(const cv::Point& position, const cv::Size& size, const
   return result;
 }
 
+// The rectangle of its destination that a remap launched over `remap_roi` writes, in the
+// destination's own coordinates. With `no_unmapped_write` off the remap kernels store to every
+// pixel of it, a default where the map has no source, so only what lies outside it can be stale.
+inline cv::Rect remap_footprint(const RemapRoi& remap_roi) {
+  return cv::Rect(
+      remap_roi.offset_x + remap_roi.roi.x,
+      remap_roi.offset_y + remap_roi.roi.y,
+      remap_roi.roi.width,
+      remap_roi.roi.height);
+}
+
 inline bool hard_baseline_covers_soft_owners_outside_write(
     const cv::Mat& seam_index,
     const std::vector<cv::Point>& positions,

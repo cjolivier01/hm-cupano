@@ -322,6 +322,24 @@ inline cudaError_t cudaMemsetAsync(void* dst, int value, std::size_t count, cuda
   return cudaMemset(dst, value, count);
 }
 
+inline cudaError_t cudaMemset2DAsync(
+    void* dst,
+    std::size_t pitch,
+    int value,
+    std::size_t width,
+    std::size_t height,
+    cudaStream_t) {
+  if (!dst) {
+    cuda_set_last_error(cudaErrorInvalidDevicePointer);
+    return cudaErrorInvalidDevicePointer;
+  }
+  for (std::size_t row = 0; row < height; ++row) {
+    std::memset(static_cast<unsigned char*>(dst) + row * pitch, value, width);
+  }
+  cuda_set_last_error(cudaSuccess);
+  return cudaSuccess;
+}
+
 inline cudaError_t cudaMemcpy(void* dst, const void* src, std::size_t count, cudaMemcpyKind) {
   if (!dst || !src) {
     cuda_set_last_error(cudaErrorInvalidValue);

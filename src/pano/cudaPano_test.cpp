@@ -8,6 +8,7 @@
 #include <fstream>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "cupano/gpu/gpu_runtime.h"
@@ -950,4 +951,91 @@ TEST(CudaPanoDumpTest, MaterializedPyramidsAreWrittenAndConsistent) {
 
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
+}
+
+namespace {
+
+// Scratch is cleared only outside each camera's remap footprint, and only where a frame can have
+// dirtied it. The blend runs in place over image 1's canvas, so beyond image 1's right edge that
+// canvas holds the previous panorama until the clear takes it back to transparent - and it has
+// to, because the Gaussian pyramid averages across that edge and would take the stale pixels in.
+// Every other fixture keeps the seam so far inside the footprint that no pyramid level reaches
+// the edge. This one puts it a pixel away and gives two stitchers a different frame each before
+// handing both the same one: what they return for it must not depend on what came before.
+//
+// Comparing against a stitcher that has seen nothing would prove less. Its scratch comes from the
+// allocator, which hands back the block the last stitcher of that shape freed, so a clear that
+// missed a strip would miss it in both and the two would still agree.
+template <typename Pixel>
+void check_result_depends_on_current_frame_only_2(bool compact_workspace, bool minimize_blend) {
+  using hm::pano::BlendSettings;
+  const int w = minimize_blend ? 513 : 97, h = 35;
+  const int stride = minimize_blend ? 400 : 24;
+  const int canvas_width = w + stride;
+  // Label 1 is image 1, whose footprint is [0, w).
+  cv::Mat seam(h, canvas_width, CV_8U, cv::Scalar(0));
+  seam.colRange(0, w - 1).setTo(1);
+  const auto masks = make_masks(w, h, stride, seam);
+  const auto upload_frame = [&](int frame) {
+    std::vector<std::unique_ptr<hm::CudaMat<Pixel>>> inputs;
+    for (int i = 0; i < 2; ++i) {
+      cv::Mat host = make_pattern_image_f4(w, h, 2 * frame + i);
+      if (sizeof(Pixel) == 8)
+        host.convertTo(host, CV_16FC4);
+      inputs.push_back(std::make_unique<hm::CudaMat<Pixel>>(host));
+    }
+    return inputs;
+  };
+  const std::vector<std::pair<const char*, BlendSettings>> blends = {
+      {"one level", BlendSettings(1)}, {"four levels", BlendSettings(4)}, {"alpha", BlendSettings::Alpha(0.2f)}};
+  for (const auto& [name, blend] : blends) {
+    SCOPED_TRACE(name);
+    std::vector<cv::Mat> results;
+    // Both stitchers stay alive until the comparison, so neither inherits the other's scratch.
+    std::vector<std::unique_ptr<hm::pano::cuda::CudaStitchPano<Pixel, Pixel>>> stitchers;
+    for (const int earlier_frame : {1, 2}) {
+      stitchers.push_back(
+          std::make_unique<hm::pano::cuda::CudaStitchPano<Pixel, Pixel>>(
+              1, blend, masks, true, minimize_blend, 0, compact_workspace));
+      auto& stitcher = *stitchers.back();
+      ASSERT_TRUE(stitcher.status().ok()) << stitcher.status().message();
+      if (minimize_blend && blend.mode == hm::pano::BlendMode::kLaplacian) {
+        ASSERT_TRUE(stitcher.minimizes_blend()) << "fixture too small for the blend ROI to engage";
+      }
+      for (const int frame : {earlier_frame, 0}) {
+        const auto inputs = upload_frame(frame);
+        auto out = stitcher.process(*inputs[0], *inputs[1], 0, nullptr);
+        ASSERT_TRUE(out.ok()) << out.status().message();
+        CUDA_CHECK(cudaDeviceSynchronize());
+        // Download before the next call: a compact result is a view onto scratch that call reuses.
+        const cv::Mat host = out.ConsumeValueOrDie()->download();
+        if (frame == 0)
+          results.push_back(host.clone());
+      }
+    }
+    ASSERT_EQ(results.size(), 2u);
+    ASSERT_EQ(results[0].cols, canvas_width);
+    ASSERT_EQ(results[0].rows, h);
+    ASSERT_EQ(results[0].size(), results[1].size());
+    ASSERT_EQ(results[0].type(), results[1].type());
+    EXPECT_EQ(std::memcmp(results[0].data, results[1].data, results[0].total() * results[0].elemSize()), 0);
+  }
+}
+
+} // namespace
+
+TEST(CudaPanoWorkspaceTest, ResultDependsOnCurrentFrameOnlyFloat4) {
+  check_result_depends_on_current_frame_only_2<float4>(/*compact_workspace=*/false, /*minimize_blend=*/false);
+}
+TEST(CudaPanoWorkspaceTest, ResultDependsOnCurrentFrameOnlyHalf4) {
+  check_result_depends_on_current_frame_only_2<half4>(/*compact_workspace=*/false, /*minimize_blend=*/false);
+}
+TEST(CudaPanoWorkspaceTest, CompactResultDependsOnCurrentFrameOnly) {
+  check_result_depends_on_current_frame_only_2<float4>(/*compact_workspace=*/true, /*minimize_blend=*/false);
+}
+TEST(CudaPanoWorkspaceTest, MinimizedResultDependsOnCurrentFrameOnly) {
+  check_result_depends_on_current_frame_only_2<float4>(/*compact_workspace=*/false, /*minimize_blend=*/true);
+}
+TEST(CudaPanoWorkspaceTest, CompactMinimizedResultDependsOnCurrentFrameOnly) {
+  check_result_depends_on_current_frame_only_2<float4>(/*compact_workspace=*/true, /*minimize_blend=*/true);
 }

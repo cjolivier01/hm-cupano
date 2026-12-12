@@ -446,6 +446,16 @@ class CudaMat {
   }
   cudaError_t upload(const cv::Mat& cpu_mat, int batch_item, cudaStream_t stream);
 
+  /**
+   * @brief Zeroes every pixel outside `keep`, on every image of the batch.
+   *
+   * For scratch whose `keep` rectangle is about to be overwritten end to end: the buffer ends up
+   * as a whole-buffer clear followed by that write would leave it, without first clearing what
+   * the write covers. `keep` is in image coordinates and is clipped to the image; a rectangle
+   * that misses the image altogether clears all of it.
+   */
+  cudaError_t clear_outside(const cv::Rect& keep, cudaStream_t stream);
+
   /// @brief Returns a pointer to the device memory.
   T* data();
   /// @brief Returns a const pointer to the device memory.

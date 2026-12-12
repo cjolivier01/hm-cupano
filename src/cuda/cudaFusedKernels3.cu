@@ -21,6 +21,11 @@ constexpr unsigned short kUnmappedPositionValue = std::numeric_limits<unsigned s
 /**
  * Fused kernel that remaps all three images directly to their full buffers
  * Eliminates intermediate canvas operations for soft seam mode
+ *
+ * Each buffer is written at every pixel of its camera's remap grid: the remapped source where
+ * the map has one, zero where it does not. Those used to be left alone for a full-buffer clear to
+ * have zeroed beforehand; storing the zero here lets the caller clear only what lies outside the
+ * grid, which is all this kernel leaves untouched.
  */
 template <typename T_pipeline, typename T_compute>
 __global__ void FusedRemapToFullKernel3(
@@ -81,6 +86,8 @@ __global__ void FusedRemapToFullKernel3(
         T_compute out_pixel = perform_cast<T_compute>(*src_ptr);
 
         *surface_ptr(cudaFull0, b, x, y) = out_pixel;
+      } else {
+        *surface_ptr(cudaFull0, b, x, y) = T_compute{};
       }
     }
   }
@@ -101,6 +108,8 @@ __global__ void FusedRemapToFullKernel3(
         T_compute out_pixel = perform_cast<T_compute>(*src_ptr);
 
         *surface_ptr(cudaFull1, b, x, y) = out_pixel;
+      } else {
+        *surface_ptr(cudaFull1, b, x, y) = T_compute{};
       }
     }
   }
@@ -121,6 +130,8 @@ __global__ void FusedRemapToFullKernel3(
         T_compute out_pixel = perform_cast<T_compute>(*src_ptr);
 
         *surface_ptr(cudaFull2, b, x, y) = out_pixel;
+      } else {
+        *surface_ptr(cudaFull2, b, x, y) = T_compute{};
       }
     }
   }

@@ -57,20 +57,11 @@ struct StitchingContext3 {
   // of the stitcher, so pixels outside it keep whatever the first clear left there. The blend
   // destination is the exception - it is overwritten end to end every frame - and a compact
   // workspace aliases the pyramid scratch onto all of them, so there nothing can be hoisted.
-  bool scratch_needs_clear{true};
-
-  // `fused` is a per-call argument, and the two soft-seam remap routes do not write the same
-  // pixels: FusedRemapToFullKernel3 leaves the ones with no valid source alone where the
-  // reference route fills them with a default. (The hard-seam kernel on either route does write
-  // every canvas pixel; this is only about the scratch the soft seam remaps into.) Hoisting the
-  // clear is only sound while the written footprint stays the same, so switching routes has to
-  // clear once more. -1 until the first frame picks a route.
   //
-  // That is the CUDA kernel. The CPU/Vulkan mirror of the fused route writes a default for an
-  // unsourceable pixel the way the reference route does, so there the two footprints already
-  // agree and the extra clear is redundant rather than needed. Re-arming on both backends keeps
-  // one rule.
-  int last_remap_route{-1};
+  // `fused` is a per-call argument, but both soft-seam remap routes store to every pixel of a
+  // camera's remap grid and to nothing outside it, so switching between them leaves nothing
+  // stale and the flag does not have to know which one ran last.
+  bool scratch_needs_clear{true};
 
   // Soft-seam: 3-channel mask; or if hard seam, single-channel:
   std::unique_ptr<CudaMat<T_compute>> cudaBlendSoftSeam;
@@ -243,17 +234,6 @@ class CudaStitchPano3 {
       const CudaMat<T_input>& inputImage2,
       cudaStream_t stream,
       std::unique_ptr<CudaMat<T_pipeline>>&& canvas);
-
-  // Re-arms the hoisted remap-scratch clear when the route changes; see
-  // StitchingContext3::last_remap_route. Called from the two per-route funnels rather than from
-  // process(), because process_optimized() is public and reaches the fused route without it.
-  void latch_remap_route(bool fused) {
-    const int route = fused ? 1 : 0;
-    if (stitch_context_->last_remap_route != route) {
-      stitch_context_->last_remap_route = route;
-      stitch_context_->scratch_needs_clear = true;
-    }
-  }
 
  private:
   // Legacy remap functions (kept for compatibility)
