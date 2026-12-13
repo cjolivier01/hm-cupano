@@ -900,10 +900,10 @@ TEST(CudaPanoNHardSeamTest, UnmappedSamplesComeOutBlackWithoutACanvasClear) {
   EXPECT_NE(out.at<cv::Vec4f>(hole.y, hole.x + hole.width + 1), cv::Vec4f(0.0f, 0.0f, 0.0f, 0.0f));
 }
 
-// A compact workspace aliases the blend output onto cudaFull[0], so its per-frame clear cannot be
-// hoisted to the first frame the way a standard workspace hoists it: on the next frame everything
-// outside camera 0's remap footprint would arrive holding the last frame's panorama instead of
-// zero. Nothing else here notices, because every other fixture keeps each label region well inside
+// A compact workspace aliases the blend output onto cudaFull[0], so that buffer's clear cannot be
+// hoisted to the first frame the way every other buffer's is, in either workspace: on the next
+// frame everything outside camera 0's remap footprint would arrive holding the last frame's
+// panorama instead of zero. Nothing else here notices, because every other fixture keeps each label region well inside
 // its owner's footprint and no pyramid level reaches past it. Put label 0's edge one pixel inside
 // camera 0's, feed the same frame repeatedly, and require every frame to match a standard
 // workspace, which does not alias and so is right to hoist.
@@ -1100,10 +1100,12 @@ const char* route_name(OutputRoute route) {
 // Whichever route a frame takes, and whichever the frame before it took, the pixels are the same.
 // A frame that blends in the scratch leaves its panorama there, where the next frame's remap
 // expects nothing outside its footprint; the earlier frame differs between two stitchers so that
-// a clear left out would show. The seam sits a pixel inside the first camera's edge, as it does
-// for check_result_depends_on_current_frame_only_n().
+// a clear left out would show. For it to show in every blend something has to read the first
+// buffer past its footprint: the seam sits a pixel inside the first camera's edge, which sends a
+// pyramid there, and the frame under test has a block of transparent pixels in camera 1 beyond
+// that edge, which sends the one-level and alpha blends there for want of the pixel's owner.
 template <typename Pixel>
-void check_output_routes_agree_n(bool compact_workspace) {
+void check_output_routes_agree_n(bool compact_workspace, int batch = 1) {
   using hm::pano::BlendSettings;
   using Stitcher = hm::pano::cuda::CudaStitchPanoN<Pixel, Pixel>;
   constexpr int n = 4;
@@ -1118,26 +1120,35 @@ void check_output_routes_agree_n(bool compact_workspace) {
   const auto masks = make_masks(sizes, positions, seam);
   const size_t row_bytes = canvas_width * sizeof(Pixel);
   const int padded_pitch = static_cast<int>(row_bytes + 5 * sizeof(Pixel));
-  hm::CudaMat<unsigned char> padded_rows(1, padded_pitch, h);
+  hm::CudaMat<unsigned char> padded_rows(batch, padded_pitch, h);
   ASSERT_TRUE(padded_rows.is_valid());
 
   const auto run = [&](Stitcher& stitcher, OutputRoute route, int frame, cv::Mat* result) {
     std::vector<std::unique_ptr<hm::CudaMat<Pixel>>> inputs;
     std::vector<const hm::CudaMat<Pixel>*> ptrs;
     for (int i = 0; i < n; ++i) {
-      cv::Mat host = make_pattern_image_f4(w, h, n * frame + i);
-      if (sizeof(Pixel) == 8)
-        host.convertTo(host, CV_16FC4);
-      inputs.push_back(std::make_unique<hm::CudaMat<Pixel>>(host));
+      std::vector<cv::Mat> images;
+      for (int b = 0; b < batch; ++b) {
+        cv::Mat host = make_pattern_image_f4(w, h, n * (frame + 3 * b) + i);
+        // Canvas columns 100 to 104, which camera 1 owns and camera 0 does not reach.
+        if (frame == 0 && i == 1)
+          make_transparent(host, cv::Rect(76, 10, 5, 10));
+        if (sizeof(Pixel) == 8)
+          host.convertTo(host, CV_16FC4);
+        images.push_back(host);
+      }
+      inputs.push_back(std::make_unique<hm::CudaMat<Pixel>>(images));
       ptrs.push_back(inputs.back().get());
     }
     std::unique_ptr<hm::CudaMat<Pixel>> canvas;
-    if (route == OutputRoute::kOwned)
-      canvas = make_stale_canvas<Pixel>(canvas_width, h);
+    if (route == OutputRoute::kOwned) {
+      canvas = std::make_unique<hm::CudaMat<Pixel>>(batch, canvas_width, h);
+      CUDA_CHECK(cudaMemset(canvas->data(), 0x5a, canvas->size()));
+    }
     if (route == OutputRoute::kPadded) {
       CUDA_CHECK(cudaMemset(padded_rows.data(), 0x5a, padded_rows.size()));
-      canvas =
-          std::make_unique<hm::CudaMat<Pixel>>(hm::SurfaceInfo{canvas_width, h, padded_pitch, padded_rows.data()}, 1);
+      canvas = std::make_unique<hm::CudaMat<Pixel>>(
+          hm::SurfaceInfo{canvas_width, h, padded_pitch, padded_rows.data()}, batch);
     }
     const void* supplied = canvas ? canvas->data() : nullptr;
     auto out = stitcher.process(ptrs, 0, std::move(canvas), route == OutputRoute::kBorrowed);
@@ -1149,9 +1160,10 @@ void check_output_routes_agree_n(bool compact_workspace) {
     } else {
       ASSERT_FALSE(pano->owns_memory());
     }
-    // Row by row: download() does not follow a padded pitch.
-    cv::Mat host(h, canvas_width, sizeof(Pixel) == 8 ? CV_16FC4 : CV_32FC4);
-    CUDA_CHECK(cudaMemcpy2D(host.data, host.step, pano->data(), pano->pitch(), row_bytes, h, cudaMemcpyDeviceToHost));
+    // Row by row, one image of the batch after another: download() does not follow a padded pitch.
+    cv::Mat host(h * batch, canvas_width, sizeof(Pixel) == 8 ? CV_16FC4 : CV_32FC4);
+    CUDA_CHECK(
+        cudaMemcpy2D(host.data, host.step, pano->data(), pano->pitch(), row_bytes, h * batch, cudaMemcpyDeviceToHost));
     *result = host;
   };
 
@@ -1168,7 +1180,7 @@ void check_output_routes_agree_n(bool compact_workspace) {
       for (const OutputRoute later : routes) {
         for (const int earlier_frame : {1, 2}) {
           stitchers.push_back(
-              std::make_unique<Stitcher>(1, blend, masks, /*minimize_blend=*/false, true, 0, compact_workspace));
+              std::make_unique<Stitcher>(batch, blend, masks, /*minimize_blend=*/false, true, 0, compact_workspace));
           Stitcher& stitcher = *stitchers.back();
           ASSERT_TRUE(stitcher.status().ok()) << stitcher.status().message();
           cv::Mat ignored, result;
@@ -1199,4 +1211,11 @@ TEST(CudaPanoNOutputTest, EveryOutputRouteGivesTheSamePixelsHalf4) {
 }
 TEST(CudaPanoNOutputTest, EveryCompactOutputRouteGivesTheSamePixels) {
   check_output_routes_agree_n<float4>(/*compact_workspace=*/true);
+}
+TEST(CudaPanoNOutputTest, EveryCompactOutputRouteGivesTheSamePixelsHalf4) {
+  check_output_routes_agree_n<half4>(/*compact_workspace=*/true);
+}
+TEST(CudaPanoNOutputTest, EveryOutputRouteGivesTheSamePixelsBatchOfTwo) {
+  check_output_routes_agree_n<float4>(/*compact_workspace=*/false, /*batch=*/2);
+  check_output_routes_agree_n<float4>(/*compact_workspace=*/true, /*batch=*/2);
 }
