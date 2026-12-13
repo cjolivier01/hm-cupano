@@ -110,6 +110,36 @@ TEST(CudaMatBasic, ClearOutsideZeroesEverythingButTheKeptRectangleSixBytePixels)
   check_clear_outside<half3>(3, CV_16F);
 }
 
+// is_flat_like() decides whether a blend may write a canvas as it writes its own workspace: one
+// flat array of pixels. Each thing that has to match is varied on its own here, the rest held
+// equal. It reads the two headers and nothing else, so these are views of memory nobody touches.
+TEST(CudaMatBasic, FlatLikeNeedsTheSameTypeShapeBatchAndUnpaddedRows) {
+  constexpr int W = 37, H = 23, B = 2;
+  constexpr int flat_pitch = W * static_cast<int>(sizeof(float4));
+  float4 memory{};
+  const CudaMat<float4> workspace(SurfaceInfo{W, H, 0, &memory}, B);
+  const auto flat_like = [&](int width, int height, int pitch, int batch) {
+    return is_flat_like(CudaMat<float4>(SurfaceInfo{width, height, pitch, &memory}, batch), workspace);
+  };
+  EXPECT_TRUE(flat_like(W, H, 0, B));
+  // A pitch that is spelled out and adds nothing is no padding.
+  EXPECT_TRUE(flat_like(W, H, flat_pitch, B));
+  EXPECT_FALSE(flat_like(W + 3, H, 0, B)) << "wider";
+  EXPECT_FALSE(flat_like(W - 1, H, 0, B)) << "narrower";
+  EXPECT_FALSE(flat_like(W, H + 1, 0, B)) << "taller";
+  EXPECT_FALSE(flat_like(W, H - 1, 0, B)) << "shorter";
+  EXPECT_FALSE(flat_like(W, H, 0, B + 1)) << "larger batch";
+  EXPECT_FALSE(flat_like(W, H, 0, B - 1)) << "smaller batch";
+  EXPECT_FALSE(flat_like(W, H, flat_pitch + 5 * static_cast<int>(sizeof(float4)), B)) << "padded rows";
+  // Another pixel type is another array, whatever its shape; half4 and uchar4 differ from float4
+  // in size, and float3 only in what a pixel holds.
+  EXPECT_FALSE(is_flat_like(CudaMat<half4>(SurfaceInfo{W, H, 0, &memory}, B), workspace));
+  EXPECT_FALSE(is_flat_like(CudaMat<uchar4>(SurfaceInfo{W, H, 0, &memory}, B), workspace));
+  EXPECT_FALSE(is_flat_like(CudaMat<float3>(SurfaceInfo{W, H, 0, &memory}, B), workspace));
+  // The workspace's own rows are never padded, and its pitch is not consulted.
+  EXPECT_TRUE(is_flat_like(workspace, workspace));
+}
+
 #if GPU_BACKEND_CUDA
 TEST(CudaMatBasic, ExplicitStreamAllocationAndFreeCanBeCaptured) {
   cudaStream_t stream;

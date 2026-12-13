@@ -26,6 +26,9 @@ namespace detail3 {
 // The blend writes over image 0 in cudaFull0, and the caller then copies the result to the
 // canvas - unless the canvas can take it as it comes, in which case the blend writes the canvas
 // and there is nothing to copy. A canvas borrowed from the workspace is cudaFull0 to begin with.
+// A minimized blend never writes the canvas. Its workspace is the blend ROI, and a canvas of just
+// that size is one it could address, but the canvas holds the hard-seam baseline by now and
+// takes only the write ROI from the blend.
 // Returns whether the canvas now holds the result.
 template <typename T_pipeline, typename T_compute>
 CudaStatusOr<bool> blend_soft(
@@ -42,6 +45,9 @@ CudaStatusOr<bool> blend_soft(
   }
   stitch_context.blend_wrote_scratch = blend_out == blended.data_raw() ||
       (stitch_context.compact_workspace && stitch_context.blend().mode == BlendMode::kLaplacian);
+  // A borrowed canvas is cudaFull0 itself and holds the result already, whatever its shape: the
+  // seam image sizes cudaFull0, and nothing holds it to the canvas's size.
+  const bool canvas_holds_result = blend_to_canvas || static_cast<const void*>(canvas.data_raw()) == blended.data_raw();
   if (stitch_context.blend().mode == BlendMode::kAlpha) {
     CUDA_RETURN_IF_ERROR(
         cudaBatchedAlphaBlend3<BaseScalar_t<T_compute>>(
@@ -55,7 +61,7 @@ CudaStatusOr<bool> blend_soft(
             stitch_context.cudaFull0->channels(),
             stitch_context.batch_size(),
             stream));
-    return blend_to_canvas;
+    return canvas_holds_result;
   }
   auto& blend_context = *stitch_context.laplacian_blend_context;
   if (!blend_context.initialized) {
@@ -83,7 +89,7 @@ CudaStatusOr<bool> blend_soft(
       blend_context,
       stitch_context.cudaFull0->channels(),
       stream));
-  return blend_to_canvas;
+  return canvas_holds_result;
 }
 
 } // namespace detail3

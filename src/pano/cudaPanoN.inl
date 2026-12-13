@@ -742,7 +742,8 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPanoN<T_pipeline, T
       return s;
   }
 
-  if (blend_to_canvas)
+  // A borrowed canvas is cudaBlendOut itself and holds the result already, whatever its shape.
+  if (blend_to_canvas || static_cast<const void*>(canvas->data_raw()) == stitch_context_->cudaBlendOut->data_raw())
     return std::move(canvas);
   {
     auto cuerr = copy_roi_batched<T_compute, T_pipeline>(

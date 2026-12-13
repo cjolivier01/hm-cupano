@@ -1088,13 +1088,15 @@ TEST(CudaPanoNWorkspaceTest, CompactMinimizedResultDependsOnCurrentFrameOnly) {
 
 namespace {
 
-// The three ways a soft blend's result reaches the caller. A canvas the blend can address as a
+// The four ways a soft blend's result reaches the caller. A canvas the blend can address as a
 // flat array is written directly. A borrowed canvas is a view of the scratch the blend runs in.
-// A canvas whose rows are padded gets a copy of that scratch.
-enum class OutputRoute { kOwned, kBorrowed, kPadded };
+// A canvas whose rows are padded gets a copy of that scratch, and so does one that is larger
+// than the panorama, in the top left corner of each of its images.
+enum class OutputRoute { kOwned, kBorrowed, kPadded, kLarger };
 
 const char* route_name(OutputRoute route) {
-  return route == OutputRoute::kOwned ? "owned" : (route == OutputRoute::kBorrowed ? "borrowed" : "padded");
+  static const char* const names[] = {"owned", "borrowed", "padded", "larger"};
+  return names[static_cast<int>(route)];
 }
 
 // Whichever route a frame takes, and whichever the frame before it took, the pixels are the same.
@@ -1150,6 +1152,10 @@ void check_output_routes_agree_n(bool compact_workspace, int batch = 1) {
       canvas = std::make_unique<hm::CudaMat<Pixel>>(
           hm::SurfaceInfo{canvas_width, h, padded_pitch, padded_rows.data()}, batch);
     }
+    if (route == OutputRoute::kLarger) {
+      canvas = std::make_unique<hm::CudaMat<Pixel>>(batch, canvas_width + 3, h + 1);
+      CUDA_CHECK(cudaMemset(canvas->data(), 0x5a, canvas->size()));
+    }
     const void* supplied = canvas ? canvas->data() : nullptr;
     auto out = stitcher.process(ptrs, 0, std::move(canvas), route == OutputRoute::kBorrowed);
     ASSERT_TRUE(out.ok()) << out.status().message();
@@ -1160,14 +1166,29 @@ void check_output_routes_agree_n(bool compact_workspace, int batch = 1) {
     } else {
       ASSERT_FALSE(pano->owns_memory());
     }
-    // Row by row, one image of the batch after another: download() does not follow a padded pitch.
+    // Row by row, one image of the batch after another: download() does not follow a padded pitch,
+    // and a larger canvas has the panorama in the top left corner of each of its images. Whatever
+    // else a supplied canvas has room for - padding, or the extra columns and row - must still
+    // hold what the caller put there.
     cv::Mat host(h * batch, canvas_width, sizeof(Pixel) == 8 ? CV_16FC4 : CV_32FC4);
-    CUDA_CHECK(
-        cudaMemcpy2D(host.data, host.step, pano->data(), pano->pitch(), row_bytes, h * batch, cudaMemcpyDeviceToHost));
+    std::vector<unsigned char> surface(pano->size());
+    CUDA_CHECK(cudaMemcpy(surface.data(), pano->data(), surface.size(), cudaMemcpyDeviceToHost));
+    size_t written_outside = 0;
+    for (int b = 0; b < batch; ++b) {
+      for (int y = 0; y < pano->height(); ++y) {
+        const unsigned char* row = surface.data() + (static_cast<size_t>(b) * pano->height() + y) * pano->pitch();
+        if (y < h)
+          std::memcpy(host.ptr(b * h + y), row, row_bytes);
+        for (size_t i = y < h ? row_bytes : 0; supplied && i < static_cast<size_t>(pano->pitch()); ++i)
+          written_outside += row[i] != 0x5a;
+      }
+    }
+    EXPECT_EQ(written_outside, 0u) << "bytes outside the panorama in a " << route_name(route) << " canvas";
     *result = host;
   };
 
-  const std::array<OutputRoute, 3> routes = {OutputRoute::kOwned, OutputRoute::kBorrowed, OutputRoute::kPadded};
+  const std::array<OutputRoute, 4> routes = {
+      OutputRoute::kOwned, OutputRoute::kBorrowed, OutputRoute::kPadded, OutputRoute::kLarger};
   const std::vector<std::pair<const char*, BlendSettings>> blends = {
       {"one level", BlendSettings(1)}, {"four levels", BlendSettings(4)}, {"alpha", BlendSettings::Alpha(0.2f)}};
   for (const auto& [name, blend] : blends) {

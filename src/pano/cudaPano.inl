@@ -388,6 +388,9 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
   // The blend writes over image 1 in cudaFull1, and the result is then copied to the canvas -
   // unless the canvas can take it as it comes, in which case the blend writes the canvas and
   // there is nothing to copy. A canvas borrowed from the workspace is cudaFull1 to begin with.
+  // A minimized blend never writes the canvas. Its workspace is the blend ROI, and a canvas of
+  // just that size is one it could address, but the canvas holds the hard-seam baseline by now
+  // and takes only the write ROI from the blend.
   CudaMat<T_compute>& blended = *stitch_context.cudaFull1;
   const bool blend_to_canvas = !stitch_context.minimizes_blend && is_flat_like(*canvas, blended);
   BaseScalar_t<T_compute>* blend_out = blended.data_raw();
@@ -435,7 +438,8 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
       : cv::Rect(0, 0, stitch_context.cudaFull1->width(), stitch_context.cudaFull1->height());
   const int src_x = stitch_context.minimizes_blend ? write_roi.x - stitch_context.blend_roi_canvas.x : 0;
   const int src_y = stitch_context.minimizes_blend ? write_roi.y - stitch_context.blend_roi_canvas.y : 0;
-  if (blend_to_canvas)
+  // A borrowed canvas is cudaFull1 itself and holds the result already, whatever its shape.
+  if (blend_to_canvas || static_cast<const void*>(canvas->data_raw()) == blended.data_raw())
     return std::move(canvas);
   const CudaStatus copy_status = copy_roi_batched<T_compute, T_pipeline>(
       blended.surface(),
