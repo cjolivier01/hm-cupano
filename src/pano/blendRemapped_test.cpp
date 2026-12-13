@@ -1268,44 +1268,15 @@ TEST(BlendRemappedTest, NoTableFromMapsThatAreNotAsUploaded) {
 
   // A stitcher over such maps is built as it was before, without a table and without an exception.
   // Unless it is built quiet it says that it goes without: its status is ok and its frames come
-  // out the same, so nothing else tells them from frames that take half as long. Each of these
-  // gives back the size of its stitcher's mask, which is the size of the table it went without.
-  const BlendSettings one_level(1);
+  // out the same, so nothing else tells them from frames that take half as long. Every Laplacian
+  // that would have read the table says so, a pyramid as well as one level. Alpha is not asked:
+  // it builds its weights from the maps before any table, and refuses a camera whose two maps
+  // differ in size. Each of the builders below gives back the size of its stitcher's mask, which
+  // is the size of the table it went without.
   const auto expect_no_table = [](auto& pano) {
     EXPECT_TRUE(pano.status().ok()) << pano.status().message();
     EXPECT_TRUE(pano.blend_taps() == nullptr);
     return pano.soft_seam_size();
-  };
-  const auto two = [&](bool quiet) {
-    ControlMasks m = two_camera_masks(warped_rig(2).masks);
-    m.img2_row = taller(m.img2_row);
-    Pano2<uchar4, float4> pano(kBatch, one_level, m, quiet, /*minimize_blend=*/false);
-    return expect_no_table(pano);
-  };
-  const auto three = [&](bool quiet) {
-    ControlMasks3 m = three_camera_masks(rig.masks);
-    m.img1_row = taller(m.img1_row);
-    Pano3<uchar4, float4> pano(kBatch, one_level, m, quiet, 0, /*minimize_blend=*/false);
-    return expect_no_table(pano);
-  };
-  const auto four = [&](bool quiet) {
-    ControlMasksN m = warped_rig(4).masks;
-    m.img_row[3] = taller(m.img_row[3]);
-    PanoN<uchar4, float4> pano(kBatch, one_level, m, /*minimize_blend=*/false, quiet);
-    return expect_no_table(pano);
-  };
-  // And ones that do get their tables, which have nothing to say about it.
-  const auto two_with_a_table = [&](bool quiet) {
-    Pano2<uchar4, float4> pano(kBatch, one_level, two_camera_masks(warped_rig(2).masks), quiet, false);
-    EXPECT_TRUE(pano.blend_taps() != nullptr);
-  };
-  const auto three_with_a_table = [&](bool quiet) {
-    Pano3<uchar4, float4> pano(kBatch, one_level, three_camera_masks(rig.masks), quiet, 0, /*minimize_blend=*/false);
-    EXPECT_TRUE(pano.blend_taps() != nullptr);
-  };
-  const auto four_with_a_table = [&](bool quiet) {
-    PanoN<uchar4, float4> pano(kBatch, one_level, warped_rig(4).masks, /*minimize_blend=*/false, quiet);
-    EXPECT_TRUE(pano.blend_taps() != nullptr);
   };
   const auto printed = [](const auto& build, bool quiet) {
     testing::internal::CaptureStdout();
@@ -1333,15 +1304,56 @@ TEST(BlendRemappedTest, NoTableFromMapsThatAreNotAsUploaded) {
     const std::string out = printed([&](bool quiet) { mask = build(quiet); }, /*quiet=*/false);
     expect_the_line(out, line, mask, /*asked=*/true);
   };
-  expect_it_says_so(two, "CudaStitchPano: no lone-tap table");
-  expect_it_says_so(three, "CudaStitchPano3: no lone-tap table");
-  expect_it_says_so(four, "CudaStitchPanoN: no lone-tap table");
-  expect_says(two, true, "lone-tap", false);
-  expect_says(three, true, "lone-tap", false);
-  expect_says(four, true, "lone-tap", false);
-  expect_says(two_with_a_table, false, "lone-tap", false);
-  expect_says(three_with_a_table, false, "lone-tap", false);
-  expect_says(four_with_a_table, false, "lone-tap", false);
+  int laplacians = 0;
+  for (const auto& named : soft_blends()) {
+    const BlendSettings& blend = named.second;
+    if (blend.mode != BlendMode::kLaplacian)
+      continue;
+    ++laplacians;
+    SCOPED_TRACE(named.first);
+    const auto two = [&](bool quiet) {
+      ControlMasks m = two_camera_masks(warped_rig(2).masks);
+      m.img2_row = taller(m.img2_row);
+      Pano2<uchar4, float4> pano(kBatch, blend, m, quiet, /*minimize_blend=*/false);
+      return expect_no_table(pano);
+    };
+    const auto three = [&](bool quiet) {
+      ControlMasks3 m = three_camera_masks(rig.masks);
+      m.img1_row = taller(m.img1_row);
+      Pano3<uchar4, float4> pano(kBatch, blend, m, quiet, 0, /*minimize_blend=*/false);
+      return expect_no_table(pano);
+    };
+    const auto four = [&](bool quiet) {
+      ControlMasksN m = warped_rig(4).masks;
+      m.img_row[3] = taller(m.img_row[3]);
+      PanoN<uchar4, float4> pano(kBatch, blend, m, /*minimize_blend=*/false, quiet);
+      return expect_no_table(pano);
+    };
+    // And ones that do get their tables, which have nothing to say about it.
+    const auto two_with_a_table = [&](bool quiet) {
+      Pano2<uchar4, float4> pano(kBatch, blend, two_camera_masks(warped_rig(2).masks), quiet, false);
+      EXPECT_TRUE(pano.blend_taps() != nullptr);
+    };
+    const auto three_with_a_table = [&](bool quiet) {
+      Pano3<uchar4, float4> pano(kBatch, blend, three_camera_masks(rig.masks), quiet, 0, /*minimize_blend=*/false);
+      EXPECT_TRUE(pano.blend_taps() != nullptr);
+    };
+    const auto four_with_a_table = [&](bool quiet) {
+      PanoN<uchar4, float4> pano(kBatch, blend, warped_rig(4).masks, /*minimize_blend=*/false, quiet);
+      EXPECT_TRUE(pano.blend_taps() != nullptr);
+    };
+    expect_it_says_so(two, "CudaStitchPano: no lone-tap table");
+    expect_it_says_so(three, "CudaStitchPano3: no lone-tap table");
+    expect_it_says_so(four, "CudaStitchPanoN: no lone-tap table");
+    expect_says(two, true, "lone-tap", false);
+    expect_says(three, true, "lone-tap", false);
+    expect_says(four, true, "lone-tap", false);
+    expect_says(two_with_a_table, false, "lone-tap", false);
+    expect_says(three_with_a_table, false, "lone-tap", false);
+    expect_says(four_with_a_table, false, "lone-tap", false);
+  }
+  // One level, and pyramids.
+  EXPECT_GE(laplacians, 3);
 }
 
 // A table with no tap in it blends the same bytes, only slower, so nothing above tells a
