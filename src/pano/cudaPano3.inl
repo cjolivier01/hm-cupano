@@ -314,16 +314,19 @@ CudaStitchPano3<T_pipeline, T_compute>::CudaStitchPano3(
   cv::Mat seam_indexed = masks.whole_seam_mask_image;
   assert(seam_indexed.type() == CV_8UC1);
 
-  // The remappers go to the device before the seam's buffers, as in the two-camera stitcher, so
-  // that the lone-tap table is the last thing this constructor asks the device for
-  // (upload_lone_taps()).
-  assert(masks.img0_col.type() == CV_16U);
-  stitch_context_->remap_0_x = std::make_unique<CudaMat<uint16_t>>(masks.img0_col);
-  stitch_context_->remap_0_y = std::make_unique<CudaMat<uint16_t>>(masks.img0_row);
-  stitch_context_->remap_1_x = std::make_unique<CudaMat<uint16_t>>(masks.img1_col);
-  stitch_context_->remap_1_y = std::make_unique<CudaMat<uint16_t>>(masks.img1_row);
-  stitch_context_->remap_2_x = std::make_unique<CudaMat<uint16_t>>(masks.img2_col);
-  stitch_context_->remap_2_y = std::make_unique<CudaMat<uint16_t>>(masks.img2_row);
+  // The remappers go to the device once the host has accepted the masks (the alpha field below can
+  // still turn them down, and returns its status) and before the scratch buffers, as in the
+  // two-camera stitcher, so that the lone-tap table is the last thing this constructor asks the
+  // device for (upload_lone_taps()).
+  const auto upload_remappers = [this, &masks]() {
+    assert(masks.img0_col.type() == CV_16U);
+    stitch_context_->remap_0_x = std::make_unique<CudaMat<uint16_t>>(masks.img0_col);
+    stitch_context_->remap_0_y = std::make_unique<CudaMat<uint16_t>>(masks.img0_row);
+    stitch_context_->remap_1_x = std::make_unique<CudaMat<uint16_t>>(masks.img1_col);
+    stitch_context_->remap_1_y = std::make_unique<CudaMat<uint16_t>>(masks.img1_row);
+    stitch_context_->remap_2_x = std::make_unique<CudaMat<uint16_t>>(masks.img2_col);
+    stitch_context_->remap_2_y = std::make_unique<CudaMat<uint16_t>>(masks.img2_row);
+  };
 
   if (!stitch_context_->is_hard_seam()) {
     cv::Mat seam_index_for_blend = seam_indexed;
@@ -403,6 +406,8 @@ CudaStitchPano3<T_pipeline, T_compute>::CudaStitchPano3(
       }
     }
 
+    upload_remappers();
+
 #if GPU_HAS_BF16
     // Every other scalar has its own OpenCV depth, but cudaPixelTypeToCvType maps bf16 onto the
     // CV_16F codes (cudaMat.cpp), so a bf16 mask would be written as IEEE half and read as bf16.
@@ -443,6 +448,7 @@ CudaStitchPano3<T_pipeline, T_compute>::CudaStitchPano3(
               /*reuse_inputs=*/compact_workspace);
     }
   } else {
+    upload_remappers();
     // Hard-seam: single channel
     stitch_context_->cudaBlendHardSeam = std::make_unique<CudaMat<unsigned char>>(seam_indexed);
   }

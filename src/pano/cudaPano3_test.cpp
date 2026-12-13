@@ -1205,6 +1205,17 @@ TEST(CudaPano3AlphaTest, RejectsOutOfRangeFeather) {
   EXPECT_FALSE(pano.status().ok());
 }
 
+// The field's builder turns the masks down before the constructor asks the device for anything, so
+// maps that are not 16-bit come back as its status, in a build with assertions too.
+TEST(CudaPano3AlphaTest, RejectsRemapMapsThatAreNot16Bit) {
+  constexpr int w = 64, h = 16, stride = 32;
+  ControlMasks3 masks = make_strip_masks3(w, h, stride);
+  masks.img0_col.convertTo(masks.img0_col, CV_32F);
+  hm::pano::cuda::CudaStitchPano3<float4, float4> pano(1, BlendSettings::Alpha(0.2f), masks, true, 0, false, false);
+  EXPECT_EQ(pano.status().code(), cudaErrorInvalidValue);
+  EXPECT_NE(pano.status().message().find("CV_16U"), std::string::npos) << pano.status().message();
+}
+
 // The reference and fused paths share one blend dispatch, so they must agree in alpha mode too.
 TEST(CudaPano3AlphaTest, FusedMatchesReference) {
   constexpr int w = 97, h = 35, stride = 24;
