@@ -708,24 +708,30 @@ CudaStatus CudaStitchPano<T_pipeline, T_compute>::dump_soft_blend_pyramid(
   // shape of the stitcher's: a context allocates its levels on the first frame it blends and the
   // Laplacians on the first dump, and keeps both, and the stitcher's is to stay as it was.
   using BlendContext = CudaBatchLaplacianBlendContext<BaseScalar_t<T_compute>>;
-  std::unique_ptr<CudaMat<int>> lone_taps = std::move(stitch.cudaBlendLoneTaps);
-  std::unique_ptr<BlendContext> own_context = std::move(stitch.laplacian_blend_context);
-  stitch.laplacian_blend_context = std::make_unique<BlendContext>(
-      own_context->imageWidth, own_context->imageHeight, own_context->numLevels, own_context->batchSize);
+  const BlendContext& own = *stitch.laplacian_blend_context;
+  auto dump_context = std::make_unique<BlendContext>(own.imageWidth, own.imageHeight, own.numLevels, own.batchSize);
 
-  const CudaStatus status = [&]() -> CudaStatus {
-    auto blended = process_impl_current(inputImage1, inputImage2, stream, std::move(canvas));
-    // Its frames stay in the remap buffers, and the stitcher's own context never blended them.
-    stitch.scratch_holds_dumped_frames = true;
-    CUDA_RETURN_IF_ERROR(blended.status());
-    return write_soft_blend_pyramid<T_compute>(*stitch.laplacian_blend_context, directory, stream);
-  }();
+  // The stitcher's table and context while the dump has the stitcher, put back however this
+  // returns, an exception out of the image writer included. Nothing the frame queued may still be
+  // running when the dump's context goes, which is as this does.
+  struct SetAside {
+    StitchingContext<T_pipeline, T_compute>& stitch;
+    cudaStream_t stream;
+    std::unique_ptr<CudaMat<int>> lone_taps;
+    std::unique_ptr<BlendContext> context;
+    ~SetAside() {
+      cudaStreamSynchronize(stream);
+      stitch.laplacian_blend_context.swap(context);
+      stitch.cudaBlendLoneTaps = std::move(lone_taps);
+    }
+  } set_aside{stitch, stream, std::move(stitch.cudaBlendLoneTaps), std::move(dump_context)};
+  stitch.laplacian_blend_context.swap(set_aside.context);
 
-  // Nothing the frame queued may still be running when its context goes.
-  cudaStreamSynchronize(stream);
-  stitch.laplacian_blend_context = std::move(own_context);
-  stitch.cudaBlendLoneTaps = std::move(lone_taps);
-  return status;
+  auto blended = process_impl_current(inputImage1, inputImage2, stream, std::move(canvas));
+  // Its frames stay in the remap buffers, and the stitcher's own context never blended them.
+  stitch.scratch_holds_dumped_frames = true;
+  CUDA_RETURN_IF_ERROR(blended.status());
+  return write_soft_blend_pyramid<T_compute>(*stitch.laplacian_blend_context, directory, stream);
 }
 
 template <typename T_pipeline, typename T_compute>
