@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <functional>
 #include <limits>
 #include <string>
 #include <vector>
@@ -1441,9 +1442,12 @@ class OnDevice {
 
 // Frame pixels of each input type: colours across the type's range, and an alpha that is opaque
 // for most, transparent for some and neither for a few - below zero included, where the type can
-// hold one, since the kernels do not all read that the same way.
+// hold one, since the kernels do not all read that the same way. A few colours are a negative
+// zero: the blend of the buffers makes a positive one of it wherever a camera is alone, and a
+// blend that copies that camera's pixel has to as well.
 float frame_colour(std::mt19937& rng) {
-  return (static_cast<int>(rng() % 1209) - 8) * 0.25f;
+  const int step = static_cast<int>(rng() % 1209);
+  return step < 4 ? -0.0f : (step - 8) * 0.25f;
 }
 float frame_alpha(std::mt19937& rng) {
   const unsigned pick = rng() % 20;
@@ -1868,6 +1872,113 @@ void check_remapped_blends(int outside_alpha) {
   check_remapped_blend_is_the_blend_of_the_remapped<half4, half4, N, family>(outside_alpha);
   check_remapped_blend_is_the_blend_of_the_remapped<Rgb10A2, half4, N, family>(outside_alpha);
 }
+
+// What the ...Remapped entry points turn away rather than launch over: a camera with no frames,
+// without a map or with a negative grid, a missing mask, table or output, an image or a batch of
+// nothing, and a canvas that is not the blend's size or whose rows are too short for its pixels.
+template <int N, Family family>
+void check_remapped_blend_refusals() {
+  SCOPED_TRACE("cameras=" + std::to_string(N));
+  using T_in = uchar4;
+  using T_compute = float4;
+  constexpr int w = kRemappedW, h = kRemappedH, batch = kRemappedBatch;
+  const size_t pixels = static_cast<size_t>(w) * h;
+  std::mt19937 rng(8191u + N);
+  std::vector<RemappedCamera<T_in>> cameras;
+  for (int i = 0; i < N; ++i)
+    cameras.push_back(make_remapped_camera<T_in>(i, N, rng));
+  const OnDevice<float> d_mask(pixels * (family == Family::Two ? 1 : N));
+  const OnDevice<int> d_taps(std::vector<int>(pixels, kNoLoneTap));
+  const OnDevice<float> d_output(pixels * batch * 4);
+  const OnDevice<uchar4> d_canvas(pixels * batch);
+
+  struct Arguments {
+    std::array<RemapSource<T_in>, N> cameras;
+    const float* mask;
+    const int* taps;
+    float* output;
+    CudaSurface<uchar4> canvas;
+    int width, height, batch;
+  };
+  Arguments good{};
+  for (int i = 0; i < N; ++i)
+    good.cameras[i] = cameras[i].source(255);
+  good.mask = d_mask.get();
+  good.taps = d_taps.get();
+  good.output = d_output.get();
+  good.canvas = CudaSurface<uchar4>{
+      d_canvas.get(),
+      static_cast<std::uint32_t>(w),
+      static_cast<std::uint32_t>(h),
+      static_cast<std::uint32_t>(w * sizeof(uchar4))};
+  good.width = w;
+  good.height = h;
+  good.batch = batch;
+
+  const auto blend = [](const Arguments& a) -> cudaError_t {
+    if constexpr (family == Family::Two) {
+      return cudaBatchedAlphaBlendRemapped<T_in, T_compute>(
+          a.cameras[0], a.cameras[1], a.mask, a.taps, a.output, a.width, a.height, a.batch, nullptr);
+    } else if constexpr (family == Family::Three) {
+      return cudaBatchedAlphaBlendRemapped3<T_in, T_compute>(
+          a.cameras[0], a.cameras[1], a.cameras[2], a.mask, a.taps, a.output, a.width, a.height, a.batch, nullptr);
+    } else {
+      RemapSources<T_in, N> sources{};
+      for (int i = 0; i < N; ++i)
+        sources.image[i] = a.cameras[i];
+      return cudaBatchedAlphaBlendRemappedN<T_in, T_compute, N>(
+          sources, a.mask, a.taps, a.output, a.width, a.height, a.batch, nullptr);
+    }
+  };
+  const auto blend_to_canvas = [](const Arguments& a) -> cudaError_t {
+    if constexpr (family == Family::Two) {
+      return cudaBatchedAlphaBlendRemappedToCanvas<T_in, T_compute, uchar4>(
+          a.cameras[0], a.cameras[1], a.mask, a.taps, a.canvas, a.width, a.height, a.batch, nullptr);
+    } else if constexpr (family == Family::Three) {
+      return cudaBatchedAlphaBlendRemappedToCanvas3<T_in, T_compute, uchar4>(
+          a.cameras[0], a.cameras[1], a.cameras[2], a.mask, a.taps, a.canvas, a.width, a.height, a.batch, nullptr);
+    } else {
+      RemapSources<T_in, N> sources{};
+      for (int i = 0; i < N; ++i)
+        sources.image[i] = a.cameras[i];
+      return cudaBatchedAlphaBlendRemappedToCanvasN<T_in, T_compute, uchar4, N>(
+          sources, a.mask, a.taps, a.canvas, a.width, a.height, a.batch, nullptr);
+    }
+  };
+  // What is refused below is refused for the one thing that was changed.
+  EXPECT_EQ(cudaSuccess, blend(good));
+  EXPECT_EQ(cudaSuccess, blend_to_canvas(good));
+
+  enum Which { kBoth, kFlat, kCanvas };
+  const auto expect_refused = [&](const std::string& what, Which which, const std::function<void(Arguments&)>& change) {
+    SCOPED_TRACE(what);
+    Arguments changed = good;
+    change(changed);
+    if (which != kCanvas)
+      EXPECT_EQ(cudaErrorInvalidValue, blend(changed));
+    if (which != kFlat)
+      EXPECT_EQ(cudaErrorInvalidValue, blend_to_canvas(changed));
+  };
+  for (int i = 0; i < N; ++i) {
+    const std::string camera = "camera " + std::to_string(i);
+    expect_refused(camera + " without frames", kBoth, [i](Arguments& a) { a.cameras[i].src.d_ptr = nullptr; });
+    expect_refused(camera + " without a column map", kBoth, [i](Arguments& a) { a.cameras[i].mapX = nullptr; });
+    expect_refused(camera + " without a row map", kBoth, [i](Arguments& a) { a.cameras[i].mapY = nullptr; });
+    expect_refused(camera + " with a negative grid width", kBoth, [i](Arguments& a) { a.cameras[i].remapW = -1; });
+    expect_refused(camera + " with a negative grid height", kBoth, [i](Arguments& a) { a.cameras[i].remapH = -1; });
+  }
+  expect_refused("no mask", kBoth, [](Arguments& a) { a.mask = nullptr; });
+  expect_refused("no lone-tap table", kBoth, [](Arguments& a) { a.taps = nullptr; });
+  expect_refused("no width", kBoth, [](Arguments& a) { a.width = 0; });
+  expect_refused("no height", kBoth, [](Arguments& a) { a.height = 0; });
+  expect_refused("no batch", kBoth, [](Arguments& a) { a.batch = 0; });
+  expect_refused("no output", kFlat, [](Arguments& a) { a.output = nullptr; });
+  expect_refused("no canvas", kCanvas, [](Arguments& a) { a.canvas.d_ptr = nullptr; });
+  expect_refused("a wider canvas", kCanvas, [](Arguments& a) { a.canvas.width += 1; });
+  expect_refused("a taller canvas", kCanvas, [](Arguments& a) { a.canvas.height += 1; });
+  expect_refused("canvas rows too short", kCanvas, [](Arguments& a) { a.canvas.pitch -= 1; });
+  CUDA_CHECK(cudaDeviceSynchronize());
+}
 } // namespace
 
 TEST(CudaBlendRemappedTest, TwoCamerasBlendAsTheRemappedDo) {
@@ -1884,6 +1995,13 @@ TEST(CudaBlendRemappedTest, NCamerasBlendAsTheRemappedDo) {
   check_remapped_blends<5, Family::Many>(255);
   check_remapped_blends<8, Family::Many>(255);
   check_remapped_blends<4, Family::Many>(0);
+}
+
+TEST(CudaBlendRemappedTest, EntryPointsRefuseWhatTheyCannotBlend) {
+  check_remapped_blend_refusals<2, Family::Two>();
+  check_remapped_blend_refusals<3, Family::Three>();
+  check_remapped_blend_refusals<2, Family::Many>();
+  check_remapped_blend_refusals<5, Family::Many>();
 }
 
 // A lone-camera map says what the kernel's own test on the weights says, and no more.
@@ -1954,6 +2072,13 @@ TEST(CudaBlendRemappedTest, LoneTapsAreTheLoneCamerasMapEntries) {
       cudaLoneTaps(lone.data(), 4, 3, cameras, 1),
       (std::vector<int>{
           lone_tap(0, 10, 2), lone_tap(0, 11, 3), no, no, lone_tap(0, 16383, 5), no, no, no, no, no, no, no}));
+  // Nor has a ninth camera, which a tap has no number for.
+  const std::vector<HostRemapMaps> nine(kLoneTapCameraLimit + 1, cameras[1]);
+  const std::vector<unsigned char> ninth(lone.size(), static_cast<unsigned char>(kLoneTapCameraLimit));
+  EXPECT_EQ(cudaLoneTaps(ninth.data(), 4, 3, nine.data(), kLoneTapCameraLimit + 1), std::vector<int>(lone.size(), no));
+  // The eighth has one.
+  const std::vector<unsigned char> eighth(lone.size(), static_cast<unsigned char>(kLoneTapCameraLimit - 1));
+  EXPECT_EQ(cudaLoneTaps(eighth.data(), 4, 3, nine.data(), kLoneTapCameraLimit + 1)[6], lone_tap(7, 20, 30));
 }
 
 #endif

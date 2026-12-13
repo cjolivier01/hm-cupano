@@ -66,6 +66,22 @@ TEST(BlendSettingsTest, AlphaValidatesItsFraction) {
   EXPECT_EQ(alpha.roi_levels(), 0);
 }
 
+// The blends that are one kernel over the full-resolution images, which a stitcher can run with
+// each camera read through its remap maps: alpha at any feather, and a Laplacian of exactly one
+// level.
+TEST(BlendSettingsTest, OnlyAlphaAndOneLevelAreASinglePass) {
+  EXPECT_TRUE(BlendSettings::Alpha(0.0f).is_single_pass());
+  EXPECT_TRUE(BlendSettings::Alpha(0.2f).is_single_pass());
+  EXPECT_TRUE(BlendSettings(1).is_single_pass());
+  EXPECT_TRUE(BlendSettings::Laplacian(1).is_single_pass());
+
+  EXPECT_FALSE(BlendSettings(0).is_single_pass());
+  EXPECT_FALSE(BlendSettings::HardSeam().is_single_pass());
+  EXPECT_FALSE(BlendSettings::Laplacian(0).is_single_pass());
+  for (int levels : {2, 3, 11})
+    EXPECT_FALSE(BlendSettings(levels).is_single_pass()) << levels;
+}
+
 TEST(BlendSettingsTest, HardSeamFactoryMatchesTheBareZero) {
   const BlendSettings factory = BlendSettings::HardSeam();
   const BlendSettings bare = 0;
