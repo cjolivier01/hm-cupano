@@ -230,12 +230,13 @@ CudaStitchPano<T_pipeline, T_compute>::CudaStitchPano(
   // of the three stitchers the blend's is asked for first all the same.
   if constexpr (kHardSeamTapsInto<T_pipeline>) {
     if (stitch_context_->cudaBlendHardSeam) {
-      stitch_context_->cudaHardSeamTaps = upload_hard_seam_taps(
-          full_seam,
-          {detail2::kSeamLabels[0], detail2::kSeamLabels[1]},
-          {masks.img1_col, masks.img2_col},
-          {masks.img1_row, masks.img2_row},
-          canvas_manager_->canvas_positions());
+      if (hard_seam_taps_would_fit(full_seam, canvas_width, canvas_height))
+        stitch_context_->cudaHardSeamTaps = upload_hard_seam_taps(
+            full_seam,
+            {detail2::kSeamLabels[0], detail2::kSeamLabels[1]},
+            {masks.img1_col, masks.img2_col},
+            {masks.img1_row, masks.img2_row},
+            canvas_manager_->canvas_positions());
       if (!stitch_context_->cudaHardSeamTaps)
         note_missing_tap_table("CudaStitchPano", "hard-seam tap", full_seam.size(), quiet);
     }

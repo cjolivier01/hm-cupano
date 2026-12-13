@@ -793,6 +793,21 @@ inline bool hard_seam_taps_fit(const CudaMat<int>* taps, const CudaMat<T_canvas>
 }
 
 /**
+ * @brief Whether the table of this seam map would fit a stitcher's own canvas: the map is the
+ *        panorama's width and height.
+ *
+ * A table is the size of the seam map it is built from. One of another size fits no canvas the
+ * stitcher allocates (hard_seam_taps_fit()), so every such frame would go by the seam map with
+ * four bytes a seam-map pixel on the device unread. The stitchers build no table then and say so
+ * (note_missing_tap_table()). The three-camera stitcher uploads its seam map as it is handed, of
+ * whatever size. The other two stretch a smaller one to the canvas first and, in a build without
+ * assertions, keep a larger one.
+ */
+inline bool hard_seam_taps_would_fit(const cv::Mat& labels, int canvas_width, int canvas_height) {
+  return labels.cols == canvas_width && labels.rows == canvas_height;
+}
+
+/**
  * @brief Whether such a blend over `workspace` can write `canvas`: a pixel type it converts to,
  *        and the same width, height and batch size.
  *
