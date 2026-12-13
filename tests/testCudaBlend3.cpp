@@ -45,6 +45,8 @@ struct Options {
   int minimize_blend = 1;
   int compact_workspace = 0;
   int iterations = 100;
+  int borrow_output = 0;
+  bool canvas_hash = false;
   hm::pano::BlendSettings blend_settings{0};
 };
 
@@ -75,19 +77,22 @@ int run(
   hm::CudaMat<T_input> inputImage1(as_batch(hm::bench::to_input_mat<T_input>(sample_img_image_1), options.batch_size));
   hm::CudaMat<T_input> inputImage2(as_batch(hm::bench::to_input_mat<T_input>(sample_img_image_2), options.batch_size));
 
-  auto canvas = std::make_unique<hm::CudaMat<T_pipeline>>(pano.batch_size(), pano.canvas_width(), pano.canvas_height());
+  hm::bench::Canvas<T_pipeline> canvas(
+      options.borrow_output != 0, pano.batch_size(), pano.canvas_width(), pano.canvas_height());
 
-  auto blendedCanvasResult = pano.process(inputImage0, inputImage1, inputImage2, stream, std::move(canvas));
+  auto blendedCanvasResult =
+      pano.process(inputImage0, inputImage1, inputImage2, stream, canvas.take(), /*fused=*/true, canvas.borrow());
   if (!blendedCanvasResult.ok()) {
     std::cerr << blendedCanvasResult.status().message() << std::endl;
     return blendedCanvasResult.status().code();
   }
-  canvas = blendedCanvasResult.ConsumeValueOrDie();
+  canvas.put(blendedCanvasResult.ConsumeValueOrDie());
 
   cudaStreamSynchronize(stream);
 
   if (options.show) {
-    hm::utils::display_scaled_image("canvas", hm::bench::to_writable_mat(canvas->download()), 0.25, /*wait=*/true);
+    hm::utils::display_scaled_image(
+        "canvas", hm::bench::to_writable_mat(canvas.latest().download()), 0.25, /*wait=*/true);
     usleep(10000);
   }
 
@@ -99,7 +104,9 @@ int run(
 
     size_t frame_count = options.iterations > 0 ? static_cast<size_t>(options.iterations) : 100;
     for (size_t i = 0; i < frame_count; ++i) {
-      canvas = pano.process(inputImage0, inputImage1, inputImage2, stream, std::move(canvas)).ConsumeValueOrDie();
+      canvas.put(
+          pano.process(inputImage0, inputImage1, inputImage2, stream, canvas.take(), /*fused=*/true, canvas.borrow())
+              .ConsumeValueOrDie());
       cudaStreamSynchronize(stream);
     }
 
@@ -114,7 +121,10 @@ int run(
   // rather than the first one, which is what catches scratch a later frame inherits from an
   // earlier one. Without --perf there is only ever one frame and nothing changes.
   if (!options.output.empty()) {
-    cv::imwrite(options.output, hm::bench::to_writable_mat(canvas->download()));
+    cv::imwrite(options.output, hm::bench::to_writable_mat(canvas.latest().download()));
+  }
+  if (options.canvas_hash) {
+    std::cout << "Canvas hash: " << std::hex << hm::bench::canvas_hash(canvas.latest()) << std::dec << std::endl;
   }
 
   return cudaSuccess;
@@ -158,6 +168,8 @@ int main(int argc, char** argv) {
   int minimize_blend = 1;
   int compact_workspace = 0;
   int iterations = 100;
+  int borrow_output = 0;
+  bool canvas_hash = false;
   std::string pixel_types_name = "u8-f32";
 
   // Define the long options.
@@ -177,6 +189,8 @@ int main(int argc, char** argv) {
       {"compact", required_argument, 0, 'C'}, // --compact 0|1
       {"iterations", required_argument, 0, 'i'}, // --iterations <value>
       {"pixel-types", required_argument, 0, 'T'}, // --pixel-types <name>
+      {"borrow-output", required_argument, 0, 'B'}, // --borrow-output 0|1
+      {"canvas-hash", no_argument, 0, 'H'}, // --canvas-hash (flag)
       {0, 0, 0, 0} // End-of-array marker
   };
 
@@ -184,7 +198,7 @@ int main(int argc, char** argv) {
   // 's' for --show (no argument),
   // 'g:' means option 'g' requires an argument,
   // 'd:' means option 'd' requires an argument.
-  const char* short_opts = "spg:d:o:c:l:b:m:f:M:C:i:T:";
+  const char* short_opts = "spg:d:o:c:l:b:m:f:M:C:i:T:B:H";
 
   int option_index = 0;
   int opt;
@@ -211,6 +225,12 @@ int main(int argc, char** argv) {
         break;
       case 'T': // --pixel-types
         pixel_types_name = optarg;
+        break;
+      case 'B': // --borrow-output
+        borrow_output = std::atoi(optarg);
+        break;
+      case 'H': // --canvas-hash
+        canvas_hash = true;
         break;
       case 'b':
         batch_size = std::atoi(optarg);
@@ -239,7 +259,7 @@ int main(int argc, char** argv) {
                      " [--output <value>] [--levels <value>] [--batch-size <value>]"
                      " [--blend-mode hard|laplacian|alpha|auto] [--feather <fraction>] [--minimize 0|1]"
                      " [--compact 0|1] [--iterations <value>] [--pixel-types "
-                  << hm::bench::pixel_types_usage() << "]" << std::endl;
+                  << hm::bench::pixel_types_usage() << "] [--borrow-output 0|1] [--canvas-hash]" << std::endl;
         exit(EXIT_FAILURE);
       default:
         break;
@@ -322,6 +342,8 @@ int main(int argc, char** argv) {
   options.minimize_blend = minimize_blend;
   options.compact_workspace = compact_workspace;
   options.iterations = iterations;
+  options.borrow_output = borrow_output;
+  options.canvas_hash = canvas_hash;
   options.blend_settings = blend_settings;
 
   std::cout << "Pixel types: " << hm::bench::pixel_types_name(pixel_types) << std::endl;

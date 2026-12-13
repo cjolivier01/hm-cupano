@@ -128,6 +128,37 @@ def identity_map_y(width: int, height: int) -> np.ndarray:
     return np.tile(np.arange(height, dtype=np.uint16)[:, None], (1, width))
 
 
+UNMAPPED = 65535
+
+# Where --warp puts each camera vertically. A real rig's cameras do not line up.
+WARP_Y_OFFSETS = (0, 36, 12, 44, 20, 8, 28, 4)
+
+
+def warped_maps(width: int, height: int, index: int) -> tuple[np.ndarray, np.ndarray]:
+    """Maps shaped like a real rig's: the frame rolled a little and stretched away from its centre.
+
+    The grid's edges and corners then have no source pixel and are marked unmapped, about a
+    tenth of it, which an identity map never is. Nearest-neighbour, as the stitchers sample.
+    """
+    roll = np.radians(1.5 if index % 2 == 0 else -1.5)
+    stretch = 0.08
+    cx, cy = (width - 1) / 2.0, (height - 1) / 2.0
+    xs, ys = np.meshgrid(
+        np.arange(width, dtype=np.float64) - cx, np.arange(height, dtype=np.float64) - cy
+    )
+    rolled_x = xs * np.cos(roll) - ys * np.sin(roll)
+    rolled_y = xs * np.sin(roll) + ys * np.cos(roll)
+    scale = 1.0 + stretch * (rolled_x**2 + rolled_y**2) / (cx**2 + cy**2)
+    source_x = np.rint(cx + rolled_x * scale)
+    source_y = np.rint(cy + rolled_y * scale)
+    outside = (
+        (source_x < 0) | (source_x > width - 1) | (source_y < 0) | (source_y > height - 1)
+    )
+    map_x = np.where(outside, UNMAPPED, source_x).astype(np.uint16)
+    map_y = np.where(outside, UNMAPPED, source_y).astype(np.uint16)
+    return map_x, map_y
+
+
 def patterned_bgr(width: int, height: int, seed: int) -> np.ndarray:
     xs = np.tile(np.arange(width, dtype=np.uint16), (height, 1))
     ys = np.tile(np.arange(height, dtype=np.uint16)[:, None], (1, width))
@@ -180,7 +211,15 @@ def prepare_benchmark_directory(
     height: int,
     overlap: int,
     config: BenchmarkConfig | None = None,
+    warp: bool = False,
 ) -> Path:
+    """Writes the inputs, maps, positions and seam of one layout and returns its directory.
+
+    By default every map is the identity and the cameras sit in a row: no pixel of a remap grid is
+    unmapped and no camera is offset vertically, which is the cheapest case there is. With `warp`
+    the maps come from warped_maps() and the cameras from WARP_Y_OFFSETS, so the canvas has
+    unmapped borders inside each grid and rows that only some cameras reach.
+    """
     config = config or two_image_config()
     if overlap <= 0 or overlap >= width:
         raise ValueError(f"Invalid overlap={overlap} for width={width}")
@@ -196,31 +235,37 @@ def prepare_benchmark_directory(
     if config.layout not in ("2x", "3x", "nx"):
         raise ValueError(f"Unknown benchmark layout: {config.layout}")
 
-    base_directory = root / f"w{width}_h{height}_ov{overlap}"
+    base_directory = root / f"w{width}_h{height}_ov{overlap}{'_warp' if warp else ''}"
     base_directory.mkdir(parents=True, exist_ok=True)
-    map_x = identity_map_x(width, height)
-    map_y = identity_map_y(width, height)
+    y_offsets = WARP_Y_OFFSETS if warp else (0,) * len(WARP_Y_OFFSETS)
     for index in range(config.num_images):
         image_path = base_directory / shared_image_name(index)
         if not image_path.exists():
             cv2.imwrite(str(image_path), patterned_bgr(width, height, index))
         map_x_path = base_directory / f"mapping_{index:04d}_x.tif"
         map_y_path = base_directory / f"mapping_{index:04d}_y.tif"
-        if not map_x_path.exists():
+        if not map_x_path.exists() or not map_y_path.exists():
+            map_x, map_y = (
+                warped_maps(width, height, index)
+                if warp
+                else (identity_map_x(width, height), identity_map_y(width, height))
+            )
             cv2.imwrite(str(map_x_path), map_x)
-        if not map_y_path.exists():
             cv2.imwrite(str(map_y_path), map_y)
         position_path = base_directory / f"mapping_{index:04d}.tif"
         if not position_path.exists():
-            write_position_tiff(position_path, width, height, index * stride, 0)
+            write_position_tiff(
+                position_path, width, height, index * stride, y_offsets[index]
+            )
 
     canvas_width = width + (config.num_images - 1) * stride
+    canvas_height = height + max(y_offsets[: config.num_images])
     if config.layout == "2x":
         # ControlMasks::load inverts a grayscale seam: the darkest value becomes label 1 (image 1,
         # placed at x=0) and the brightest becomes label 0 (image 2, placed at x=stride). Writing
         # 255 on the left would therefore hand the left edge of the canvas to the camera that does
         # not cover it, leaving two thirds of the panorama black and disabling minimize_blend.
-        seam = np.zeros((height, canvas_width), dtype=np.uint8)
+        seam = np.zeros((canvas_height, canvas_width), dtype=np.uint8)
         seam[:, stride + overlap // 2 :] = 255
         cv2.imwrite(str(base_directory / "seam_file.png"), seam)
         return base_directory
@@ -237,7 +282,7 @@ def prepare_benchmark_directory(
             filename = f"mapping_{index:04d}{suffix}.tif"
             link_shared_input(base_directory / filename, directory / filename)
 
-    seam = np.zeros((height, canvas_width), dtype=np.uint8)
+    seam = np.zeros((canvas_height, canvas_width), dtype=np.uint8)
     for index in range(1, config.num_images):
         seam[:, index * stride + overlap // 2 :] = index
     write_indexed_seam(directory / "seam_file.png", seam)
@@ -616,6 +661,12 @@ def parse_args() -> argparse.Namespace:
         help="Fractional overlap between adjacent inputs",
     )
     parser.add_argument(
+        "--warp",
+        action="store_true",
+        help="Lay the cameras out like a real rig: warped maps with unmapped borders, and "
+        "cameras at different heights. The default is identity maps in a row.",
+    )
+    parser.add_argument(
         "--disable-cuda-graphs",
         action="store_true",
         help="Disable CUDA graph capture in the Python stitcher benchmark",
@@ -672,7 +723,7 @@ def main() -> int:
         overlap = max(128, min(width - 1, int(round(width * args.overlap_fraction))))
         for config in configurations:
             directory = prepare_benchmark_directory(
-                work_dir, width, height, overlap, config
+                work_dir, width, height, overlap, config, warp=args.warp
             )
             for levels in args.levels:
                 for pixel_types in args.pixel_types:
