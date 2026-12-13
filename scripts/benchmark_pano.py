@@ -55,6 +55,7 @@ class BenchmarkResult:
     note: str = ""
     pixel_types: str = "u8-f32"
     blend_mode: str = "auto"
+    # The C++ stitcher was asked to lend its workspace as the canvas and this configuration can.
     borrow_output: bool = False
 
 
@@ -63,6 +64,10 @@ class BenchmarkResult:
 # last of which its AMD video stages also use), so a number measured only on u8-f32 does not
 # describe the configuration most frames actually go through.
 PIXEL_TYPES = ("u8-f32", "u8-f16", "f16-f16", "rgb10-f16")
+
+# The pairs whose pipeline and compute types are the same, half4 both times. Only such a stitcher
+# has a workspace it can lend as the canvas; the others convert into a canvas the caller owns.
+LENDING_PIXEL_TYPES = ("f16-f16", "rgb10-f16")
 
 # The Triton stitchers take their canvas type from the input tensor and always accumulate in
 # float32, so only this one has a Python counterpart to compare against.
@@ -449,6 +454,18 @@ def benchmark_python(
             torch.cuda.empty_cache()
 
 
+def lends_output(pixel_types: str, blend_mode: str, levels: int) -> bool:
+    """Whether a C++ stitcher asked for a borrowed output has one to lend.
+
+    It lends its workspace where its pipeline and compute types are the same and the blend is a
+    soft one over the whole canvas. A hard seam, a minimized blend and mixed types all return a
+    canvas the caller owns. benchmark_cpp() always turns minimizing off, which leaves the types
+    and the hard seam.
+    """
+    hard_seam = blend_mode == "hard" or (blend_mode == "auto" and levels == 0)
+    return pixel_types in LENDING_PIXEL_TYPES and not hard_seam
+
+
 def benchmark_cpp(
     binary: Path,
     directory: Path,
@@ -487,6 +504,10 @@ def benchmark_cpp(
         # hstream's high-bit stage runs. An owned canvas costs a stitcher whose pipeline and
         # compute types are the same a copy of the whole canvas every frame.
         command.append("--borrow-output=1")
+    # The flag goes to every run. A stitcher with nothing to lend returns a canvas that owns its
+    # memory, which the binary hands back to it for every later frame, so such a row measures what
+    # it does without the flag. The row says which it was.
+    lent = borrow_output and lends_output(pixel_types, blend_mode, levels)
     try:
         output = run_capture(command, cwd=REPO_ROOT)
         match = re.search(r"Blend speed:\s*([0-9.]+)fps", output)
@@ -504,7 +525,7 @@ def benchmark_cpp(
             True,
             pixel_types=pixel_types,
             blend_mode=blend_mode,
-            borrow_output=borrow_output,
+            borrow_output=lent,
         )
     except Exception as exc:  # pragma: no cover - exercised through command execution
         return BenchmarkResult(
@@ -519,7 +540,7 @@ def benchmark_cpp(
             str(exc),
             pixel_types=pixel_types,
             blend_mode=blend_mode,
-            borrow_output=borrow_output,
+            borrow_output=lent,
         )
 
 
@@ -725,7 +746,8 @@ def parse_args() -> argparse.Namespace:
         "--borrow-output",
         action="store_true",
         help="Have the C++ stitchers lend their workspace as the canvas where they can, as "
-        "hstream's high-bit stage does, instead of filling one the benchmark owns.",
+        "hstream's high-bit stage does, instead of filling one the benchmark owns. The borrow "
+        "column says yes for the rows that can: f16-f16 and rgb10-f16 with a soft blend.",
     )
     parser.add_argument(
         "--disable-cuda-graphs",

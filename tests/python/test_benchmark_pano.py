@@ -176,7 +176,7 @@ def test_cpp_benchmark_passes_blend_mode_and_borrowed_output(
     assert (result.blend_mode, result.borrow_output) == ("alpha", True)
     assert commands[0][-2:] == ["--blend-mode=alpha", "--borrow-output=1"]
 
-    # A run that fails is still a row, and it still says what was asked for.
+    # A run that fails is still a row, and it is labelled the same way.
     def fail(command, cwd):
         raise RuntimeError("no such option")
 
@@ -191,6 +191,54 @@ def test_cpp_benchmark_passes_blend_mode_and_borrowed_output(
     )
     assert not result.ok
     assert (result.blend_mode, result.borrow_output) == ("alpha", True)
+
+
+@pytest.mark.parametrize(
+    ("pixel_types", "blend_mode", "levels", "lent"),
+    [
+        ("f16-f16", "auto", 1, True),
+        ("rgb10-f16", "auto", 6, True),
+        ("f16-f16", "laplacian", 3, True),
+        ("rgb10-f16", "alpha", 0, True),
+        # A hard seam returns a canvas of its own, under either name.
+        ("f16-f16", "auto", 0, False),
+        ("rgb10-f16", "hard", 0, False),
+        # So does a stitcher whose pipeline and compute types differ.
+        ("u8-f32", "auto", 6, False),
+        ("u8-f16", "alpha", 0, False),
+    ],
+)
+def test_cpp_benchmark_reports_a_borrow_only_where_the_stitcher_lends(
+    monkeypatch, tmp_path: Path, pixel_types: str, blend_mode: str, levels: int, lent: bool
+) -> None:
+    assert benchmark.cv2.imwrite(
+        str(tmp_path / "left.png"), np.zeros((8, 16, 3), dtype=np.uint8)
+    )
+    commands = []
+
+    def capture(command, cwd):
+        commands.append(command)
+        return "Blend speed: 25fps (40 ms/frame)\n"
+
+    monkeypatch.setattr(benchmark, "run_capture", capture)
+    asked = benchmark.benchmark_cpp(
+        Path("/bin/true"),
+        tmp_path,
+        levels,
+        pixel_types=pixel_types,
+        blend_mode=blend_mode,
+        borrow_output=True,
+    )
+    not_asked = benchmark.benchmark_cpp(
+        Path("/bin/true"), tmp_path, levels, pixel_types=pixel_types, blend_mode=blend_mode
+    )
+
+    # The request reaches the binary whatever the configuration; the row says yes only where
+    # the stitcher has a workspace to lend.
+    assert commands[0][-1] == "--borrow-output=1"
+    assert asked.borrow_output is lent
+    assert "--borrow-output=1" not in commands[1]
+    assert not_asked.borrow_output is False
 
 
 def test_modes_without_a_pyramid_run_once() -> None:
@@ -219,7 +267,7 @@ def test_parse_args_takes_blend_mode_and_borrowed_output(monkeypatch) -> None:
 
 
 def test_main_hands_blend_mode_and_borrowed_output_to_the_engines(
-    monkeypatch, tmp_path: Path
+    monkeypatch, tmp_path: Path, capsys
 ) -> None:
     monkeypatch.setattr(
         sys,
@@ -244,11 +292,15 @@ def test_main_hands_blend_mode_and_borrowed_output_to_the_engines(
     cpp_calls = []
     python_calls = []
 
+    # The real function over a binary that is not run, so the rows are labelled by its rule.
+    benchmark_cpp = benchmark.benchmark_cpp
+    monkeypatch.setattr(
+        benchmark, "run_capture", lambda command, cwd: "Blend speed: 100fps (10 ms/frame)\n"
+    )
+
     def cpp(binary, directory, levels, config, pixel_types, **options):
         cpp_calls.append((levels, pixel_types, options))
-        return benchmark.BenchmarkResult(
-            256, 32, levels, "2x", "cpp", 100.0, 10.0, True, pixel_types=pixel_types, **options
-        )
+        return benchmark_cpp(binary, directory, levels, config, pixel_types, **options)
 
     def python(directory, levels, device, iterations, warmup, **options):
         python_calls.append((levels, options["blend_mode"]))
@@ -266,8 +318,16 @@ def test_main_hands_blend_mode_and_borrowed_output_to_the_engines(
     assert python_calls == [(0, "alpha")]
     written = json.loads((tmp_path / "out.json").read_text())
     assert [row["blend_mode"] for row in written["summary"]] == ["alpha", "alpha"]
-    assert [row["borrow_output"] for row in written["summary"]] == [True, True]
-    assert [result["borrow_output"] for result in written["results"]] == [True, True, False]
+    # Both runs were asked to borrow. Only the stitcher whose pipeline and compute types are the
+    # same can lend, and the table and both lists of the JSON say so alike.
+    assert [row["borrow_output"] for row in written["summary"]] == [False, True]
+    assert [result["borrow_output"] for result in written["results"]] == [False, True, False]
+    table = [line.split() for line in capsys.readouterr().out.splitlines()]
+    borrow = next(line for line in table if line[:1] == ["size"]).index("borrow")
+    assert [(line[borrow - 1], line[borrow]) for line in table if line[:1] == ["256x32"]] == [
+        ("u8-f32", "no"),
+        ("rgb10-f16", "yes"),
+    ]
 
 
 def test_summary_records_blend_mode_and_borrowed_output() -> None:
