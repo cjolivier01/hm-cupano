@@ -213,11 +213,32 @@ spill frames: up to 56 bytes for three cameras, where the flat kernel has 40,
 and up to 64 for N, where the flat ones have 24. Without the bound those
 kernels take up to 58 and 54 registers and have no frame beyond the 8 bytes of
 the alpha diagnostic, so the frames are spills and not copies of the camera
-table. The bound on those three is inherited: it was timed on the flat kernels
-they stand in for, and the gathered ones have not been timed with and without
-it. The gathered downsample needs no more registers than the flat one (30 at
+table. The gathered downsample needs no more registers than the flat one (30 at
 most against 39). On SM 8.9, where nothing is bounded, no N-camera kernel has a
 stack frame.
+
+The bound on those three was timed on its own: the same build with and without
+it on the three kernels, on an Orin with 2048x1024 inputs and three levels,
+medians of five runs of 100 frames.
+
+| Layout, input and compute type, workspace | Unbounded | Bounded |
+| --- | ---: | ---: |
+| Three cameras, uchar4 to float4, standard | 2.063 ms | 1.826 ms |
+| Three cameras, half4, standard | 1.738 ms | 1.650 ms |
+| Three cameras, Rgb10A2 to half4, standard | 1.575 ms | 1.451 ms |
+| Four cameras, uchar4 to float4, standard | 2.429 ms | 2.310 ms |
+| Four cameras, half4, standard | 2.185 ms | 2.069 ms |
+| Four cameras, Rgb10A2 to half4, standard | 1.894 ms | 1.807 ms |
+| Four cameras, uchar4 to float4, compact | 3.342 ms | 3.241 ms |
+| Four cameras, half4, compact | 2.600 ms | 2.507 ms |
+| Four cameras, Rgb10A2 to half4, compact | 2.321 ms | 2.259 ms |
+
+Two cameras through the N-camera stitcher are 5.9 to 6.7% slower without the
+bound in a standard workspace and 2.6 to 3.8% in a compact one. Eleven levels
+lose the same milliseconds as three, on a longer frame. At 3840x2160 inputs and
+eleven levels a standard frame is 6.6 to 14.1% slower without it with three
+cameras and 3.9 to 4.5% with four. The half3 rows, whose kernels fit in 40
+registers already, stay within 0.6% either way at every size.
 
 The two- and three-camera kernels share their pixel functions with the flat
 kernels. The N-camera ones do not: `blend_laplacian_pixel_n_remapped()` repeats

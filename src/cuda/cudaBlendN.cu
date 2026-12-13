@@ -1509,7 +1509,14 @@ __device__ __forceinline__ Pixel<T, CHANNELS> blend_laplacian_pixel_n_remapped(
 // compact workspace runs it: `out` is the one full-resolution buffer that route still has, and it
 // is none of the cameras' frames. `gaussLow` is level 1 of every image.
 //
-// CUPANO_ORIN_LAUNCH_BOUNDS as on the kernel it stands in for, which runs this launch otherwise.
+// CUPANO_ORIN_LAUNCH_BOUNDS: left alone this kernel takes up to 48 registers at four channels
+// through six cameras and up to 54 at seven and eight, which gives an Orin SM ten or nine resident
+// blocks of the twelve it has room for. Held to 40 it spills - frames of up to 64 bytes, at eight
+// cameras - and a compact frame of three levels still goes from 3.342 to 3.241 ms at float4 from
+// uchar4, from 2.600 to 2.507 ms at half4 and from 2.321 to 2.259 ms at half4 from Rgb10A2, on an
+// Orin with four cameras at 5120x1024. With two at 3072x1024 it goes from 1.851 to 1.805, from
+// 1.480 to 1.426 and from 1.323 to 1.283 ms. The three-channel instantiations fit already and do
+// not move.
 template <typename T, typename F_T, int N_IMAGES, int CHANNELS, typename T_in>
 __global__ CUPANO_ORIN_LAUNCH_BOUNDS void FusedBatchedLaplacianBlendRemappedKernelN(
     const RemapSources<T_in, N_IMAGES> images,
@@ -1539,7 +1546,14 @@ __global__ CUPANO_ORIN_LAUNCH_BOUNDS void FusedBatchedLaplacianBlendRemappedKern
 // are read: the kernel that writes the panorama, from a tap, a frame pixel and the half-resolution
 // levels under it. OUT is as for BatchedBlendKernelN.
 //
-// CUPANO_ORIN_LAUNCH_BOUNDS as on the kernel it stands in for, which runs this launch otherwise.
+// CUPANO_ORIN_LAUNCH_BOUNDS: left alone this kernel takes up to 48 registers at four channels
+// through six cameras and up to 53 at seven and eight, which gives an Orin SM ten or nine resident
+// blocks of the twelve it has room for. Held to 40 it spills - frames of up to 48 bytes, at eight
+// cameras - and a frame of three levels still goes from 2.429 to 2.310 ms at float4 from uchar4,
+// from 2.185 to 2.069 ms at half4 and from 1.894 to 1.807 ms at half4 from Rgb10A2, on an Orin
+// with four cameras at 5120x1024. With two at 3072x1024 it goes from 1.356 to 1.270, from 1.262
+// to 1.184 and from 1.095 to 1.034 ms. The three-channel instantiations fit already and do not
+// move.
 template <typename T, typename F_T, int N_IMAGES, int CHANNELS, typename OUT, typename T_in>
 __global__ CUPANO_ORIN_LAUNCH_BOUNDS void FusedBatchedLaplacianBlendReconstructRemappedKernelN(
     const RemapSources<T_in, N_IMAGES> images,
