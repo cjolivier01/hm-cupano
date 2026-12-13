@@ -915,7 +915,11 @@ TEST(CudaPanoHardSeamTest, UnmappedSamplesComeOutBlackWithoutACanvasClear) {
   for (const bool taps : {true, false}) {
     SCOPED_TRACE(taps ? "from the tap table" : "from the seam map");
     if (!taps) {
-      ASSERT_TRUE(drop_hard_seam_taps(pano)) << "the first pass did not have a table to read";
+      // Whether the first pass had a table to read is the backend's to say. Where no hard seam
+      // reads one it went by the seam map already, and this pass would be that one again.
+      ASSERT_EQ(drop_hard_seam_taps(pano), (hm::kHardSeamTapsInto<float4>));
+      if (!hm::kHardSeamTapsInto<float4>)
+        break;
     }
     auto out_or = pano.process(*left, *right, 0, make_stale_canvas<float4>(pano.canvas_width(), pano.canvas_height()));
     ASSERT_TRUE(out_or.ok()) << out_or.status().message();

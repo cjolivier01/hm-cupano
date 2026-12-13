@@ -160,8 +160,12 @@ cv::Mat run_pano3(
     ADD_FAILURE() << pano.status().message();
     return {};
   }
-  if (!hard_seam_taps && !drop_hard_seam_taps(pano)) {
-    ADD_FAILURE() << "this stitcher had no hard-seam tap table to take away";
+  // Whether there is a table to take away is the backend's to say. Where no hard seam reads one
+  // the stitcher has none, and its frames go by the seam map with the table asked for or not.
+  if (!hard_seam_taps && drop_hard_seam_taps(pano) != hm::kHardSeamTapsInto<float4>) {
+    ADD_FAILURE()
+        << (hm::kHardSeamTapsInto<float4> ? "this stitcher had no hard-seam tap table to take away"
+                                          : "this stitcher had a hard-seam tap table no kernel reads");
     return {};
   }
 
