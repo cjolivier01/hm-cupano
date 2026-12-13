@@ -930,6 +930,12 @@ TEST(BlendRemappedTest, NoTableFromMapsThatAreNotAsUploaded) {
   EXPECT_TRUE(table(xs, ys, more_positions) == nullptr);
   EXPECT_TRUE(table(more_x, more_y, positions) == nullptr);
 
+  // A canvas with no pixels has nothing to allocate, and a table without memory is no table: a
+  // stitcher that kept one would take the tap route and read through a null pointer.
+  Taps of_nothing;
+  EXPECT_NO_THROW(of_nothing = upload_lone_taps(cv::Mat(), cudaLoneCameraMap, xs, ys, positions));
+  EXPECT_TRUE(of_nothing == nullptr);
+
   // A stitcher over such maps is built as it was before, without a table and without an exception.
   const BlendSettings one_level(1);
   const auto expect_no_table = [](auto& pano) {
