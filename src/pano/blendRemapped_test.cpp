@@ -879,13 +879,26 @@ TEST(BlendRemappedTest, TheResultGoesWhereTheCanvasCanTakeIt) {
 // the canvas the view lies inside the buffer, so its bytes can be compared. The three-camera
 // stitcher takes such an image from masks filled in memory. The two-camera one pads a narrower
 // image and asserts against a wider one, so it gets here only where assertions are compiled
-// out, and the N-camera one refuses any other size.
+// out. The N-camera one pads a narrower image too and refuses a wider one, after an assertion of
+// its own, so its staging buffer always has the canvas's shape.
 ControlMasksN with_a_wider_seam_image(ControlMasksN masks, int last_label) {
   const cv::Mat seam = masks.whole_seam_mask_indexed;
   cv::Mat wider(seam.rows, seam.cols + 6, CV_8U, cv::Scalar(last_label));
   seam.copyTo(wider(cv::Rect(0, 0, seam.cols, seam.rows)));
   masks.whole_seam_mask_indexed = wider;
   return masks;
+}
+// What the test is about: the canvas a frame came back in is a view of the buffer the result is
+// staged in, and that buffer is wider than it.
+template <class Pano, class Result>
+void expect_a_view_of_a_wider_buffer(Pano& pano, const Result& result) {
+  if (!result.ok())
+    return;
+  const auto& canvas = *result.ValueOrDie();
+  const auto& staged = *pano.workspace()[0];
+  EXPECT_FALSE(canvas.owns_memory());
+  EXPECT_EQ(static_cast<const void*>(canvas.data_raw()), static_cast<const void*>(staged.data_raw()));
+  EXPECT_LT(canvas.width(), staged.width());
 }
 TEST(BlendRemappedTest, ABorrowedCanvasOfAnotherShapeIsReturnedAsItIs) {
   for (const auto& [name, blend] : single_pass_blends()) {
@@ -895,14 +908,15 @@ TEST(BlendRemappedTest, ABorrowedCanvasOfAnotherShapeIsReturnedAsItIs) {
       const ControlMasks3 m = three_camera_masks(with_a_wider_seam_image(rig.masks, 2));
       Pano3<float4, float4> a(kBatch, blend, m, true, 0, /*minimize_blend=*/false),
           b(kBatch, blend, m, true, 0, /*minimize_blend=*/false);
-      ASSERT_NE(a.canvas_width(), m.whole_seam_mask_image.cols);
       expect_the_same_bytes_without<float4>(
           &Pano3<float4, float4>::blend_taps,
           a,
           b,
           rig.cameras,
           [fused](auto& pano, const auto& inputs, cudaStream_t stream, auto) {
-            return borrow_three(fused)(pano, inputs, stream);
+            auto result = borrow_three(fused)(pano, inputs, stream);
+            expect_a_view_of_a_wider_buffer(pano, result);
+            return result;
           });
     }
 #ifdef NDEBUG
@@ -912,13 +926,16 @@ TEST(BlendRemappedTest, ABorrowedCanvasOfAnotherShapeIsReturnedAsItIs) {
       const ControlMasks m = two_camera_masks(with_a_wider_seam_image(rig.masks, 1));
       Pano2<float4, float4> a(kBatch, blend, m, true, /*minimize_blend=*/false),
           b(kBatch, blend, m, true, /*minimize_blend=*/false);
-      ASSERT_NE(a.canvas_width(), m.whole_seam_mask_image.cols);
       expect_the_same_bytes_without<float4>(
           &Pano2<float4, float4>::blend_taps,
           a,
           b,
           rig.cameras,
-          [](auto& pano, const auto& inputs, cudaStream_t stream, auto) { return borrow_two(pano, inputs, stream); });
+          [](auto& pano, const auto& inputs, cudaStream_t stream, auto) {
+            auto result = borrow_two(pano, inputs, stream);
+            expect_a_view_of_a_wider_buffer(pano, result);
+            return result;
+          });
     }
 #endif
   }
@@ -995,8 +1012,9 @@ TEST(BlendRemappedTest, NoTableFromMapsThatAreNotAsUploaded) {
   (void)cudaGetLastError();
   EXPECT_TRUE(hm::detail::upload_tap_table(&no_tap, 1 << 20, 1 << 20) == nullptr);
   EXPECT_EQ(cudaGetLastError(), cudaSuccess);
-  // An error that was already pending is not the uploader's to clear: the constructors allocate
-  // their scratch just before the table and read none of the results.
+  // An error that was already pending is not the uploader's to clear: the constructors ask for
+  // their scratch and their maps before the table and read none of the results. One stays
+  // pending, with the code of whichever call failed last.
   void* refused = nullptr;
   EXPECT_NE(cudaMalloc(&refused, size_t{1} << 42), cudaSuccess);
   EXPECT_TRUE(hm::detail::upload_tap_table(&no_tap, 1 << 20, 1 << 20) == nullptr);
@@ -1028,9 +1046,17 @@ TEST(BlendRemappedTest, NoTableFromMapsThatAreNotAsUploaded) {
     PanoN<uchar4, float4> pano(kBatch, one_level, m, /*minimize_blend=*/false, quiet);
     expect_no_table(pano);
   };
-  // And one that does get its table, which has nothing to say about it.
-  const auto with_a_table = [&](bool quiet) {
+  // And ones that do get their tables, which have nothing to say about it.
+  const auto two_with_a_table = [&](bool quiet) {
     Pano2<uchar4, float4> pano(kBatch, one_level, two_camera_masks(warped_rig(2).masks), quiet, false);
+    EXPECT_TRUE(pano.blend_taps() != nullptr);
+  };
+  const auto three_with_a_table = [&](bool quiet) {
+    Pano3<uchar4, float4> pano(kBatch, one_level, three_camera_masks(rig.masks), quiet, 0, /*minimize_blend=*/false);
+    EXPECT_TRUE(pano.blend_taps() != nullptr);
+  };
+  const auto four_with_a_table = [&](bool quiet) {
+    PanoN<uchar4, float4> pano(kBatch, one_level, warped_rig(4).masks, /*minimize_blend=*/false, quiet);
     EXPECT_TRUE(pano.blend_taps() != nullptr);
   };
   const auto printed = [](const auto& build, bool quiet) {
@@ -1040,7 +1066,11 @@ TEST(BlendRemappedTest, NoTableFromMapsThatAreNotAsUploaded) {
     } catch (...) {
       ADD_FAILURE() << "the constructor threw";
     }
-    return testing::internal::GetCapturedStdout();
+    const std::string out = testing::internal::GetCapturedStdout();
+    // googletest prints an expectation that fails as it fails, which is into the capture.
+    if (::testing::Test::HasFailure())
+      std::cout << out;
+    return out;
   };
   const auto says = [](const std::string& out, const char* what) { return out.find(what) != std::string::npos; };
   EXPECT_TRUE(says(printed(two, false), "CudaStitchPano: no lone-tap table"));
@@ -1049,7 +1079,9 @@ TEST(BlendRemappedTest, NoTableFromMapsThatAreNotAsUploaded) {
   EXPECT_FALSE(says(printed(two, true), "lone-tap"));
   EXPECT_FALSE(says(printed(three, true), "lone-tap"));
   EXPECT_FALSE(says(printed(four, true), "lone-tap"));
-  EXPECT_FALSE(says(printed(with_a_table, false), "lone-tap"));
+  EXPECT_FALSE(says(printed(two_with_a_table, false), "lone-tap"));
+  EXPECT_FALSE(says(printed(three_with_a_table, false), "lone-tap"));
+  EXPECT_FALSE(says(printed(four_with_a_table, false), "lone-tap"));
 }
 
 // A table with no tap in it blends the same bytes, only slower, so nothing above tells a
