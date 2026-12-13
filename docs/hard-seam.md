@@ -40,8 +40,17 @@ stitchers take the route only into a canvas of the table's width and height
 (`hard_seam_taps_fit()`, `cudaMat.h`), padded rows or not. Any other canvas is rendered from the
 seam map and the remap maps and gets the bytes it got before there were tables: the panorama over
 black rows, for one of the panorama's width that is higher. Those kernels read the seam map by the
-canvas's width too, so a canvas of another width is no more right than it was; see
-[low-memory stitching](low-memory-stitching.md).
+canvas's width too, so a canvas of another width is no more right than it was. And all but the
+three-camera reference route read a label for every canvas pixel before they look at a camera's
+grid, so for the rows of a higher canvas they read past the end of the seam map, as they did
+before: the rows come out black because they are outside every grid, whatever the label read
+there. See [low-memory stitching](low-memory-stitching.md).
+
+A table is the size of the seam map it is built from, so a seam map that is not the panorama's
+width and height would give a table no canvas of the stitcher's own could take. The three-camera
+stitcher uploads its seam map as it is handed; the other two stretch a smaller one to the canvas
+first and, in a build without assertions, keep a larger one. Over such a map a stitcher builds no
+table (`hard_seam_taps_would_fit()`, `cudaMat.h`) and renders from the seam map, as before.
 
 The other kernels also stay for a stitcher that has no table. A tap numbers eight cameras and the
 kernel is compiled for two to eight, so `upload_hard_seam_taps()` returns no table for any other
@@ -54,15 +63,30 @@ the allocation or the copy fails there is no table, and where no CUDA error was 
 leaves none behind for the first frame's remap to report as its own. A stitcher that goes without
 its table for either reason has an ok status and stitches the same bytes, so unless it was built
 quiet it prints one line saying so (`note_missing_tap_table()`, `cudaMat.h`), as it does for the
-blend's table. One whose number of cameras never has a table prints nothing. Each constructor
-asks the device for the table last, after the seam map, the scratch buffers and mask of a blend
-that minimizes and the remap maps, whose allocations it does not check: a device with room for
-everything but the table then refuses the table, which a stitcher can go without, and not a
-buffer it cannot. No stitcher has this table and the blend's. And the entry point is
-compiled from the CUDA sources only, for the pixel pairs in `kHardSeamTaps` (`cudaMat.h`), which
-are the pairs the other hard-seam kernels have. On the Vulkan backend that is no pair, and a
-stitcher whose canvas type no frames can take the route into builds no table
+blend's table, and as it does over a seam map that is not the canvas's size. One whose number of
+cameras never has a table prints nothing. No stitcher has this table and the blend's. And the
+entry point is compiled from the CUDA sources only, for the pixel pairs in `kHardSeamTaps`
+(`cudaMat.h`), which are the pairs the other hard-seam kernels have. On the Vulkan backend that is
+no pair, and a stitcher whose canvas type no frames can take the route into builds no table
 (`kHardSeamTapsInto`).
+
+Each constructor asks the device for the table last, after the seam map, the scratch buffers and
+mask of a blend that minimizes and the remap maps. No constructor checks the allocations of its
+`CudaMat`s, which is all of those in the two- and three-camera stitchers; the N-camera one's mask
+and device arrays are plain allocations, which it does check, failing with a status. A device
+with room for everything the constructor asks for but the table then refuses the table, which a
+stitcher can go without, and not a buffer it cannot. That is as far as the order reaches. Two
+requests come after the constructor: the canvas `process()` allocates, on every call, for a
+caller that hands it none (a hard seam and a minimized blend never borrow one from the
+workspace), and the pyramid levels a minimized Laplacian blend of more than one level allocates
+at its first blend. A device that has room for the table and then not for one of those has given
+the table its four bytes a pixel and fails the frame with an error, where the same stitcher
+without a table would have stitched. Measured with the device capped at everything a stitcher
+asks for through its first frame less half a table, for a hard seam and a minimized three-level
+blend. Handed a canvas, a hard seam loses its table and nothing else, and so does the blend of
+two cameras; the blend of three cameras, on either route, and of four keeps its table and fails
+its first frame with out of memory, a pyramid level refused. Handed none, every one of them
+keeps its table and fails its first frame: the canvas is refused, or a pyramid level.
 
 The table costs four bytes a canvas pixel on the device, in a stitcher built with a hard seam or
 with a minimized blend that engages, in a compact workspace as in a standard one. A blend asked to
@@ -131,7 +155,12 @@ is first copied, all of it, into every thread's stack frame.
 - A hard seam under `max_output_width`: the table comes from the scaled maps and seam map, is the
   scaled canvas's size, is read, and gives the seam map's bytes.
 - A seam map that stops short of the canvas is stretched over it before the two- and N-camera
-  stitchers upload it, and the table has to come from the stretched map.
+  stitchers upload it, and the table has to come from the stretched map and be the canvas's size.
+  Every comparison of a stitcher with its table against one without checks that size first, since
+  two tables of another size are not read and compare equal.
+- A seam map two rows higher than the canvas gets no table: the three-camera stitcher on both
+  routes, and the other two in a build without assertions, are built with the seam map alone,
+  print the line, and return the bytes of a stitcher over the map cut to the canvas.
 - A blend asked to minimize over a rig it cannot minimize over keeps no seam map and no table, and
   stitches what a blend that was never asked to does. It is refused in two ways, and both are
   tested: its region is most of the canvas, or the region is small and the hard baseline would
@@ -152,3 +181,5 @@ is first copied, all of it, into every thread's stack frame.
 - In `cudaPano_test`, `cudaPano3_test` and `cudaPanoN_test`, the tests that hold unmapped samples
   to black on a canvas nobody cleared run each stitcher twice, with its table and with the table
   taken away, so the tapped kernel and the kernels that go by the seam map are both held to it.
+  Whether a stitcher had a table to take away is compared with `kHardSeamTapsInto`, so on a
+  backend that reads none the tests expect none.

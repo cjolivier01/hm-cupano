@@ -300,6 +300,13 @@ constexpr unsigned char kNoLoneCamera = 255;
  * can check: it compares the position with the frame it is handed and, where the position is
  * outside or there is no tap, goes by the mask and the maps as it would without the table.
  *
+ * That is a blend. The table has a second reader, which has nothing to fall back on:
+ * batched_remap_hard_seam_taps() (cudaRemap.h) renders a hard seam from the table of a seam map
+ * and is handed neither that map nor the remap maps, so no tap, or a tap outside the frame, is
+ * the default pixel there and final. Such a table has to hold a tap wherever the kernels that go
+ * by the seam map would copy a frame pixel. It does for frames no wider or higher than
+ * kLoneTapCoordLimit, which hard_seam_taps_cover() checks before every launch.
+ *
  * Bits 0-13 hold the frame column, bits 14-27 the row, bits 28-30 the camera, and bit 31 is
  * clear; kNoLoneTap is negative.
  */
@@ -337,7 +344,8 @@ struct HostRemapMaps final {
  *
  * A pixel gets a tap where the lone-camera map names a camera, the pixel is on that camera's
  * remap grid, and the map entry there is a position the tap has the bits for. Everything else is
- * kNoLoneTap, the unmapped marker included: those are the pixels a blend works out from the mask.
+ * kNoLoneTap, the unmapped marker included: those are the pixels a blend works out from the mask,
+ * and the pixels a hard seam rendered from the table leaves the default (kNoLoneTap).
  *
  * @param loneCamera cudaLoneCameraMap(), ...3() or ...N() of the mask, [height x width].
  * @param cameras    The maps the blend's RemapSources will carry, in the same order.

@@ -79,11 +79,12 @@ struct StitchingContextN {
 
   // Hard seam: single-channel index map for writing
   std::unique_ptr<CudaMat<unsigned char>> cudaBlendHardSeam; // indices [0..N-1]
-  // That map's lone-tap table (kNoLoneTap, cudaTypes.h), built with it: which camera owns each
-  // canvas pixel and where in its frame its remap maps put the pixel. The hard seam reads it in
-  // place of the map and the remap maps. Null where there is none to read (kHardSeamTapsInto,
-  // upload_hard_seam_taps()): the hard seam then goes by the map and the maps, as it does into a
-  // canvas that is not the table's size (hard_seam_taps_fit()).
+  // That map's lone-tap table (kNoLoneTap, cudaTypes.h), built from it, last in the constructor:
+  // which camera owns each canvas pixel and where in its frame its remap maps put the pixel. The
+  // hard seam reads it in place of the map and the remap maps. Null where there is none to read
+  // (kHardSeamTapsInto, upload_hard_seam_taps(), hard_seam_taps_would_fit()): the hard seam then
+  // goes by the map and the maps, as it does into a canvas that is not the table's size
+  // (hard_seam_taps_fit()).
   std::unique_ptr<CudaMat<int>> cudaHardSeamTaps;
 
   // Hard seam fused-kernel metadata (device-resident, length N).

@@ -222,12 +222,15 @@ CudaStitchPano<T_pipeline, T_compute>::CudaStitchPano(
     stitch_context_->cudaBlendHardSeam = std::make_unique<CudaMat<unsigned char>>(full_seam);
   }
 
-  // The hard-seam tap table, where this stitcher has a hard-seam map to render from. It is the
-  // last thing this constructor asks the device for, after the seam map, the scratch buffers and
-  // mask of a blend that minimizes and the remap maps, none of whose allocations is checked
-  // (upload_hard_seam_taps()). No stitcher gets this table and the blend's: that one is for a
-  // blend of the whole canvas, this one for a hard seam or under a blend that minimizes. In each
-  // of the three stitchers the blend's is asked for first all the same.
+  // The hard-seam tap table, where this stitcher has a hard-seam map to render from and the map
+  // is the canvas's size (hard_seam_taps_would_fit()). It is the last thing this constructor asks
+  // the device for, after the seam map, the scratch buffers and mask of a blend that minimizes
+  // and the remap maps, none of whose allocations is checked (upload_hard_seam_taps()). That is
+  // the constructor's order: a canvas process() allocates for a caller that hands it none, and a
+  // Laplacian pyramid at its first blend, are still asked for after the table. No stitcher gets
+  // this table and the blend's: that one is for a blend of the whole canvas, this one for a hard
+  // seam or under a blend that minimizes. In each of the three stitchers the blend's is asked for
+  // first all the same.
   if constexpr (kHardSeamTapsInto<T_pipeline>) {
     if (stitch_context_->cudaBlendHardSeam) {
       if (hard_seam_taps_would_fit(full_seam, canvas_width, canvas_height))

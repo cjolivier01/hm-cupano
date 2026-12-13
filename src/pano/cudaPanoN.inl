@@ -429,12 +429,16 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
       note_missing_tap_table("CudaStitchPanoN", "lone-tap", lone_tap_mask.size(), quiet);
   }
 
-  // The hard-seam tap table, where this stitcher has a hard-seam map to render from: camera i owns
-  // the pixels labelled i. It is the last thing this constructor asks the device for, after the
-  // seam map, the scratch buffers and mask of a blend that minimizes and the remap maps, none of
-  // whose allocations is checked (upload_hard_seam_taps()). No stitcher gets this table and the
-  // blend's: that one is for a blend of the whole canvas, this one for a hard seam or under a blend
-  // that minimizes. In each of the three stitchers the blend's is asked for first all the same.
+  // The hard-seam tap table, where this stitcher has a hard-seam map to render from and the map
+  // is the canvas's size (hard_seam_taps_would_fit()): camera i owns the pixels labelled i. It is
+  // the last thing this constructor asks the device for, after the seam map, the scratch buffers
+  // of a blend that minimizes and the remap maps, whose allocations are not checked, and after
+  // that blend's mask and the device arrays, whose allocations are (upload_hard_seam_taps()).
+  // That is the constructor's order: a canvas process() allocates for a caller that hands it
+  // none, and a Laplacian pyramid at its first blend, are still asked for after the table. No
+  // stitcher gets this table and the blend's: that one is for a blend of the whole canvas, this
+  // one for a hard seam or under a blend that minimizes. In each of the three stitchers the
+  // blend's is asked for first all the same.
   if constexpr (kHardSeamTapsInto<T_pipeline>) {
     if (stitch_context_->cudaBlendHardSeam) {
       std::vector<unsigned char> camera_labels(n);

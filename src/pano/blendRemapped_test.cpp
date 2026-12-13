@@ -2320,6 +2320,10 @@ bool holds_a_picture(const std::vector<unsigned char>& bytes) {
 // Three of them, which differ from the table in height alone, in width alone and in both. One has
 // the panorama's width and a row more, which is what a caller whose surface height is rounded up
 // hands in: it gets the panorama and black under it, the row being outside every camera's grid.
+// For that row every route but the three-camera reference one reads its labels past the end of
+// the seam map, as it did before there were tables: those kernels read a label for each canvas
+// pixel before they look at a grid. The row is black whatever they read there, which is why the
+// result can be held to. What the case shows is that the table is not read past its own end.
 // One is a column narrower, and one a column wider and a row shorter. Those two are wrong under
 // any kernel, since the seam map is read by the canvas's width as well, but it is the same wrong,
 // and having no more pixels than the panorama they have every label they read inside the map.
