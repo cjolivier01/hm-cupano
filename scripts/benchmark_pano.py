@@ -87,6 +87,11 @@ PYTHON_PIXEL_TYPES = "u8-f32"
 # The input sizes of a sweep that is not given any: three small ones, then 4K and 8K frames.
 DEFAULT_SIZES = ((512, 256), (1024, 512), (2048, 1024), (3840, 2160), (7680, 4320))
 
+# The note of a Python point that was asked for a CUDA graph and ran without one. The stitcher
+# takes a capture that fails, or a device that has none, as a reason to run every frame eagerly,
+# so the point has a frame rate, and it is the eager path's.
+NO_CUDA_GRAPH = "cuda_graphs=off (asked for, none captured)"
+
 # What --blend-mode asks both engines for. "auto" is their reading of a bare level count: 0 is a
 # hard seam and anything else a Laplacian pyramid of that depth.
 BLEND_MODES = ("auto", "hard", "laplacian", "alpha")
@@ -565,13 +570,10 @@ def benchmark_python(
                 torch.cuda.synchronize(device)
         elapsed = time.perf_counter() - start
         fps = iterations / elapsed
-        note = (
-            "cuda_graphs=on"
-            if enable_cuda_graphs
-            and device.type == "cuda"
-            and torch.version.hip is None
-            else "cuda_graphs=off"
-        )
+        if not enable_cuda_graphs:
+            note = "cuda_graphs=off"
+        else:
+            note = "cuda_graphs=on" if stitcher.cuda_graph_captured else NO_CUDA_GRAPH
         return BenchmarkResult(
             width,
             height,
@@ -893,6 +895,13 @@ def failure_lines(results: Iterable[BenchmarkResult]) -> list[str]:
     ]
 
 
+def no_graph_lines(results: Iterable[BenchmarkResult]) -> list[str]:
+    """The Python points whose frame rate is not the CUDA-graph path's they were asked for."""
+    points = [point_name(result) for result in results if result.note == NO_CUDA_GRAPH]
+    why = " (none captured, so these are eager frame rates)"
+    return [points_line("python ran without a CUDA graph", why, points)] if points else []
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Benchmark 2x, 3x, and Nx C++ pano binaries against the Python Triton backends"
@@ -1107,7 +1116,7 @@ def main() -> int:
         rows = summarize_rows(results)
         if rows:
             print_table(rows)
-        for line in failure_lines(results):
+        for line in failure_lines(results) + no_graph_lines(results):
             print(line)
 
     if args.output_json:

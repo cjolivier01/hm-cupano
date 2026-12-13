@@ -398,7 +398,15 @@ def test_main_hands_blend_mode_and_borrowed_output_to_the_engines(
     def python(directory, size, levels, device, iterations, warmup, **options):
         python_calls.append((size, levels, options["blend_mode"]))
         return benchmark.BenchmarkResult(
-            *size, levels, "2x", "python", 50.0, 20.0, True, blend_mode=options["blend_mode"]
+            *size,
+            levels,
+            "2x",
+            "python",
+            50.0,
+            20.0,
+            True,
+            benchmark.NO_CUDA_GRAPH,
+            blend_mode=options["blend_mode"],
         )
 
     monkeypatch.setattr(benchmark, "benchmark_cpp", cpp)
@@ -416,11 +424,19 @@ def test_main_hands_blend_mode_and_borrowed_output_to_the_engines(
     # same can lend, and the table and both lists of the JSON say so alike.
     assert [row["borrow_output"] for row in written["summary"]] == [False, True]
     assert [result["borrow_output"] for result in written["results"]] == [False, True, False]
-    table = [line.split() for line in capsys.readouterr().out.splitlines()]
+    out = capsys.readouterr().out.splitlines()
+    table = [line.split() for line in out]
     borrow = next(line for line in table if line[:1] == ["size"]).index("borrow")
     assert [(line[borrow - 1], line[borrow]) for line in table if line[:1] == ["256x32"]] == [
         ("u8-f32", "no"),
         ("rgb10-f16", "yes"),
+    ]
+    # The Python point has a number, so the table cannot say that it is not the graph's.
+    assert [result["note"] for result in written["results"]] == ["", "", benchmark.NO_CUDA_GRAPH]
+    assert out[-2:] == [
+        "python ran without a CUDA graph at 1 point "
+        "(none captured, so these are eager frame rates): 256x32 2x levels=0",
+        f"JSON written to: {tmp_path / 'out.json'}",
     ]
 
 
@@ -896,6 +912,23 @@ def test_failed_points_are_listed_with_their_reasons() -> None:
         ]
 
 
+def test_python_points_without_their_graph_share_a_line() -> None:
+    def python(configuration: str, note: str) -> benchmark.BenchmarkResult:
+        return benchmark.BenchmarkResult(
+            3840, 2160, 6, configuration, "python", 50.0, 20.0, True, note
+        )
+
+    results = [python("2x", "cuda_graphs=on"), python("n2", "cuda_graphs=off")]
+    assert benchmark.no_graph_lines(results) == []
+    results += [python(f"n{cameras}", benchmark.NO_CUDA_GRAPH) for cameras in (3, 4)]
+    assert benchmark.no_graph_lines(results) == [
+        "python ran without a CUDA graph at 2 points "
+        "(none captured, so these are eager frame rates): "
+        "3840x2160 n3 levels=6, 3840x2160 n4 levels=6"
+    ]
+    assert benchmark.failure_lines(results) == []
+
+
 def test_reasons_that_differ_in_their_numbers_share_a_line() -> None:
     def out_of_memory(tried: str, free: str, used: str) -> str:
         return (
@@ -1000,11 +1033,7 @@ def test_python_n_benchmark_uses_generic_n_api(monkeypatch, tmp_path: Path) -> N
         "load_python_inputs_n",
         lambda directory, device, count: [f"input-{index}" for index in range(count)],
     )
-    monkeypatch.setattr(
-        benchmark,
-        "torch",
-        SimpleNamespace(inference_mode=nullcontext, version=SimpleNamespace(hip=None)),
-    )
+    monkeypatch.setattr(benchmark, "torch", SimpleNamespace(inference_mode=nullcontext))
 
     class Masks:
         def __init__(self, directory, count):
@@ -1016,6 +1045,7 @@ def test_python_n_benchmark_uses_generic_n_api(monkeypatch, tmp_path: Path) -> N
 
     class Stitcher:
         instance = None
+        cuda_graph_captured = False
 
         def __init__(self, **kwargs):
             self.kwargs = kwargs
@@ -1042,6 +1072,7 @@ def test_python_n_benchmark_uses_generic_n_api(monkeypatch, tmp_path: Path) -> N
 
     assert result.ok
     assert result.configuration == "n4"
+    assert result.note == "cuda_graphs=off"
     assert Stitcher.instance.kwargs["num_levels"] == 6
     assert Stitcher.instance.kwargs["backend"] == "triton"
     # No mode named: the stitcher reads the level count the way it always has.
@@ -1063,6 +1094,25 @@ def test_python_n_benchmark_uses_generic_n_api(monkeypatch, tmp_path: Path) -> N
     assert result.ok
     assert Stitcher.instance.kwargs["blend_mode"] == "alpha"
     assert result.blend_mode == "alpha"
+
+    # The note says what the stitcher did, not what it was asked for: a capture that fails
+    # leaves it running every frame eagerly, and that frame rate is not the graph's.
+    notes = []
+    for captured in (True, False):
+        monkeypatch.setattr(Stitcher, "cuda_graph_captured", captured)
+        result = benchmark.benchmark_python(
+            tmp_path,
+            (16, 8),
+            6,
+            SimpleNamespace(type="cpu"),
+            iterations=2,
+            warmup=1,
+            enable_cuda_graphs=True,
+            config=config,
+        )
+        assert result.ok and Stitcher.instance.kwargs["enable_cuda_graphs"] is True
+        notes.append(result.note)
+    assert notes == ["cuda_graphs=on", benchmark.NO_CUDA_GRAPH]
 
     # A frame that raises is a failed point. Its reason is the first line of what was raised.
     def out_of_memory(self, inputs):

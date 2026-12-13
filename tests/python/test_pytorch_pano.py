@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 from PIL import Image
 import torch
 import tifffile
 
+import cupano.pano
 from cupano import (
     CanvasInfo,
     ControlMasks,
@@ -167,6 +170,90 @@ def test_cuda_pano_hard_seam_matches_expected_selection(device: torch.device) ->
     expected[:, :, :192, :] = image1[:, :, :192, :]
     expected[:, :, 192:, :] = image2[:, :, 64:, :]
     assert_tensor_equal(out, expected)
+
+
+def test_stitchers_say_whether_a_cuda_graph_was_captured(device: torch.device) -> None:
+    width = 48
+    height = 24
+    seam = np.zeros((height, width), dtype=np.uint8)
+    seam[:, 24:] = 1
+    image = constant_image(width, height, (10.0, 20.0, 30.0, 255.0), device)
+    two = make_two_masks(width, height, seam, 0)
+    several = make_n_masks([(width, height)] * 2, [(0, 0)] * 2, seam)
+
+    for graphs in (True, False):
+        pano = CudaStitchPano(1, 0, two, quiet=True, enable_cuda_graphs=graphs)
+        pano_n = CudaStitchPanoN(1, 0, several, quiet=True, enable_cuda_graphs=graphs)
+        # Nothing is captured before the first frame, and never without CUDA or when turned
+        # off. Whether a capture that was tried succeeded is the installation's affair, and
+        # the stitcher says which it was: it has a graph, or has given up on having one.
+        assert not pano.cuda_graph_captured and not pano_n.cuda_graph_captured
+        pano.process(image, image)
+        pano_n.process([image, image])
+        if graphs and cupano.pano._cuda_graphs_supported(device):
+            assert pano.cuda_graph_captured is not pano._graph_disabled
+            assert pano_n.cuda_graph_captured is not pano_n._graph_disabled
+        else:
+            assert not pano.cuda_graph_captured and not pano_n.cuda_graph_captured
+
+
+@pytest.mark.parametrize("captures", (True, False))
+def test_stitchers_tell_a_capture_from_one_that_failed(monkeypatch, captures: bool) -> None:
+    # Both outcomes on any machine: the device is said to have CUDA graphs, and the capture
+    # either fails, as torch's does for some blends, or hands back a graph that replays by
+    # running the frame.
+    cpu = torch.device("cpu")
+    width = 48
+    height = 24
+    seam = np.zeros((height, width), dtype=np.uint8)
+    seam[:, 24:] = 1
+    left = constant_image(width, height, (10.0, 20.0, 30.0, 255.0), cpu)
+    right = constant_image(width, height, (100.0, 110.0, 120.0, 255.0), cpu)
+    two = make_two_masks(width, height, seam, 0)
+    several = make_n_masks([(width, height)] * 2, [(0, 0)] * 2, seam)
+    eager = CudaStitchPano(1, 0, two, quiet=True, enable_cuda_graphs=False)
+    eager_n = CudaStitchPanoN(1, 0, several, quiet=True, enable_cuda_graphs=False)
+    expected = eager.process(left, right)
+    expected_n = eager_n.process([left, right])
+    # The frame is a stitch of both inputs, so one that comes back equal to it was run.
+    assert not torch.equal(expected, left) and not torch.equal(expected, right)
+
+    def capture(stitcher, key, inputs: list[torch.Tensor], run) -> cupano.pano._GraphState:
+        if not captures:
+            raise RuntimeError("CUDA error: operation failed due to a previous error")
+        statics = [torch.empty_like(image) for image in inputs]
+        size = (1, stitcher.canvas_height(), stitcher.canvas_width(), inputs[0].shape[-1])
+        output = torch.empty(size, dtype=inputs[0].dtype)
+        graph = SimpleNamespace(replay=lambda: run(statics, output))
+        return cupano.pano._GraphState(key, graph, statics, output)
+
+    monkeypatch.setattr(cupano.pano, "_cuda_graphs_supported", lambda device: True)
+    monkeypatch.setattr(
+        CudaStitchPano,
+        "_capture_graph",
+        lambda self, first, second: capture(
+            self,
+            self._graph_key(first, second),
+            [first, second],
+            lambda statics, output: self._process_impl(*statics, output),
+        ),
+    )
+    monkeypatch.setattr(
+        CudaStitchPanoN,
+        "_capture_graph",
+        lambda self, inputs: capture(self, self._graph_key(inputs), inputs, self._process_impl),
+    )
+
+    pano = CudaStitchPano(1, 0, two, quiet=True, enable_cuda_graphs=True)
+    pano_n = CudaStitchPanoN(1, 0, several, quiet=True, enable_cuda_graphs=True)
+    assert not pano.cuda_graph_captured and not pano_n.cuda_graph_captured
+    # Twice: the first frame captures or gives up, the second replays or runs as the first.
+    for _ in range(2):
+        assert_tensor_equal(pano.process(left, right), expected)
+        assert_tensor_equal(pano_n.process([left, right]), expected_n)
+        assert pano.cuda_graph_captured is captures and pano_n.cuda_graph_captured is captures
+        # A capture that failed is not tried again, and the frame is run without a graph.
+        assert pano._graph_disabled is not captures and pano_n._graph_disabled is not captures
 
 
 def test_cuda_pano_soft_seam_single_level_matches_binary_mask(
