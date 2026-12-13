@@ -607,6 +607,23 @@ template <typename T_pipeline, typename T_compute>
 inline constexpr bool kStitcherAlphaBlendRemaps = kAlphaBlendRemaps<T_pipeline, T_compute> ||
     (std::is_same_v<T_pipeline, half4> && kAlphaBlendRemaps<Rgb10A2, T_compute>);
 
+namespace detail {
+/// Uploads a table of `width` x `height` taps, or returns null when the device will not take it.
+/// The allocation and the copy are checked here, and the CUDA runtime's record of a failure is
+/// cleared: a CudaMat built from a cv::Mat looks at neither result, and an error nobody has read
+/// stays with the thread until the next cudaGetLastError(). That would be the first frame's
+/// remap, which would report it as its own.
+inline std::unique_ptr<CudaMat<int>> upload_tap_table(const int* taps, int width, int height) {
+  const cv::Mat host(height, width, CV_32S, const_cast<int*>(taps));
+  auto table = std::make_unique<CudaMat<int>>(host, /*copy=*/false);
+  if (table->is_valid() &&
+      cudaMemcpy(table->data(), taps, host.total() * sizeof(int), cudaMemcpyHostToDevice) == cudaSuccess)
+    return table;
+  (void)cudaGetLastError();
+  return nullptr;
+}
+} // namespace detail
+
 /**
  * @brief Uploads the lone-tap table (kNoLoneTap, cudaTypes.h) of a soft-seam mask over cameras
  *        with these remap maps.
@@ -618,8 +635,9 @@ inline constexpr bool kStitcherAlphaBlendRemaps = kAlphaBlendRemaps<T_pipeline, 
  *                     which is how the uploader copies them.
  * @param positions    Where each camera's remap grid sits on the canvas the mask covers.
  * @return The table, or null where there is none to be had: maps that are not as above, or a
- *         table that could not be allocated. A stitcher without a table remaps each camera into
- *         its buffer first, which needs none, and nothing is thrown or reported.
+ *         table the device would not allocate or take. A stitcher without a table remaps each
+ *         camera into its buffer first, which needs none. Nothing is thrown or reported, and no
+ *         CUDA error is left for a later call to find (detail::upload_tap_table()).
  */
 template <typename LoneCameras>
 inline std::unique_ptr<CudaMat<int>> upload_lone_taps(
@@ -644,12 +662,13 @@ inline std::unique_ptr<CudaMat<int>> upload_lone_taps(
   cv::Mat weights;
   device_mask.convertTo(weights, CV_32F);
   const std::vector<unsigned char> lone = lone_cameras(weights.ptr<float>(), weights.total());
-  std::vector<int> taps =
-      cudaLoneTaps(lone.data(), weights.cols, weights.rows, cameras.data(), static_cast<int>(cameras.size()));
-  auto table = std::make_unique<CudaMat<int>>(cv::Mat(weights.rows, weights.cols, CV_32S, taps.data()));
-  if (!table->is_valid())
-    return nullptr;
-  return table;
+  const int width = weights.cols;
+  const int height = weights.rows;
+  // Four bytes a mask channel and pixel on the host, not needed while the table is built.
+  weights.release();
+  const std::vector<int> taps =
+      cudaLoneTaps(lone.data(), width, height, cameras.data(), static_cast<int>(cameras.size()));
+  return detail::upload_tap_table(taps.data(), width, height);
 }
 
 /**

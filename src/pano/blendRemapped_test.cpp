@@ -936,6 +936,14 @@ TEST(BlendRemappedTest, NoTableFromMapsThatAreNotAsUploaded) {
   EXPECT_NO_THROW(of_nothing = upload_lone_taps(cv::Mat(), cudaLoneCameraMap, xs, ys, positions));
   EXPECT_TRUE(of_nothing == nullptr);
 
+  // Nor is a table the device will not take: 2^40 taps are four tebibytes. The refused allocation
+  // must not stay behind as this thread's last CUDA error either. The stitcher that then remaps
+  // first would find it at the end of its first remap and report it as that frame's.
+  int no_tap = kNoLoneTap;
+  (void)cudaGetLastError();
+  EXPECT_TRUE(hm::detail::upload_tap_table(&no_tap, 1 << 20, 1 << 20) == nullptr);
+  EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+
   // A stitcher over such maps is built as it was before, without a table and without an exception.
   const BlendSettings one_level(1);
   const auto expect_no_table = [](auto& pano) {
