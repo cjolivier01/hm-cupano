@@ -1982,10 +1982,15 @@ TEST(HardSeamTapsTest, ASeamMapShortOfTheCanvasIsStretchedFirst) {
   }
 }
 
+// What the line a stitcher without its table prints gives as the reason, where the reason is that
+// its seam map is not the canvas's size.
+constexpr char kSeamMapOfAnotherSize[] = "the seam map is that size and the canvas is not";
+
 // A seam map that is not the canvas's size gets no table. A table is the size of its seam map,
 // and one of another size fits no canvas the stitcher allocates (hard_seam_taps_fit()): every
 // frame would go by the seam map with four bytes a pixel on the device unread. The stitcher is
-// built with its seam map and without a table, and unless it is built quiet it says so.
+// built with its seam map and without a table, and unless it is built quiet it says so and says
+// that the seam map's size is why.
 //
 // The seam map here is two rows higher than the canvas, or a column wider. The kernels that go by
 // the seam map find a label by the canvas's width, so what they render of a larger map is the
@@ -2029,6 +2034,7 @@ TEST(HardSeamTapsTest, ASeamMapThatIsNotTheCanvasSizeGetsNoTable) {
           auto over_the_larger_map = build(/*larger=*/true, /*quiet=*/false);
           const std::string out = testing::internal::GetCapturedStdout();
           EXPECT_NE(out.find(line), std::string::npos) << "\"" << line << "\" in what was printed: \"" << out << "\"";
+          EXPECT_NE(out.find(kSeamMapOfAnotherSize), std::string::npos) << "printed: \"" << out << "\"";
           testing::internal::CaptureStdout();
           auto built_quiet = build(/*larger=*/true, /*quiet=*/true);
           const std::string quiet_out = testing::internal::GetCapturedStdout();
@@ -2098,6 +2104,7 @@ TEST(HardSeamTapsTest, ASeamMapThatIsNotTheCanvasSizeGetsNoTable) {
     const auto over_the_shorter_map = build(/*shorter=*/true, /*quiet=*/false);
     const std::string out = testing::internal::GetCapturedStdout();
     EXPECT_NE(out.find(line), std::string::npos) << "\"" << line << "\" in what was printed: \"" << out << "\"";
+    EXPECT_NE(out.find(kSeamMapOfAnotherSize), std::string::npos) << "printed: \"" << out << "\"";
     testing::internal::CaptureStdout();
     const auto built_quiet = build(/*shorter=*/true, /*quiet=*/true);
     const std::string quiet_out = testing::internal::GetCapturedStdout();
@@ -2281,10 +2288,12 @@ TEST(HardSeamTapsTest, AStitcherOverMapsThatAreNotAsUploadedHasNoTable) {
         EXPECT_EQ(out.find(what) != std::string::npos, expected)
             << "\"" << what << "\" in what was printed: \"" << out << "\"";
       };
-  // The line, from a stitcher without its table that was not built quiet, and nothing about a
-  // table from one that was built quiet or has its table.
+  // The line, from a stitcher without its table that was not built quiet, which does not put it
+  // down to the size of a seam map that is the canvas's size, and nothing about a table from one
+  // that was built quiet or has its table.
   const auto expect_it_says_so = [&](const auto& build, const SeamCase& seam, const char* line) {
     expect_says(build, seam, /*table=*/false, /*quiet=*/false, line, true);
+    expect_says(build, seam, /*table=*/false, /*quiet=*/false, kSeamMapOfAnotherSize, false);
     expect_says(build, seam, /*table=*/false, /*quiet=*/true, "tap table", false);
     expect_says(build, seam, /*table=*/true, /*quiet=*/false, "tap table", false);
   };

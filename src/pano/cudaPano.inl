@@ -233,7 +233,8 @@ CudaStitchPano<T_pipeline, T_compute>::CudaStitchPano(
   // first all the same.
   if constexpr (kHardSeamTapsInto<T_pipeline>) {
     if (stitch_context_->cudaBlendHardSeam) {
-      if (hard_seam_taps_would_fit(full_seam, canvas_width, canvas_height))
+      const bool fits = hard_seam_taps_would_fit(full_seam, canvas_width, canvas_height);
+      if (fits)
         stitch_context_->cudaHardSeamTaps = upload_hard_seam_taps(
             full_seam,
             {detail2::kSeamLabels[0], detail2::kSeamLabels[1]},
@@ -241,7 +242,7 @@ CudaStitchPano<T_pipeline, T_compute>::CudaStitchPano(
             {masks.img1_row, masks.img2_row},
             canvas_manager_->canvas_positions());
       if (!stitch_context_->cudaHardSeamTaps)
-        note_missing_tap_table("CudaStitchPano", "hard-seam tap", full_seam.size(), quiet);
+        note_missing_tap_table("CudaStitchPano", "hard-seam tap", full_seam.size(), quiet, fits);
     }
   }
 }

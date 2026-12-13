@@ -443,12 +443,13 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
     if (stitch_context_->cudaBlendHardSeam) {
       std::vector<unsigned char> camera_labels(n);
       std::iota(camera_labels.begin(), camera_labels.end(), static_cast<unsigned char>(0));
-      if (hard_seam_taps_would_fit(seam_index_padded, canvas_w, canvas_h))
+      const bool fits = hard_seam_taps_would_fit(seam_index_padded, canvas_w, canvas_h);
+      if (fits)
         stitch_context_->cudaHardSeamTaps = upload_hard_seam_taps(
             seam_index_padded, camera_labels, masks.img_col, masks.img_row, canvas_manager_->canvas_positions());
       // A stitcher of one camera, or of more than a tap can number, has no table to go without.
       if (!stitch_context_->cudaHardSeamTaps && n >= 2 && n <= kLoneTapCameraLimit)
-        note_missing_tap_table("CudaStitchPanoN", "hard-seam tap", seam_index_padded.size(), quiet);
+        note_missing_tap_table("CudaStitchPanoN", "hard-seam tap", seam_index_padded.size(), quiet, fits);
     }
   }
 }
