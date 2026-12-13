@@ -608,16 +608,22 @@ std::vector<T> alpha_blend_row_n(
 // to that image alone and the result is its term of the sum: `1 * value + 0.0`, the value itself
 // except that -0.0 comes out +0.0, with that image's alpha. The others are not consulted, so
 // neither a negative nor a NaN in them can show.
+//
+// An infinite weight is the one size that does not normalize: divided by itself it is NaN. The
+// kernel does not divide a lone weight and has to return that image all the same. The others
+// carry the higher alpha, so a kernel that divides shows it at four channels by falling back to
+// one of them, and at three by the NaN itself.
 template <typename T, int N, int C>
 void check_lone_weight_is_that_image_n() {
   const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float infinity = std::numeric_limits<float>::infinity();
   constexpr float kWeightedAlpha = 128.0f;
   constexpr float kOtherAlpha = 255.0f;
   for (bool in_place : {false, true}) {
     std::vector<std::vector<float>> images(N);
     std::vector<float> mask, expected;
     for (int owner = 0; owner < N; ++owner) {
-      for (float weight : {1.0f, 0.5f, 2.0f, 0.25f}) {
+      for (float weight : {1.0f, 0.5f, 2.0f, 0.25f, infinity}) {
         for (float weighted : {-0.0f, 0.0f, 7.5f, -2.0f}) {
           for (float other : {5.0f, -5.0f, -0.0f, nan}) {
             for (int image = 0; image < N; ++image) {
@@ -646,6 +652,41 @@ void check_lone_weight_is_that_image_n() {
       EXPECT_TRUE(same_bits(out[i], want[i]))
           << "N=" << N << " C=" << C << " in_place=" << in_place << " pixel " << i / C << " channel " << i % C
           << ": got " << widen(out[i]) << ", want " << widen(want[i]);
+    }
+  }
+}
+
+// The fused kernels have a copy of that rule, which a pyramid runs at every level but its
+// coarsest. One image with an infinite weight over the whole canvas has it at every level of the
+// mask pyramid too, and the blend has to be bit for bit what a weight of 1 gives. Every alpha is
+// 255 here, so a kernel that divides falls back to image 0 at four channels: the other owners
+// are the ones that show it.
+template <typename T, int C>
+void check_lone_infinite_weight_is_a_weight_of_one_n() {
+  constexpr int n = 4, w = 64, h = 24;
+  std::vector<std::vector<float>> images(n);
+  for (int image = 0; image < n; ++image)
+    images[image] = make_batch_slice(w, h, C, 3 + 5 * image);
+  for (int owner = 0; owner < n; ++owner) {
+    std::vector<float> one(static_cast<size_t>(w) * h * n, 0.0f), infinite(one.size(), 0.0f);
+    for (size_t i = owner; i < one.size(); i += n) {
+      one[i] = 1.0f;
+      infinite[i] = std::numeric_limits<float>::infinity();
+    }
+    for (int levels : {2, 4}) {
+      for (bool reuse_inputs : {false, true}) {
+        SCOPED_TRACE(
+            "channels=" + std::to_string(C) + " owner=" + std::to_string(owner) + " levels=" + std::to_string(levels) +
+            " reuse_inputs=" + std::to_string(reuse_inputs));
+        const std::vector<float> want = run_blend_n<T, n, C>(images, one, w, h, levels, 1, reuse_inputs);
+        const std::vector<float> got = run_blend_n<T, n, C>(images, infinite, w, h, levels, 1, reuse_inputs);
+        ASSERT_EQ(got.size(), want.size());
+        for (size_t i = 0; i < want.size(); ++i) {
+          ASSERT_FALSE(std::isnan(want[i])) << "the fixture is not supposed to produce NaN, element " << i;
+          ASSERT_TRUE(same_bits(got[i], want[i]))
+              << "pixel " << i / C << " channel " << i % C << ": got " << got[i] << ", want " << want[i];
+        }
+      }
     }
   }
 }
@@ -864,6 +905,14 @@ TEST(CudaBlendNAlphaTest, LoneWeightIsThatImageWhateverItsSizeHalf) {
   check_lone_weight_is_that_image_n<__half, 2, 4>();
   check_lone_weight_is_that_image_n<__half, 3, 3>();
   check_lone_weight_is_that_image_n<__half, 4, 4>();
+}
+TEST(CudaBlendNAlphaTest, LoneInfiniteWeightIsAWeightOfOneAtEveryLevel) {
+  check_lone_infinite_weight_is_a_weight_of_one_n<float, 3>();
+  check_lone_infinite_weight_is_a_weight_of_one_n<float, 4>();
+}
+TEST(CudaBlendNAlphaTest, LoneInfiniteWeightIsAWeightOfOneAtEveryLevelHalf) {
+  check_lone_infinite_weight_is_a_weight_of_one_n<__half, 3>();
+  check_lone_infinite_weight_is_a_weight_of_one_n<__half, 4>();
 }
 TEST(CudaBlendNWeightTest, UnweightedImageHasNoSay) {
   check_unweighted_image_has_no_say_n<float, 3>();
