@@ -1885,63 +1885,19 @@ static cudaError_t laplacian_blend_with_context3(
   // --------------- Initialization: allocate buffers if needed ---------------
   if (!context.initialized) {
     // A first call that failed further down left its extents latched, and comes back through
-    // here. The levels below are allocated and zeroed afresh, so the latch goes with the old
-    // ones and this call derives its own, as the two- and N-image blenders do.
+    // here. The levels below are zeroed afresh, so the latch goes with the old zeros and this
+    // call derives its own, as the two- and N-image blenders do.
     for (std::vector<ImageExtent>& extents : context.levelExtents)
       extents.clear();
-    int maxLevels = context.numLevels;
-    // Set up pyramid dimensions
-    if (maxLevels < 1) {
-      return cudaErrorInvalidValue;
-    }
-
-    // Compute widths/heights of each pyramid level:
-    std::vector<int> widths(maxLevels), heights(maxLevels);
-    context.widths[0] = context.imageWidth;
-    context.heights[0] = context.imageHeight;
-    for (int i = 1; i < maxLevels; i++) {
-      int last_w = context.widths[i - 1];
-      int last_h = context.heights[i - 1];
-      // We can only go down so small
-      constexpr int kSmallestAllowableSide = 2; // maybe useful for unit tests only
-      if (last_w < kSmallestAllowableSide || last_h < kSmallestAllowableSide) {
-        std::cerr << "Adjusting max levels from " << maxLevels << " to " << i << '\n' << std::flush;
-        maxLevels = i;
-        break;
-      }
-      context.widths[i] = (last_w + 1) / 2;
-      context.heights[i] = (last_h + 1) / 2;
-    }
-    context.numLevels = maxLevels;
-    widths.resize(context.numLevels);
-    heights.resize(context.numLevels);
+    // The level sizes, and whichever of the levels' buffers no call before this one was given.
+    CUDA_CHECK(context.allocateLevels(channels, stream));
 
     for (int level = 0; level < context.numLevels; level++) {
       int w = context.widths[level];
       int h = context.heights[level];
       size_t sizeImg = static_cast<size_t>(w) * h * channels * context.batchSize * sizeof(T);
-      size_t sizeMask = static_cast<size_t>(w) * h * 3 * sizeof(T);
-
-      // Allocate the deepest blended level. A standard workspace produces each image's Laplacian
-      // in registers and folds every finer blended level into the reconstruction, so d_lap1/2/3
-      // and the finer d_blend levels are written by nothing: four pyramids, better than five
-      // full-resolution frames, that used to be allocated and left untouched. With a single level
-      // even the deepest one is the output.
-      if (!context.reuseInputs && level > 0 && level == context.numLevels - 1) {
-        CUDA_CHECK(cudaMallocAsync((void**)&context.d_blend[level], sizeImg, stream));
-        context.allocation_size += sizeImg;
-      }
 
       if (level > 0) {
-        // For levels > 0, allocate gauss and mask as well
-        CUDA_CHECK(cudaMallocAsync((void**)&context.d_maskPyr[level], sizeMask, stream));
-        context.allocation_size += sizeMask;
-        CUDA_CHECK(cudaMallocAsync((void**)&context.d_gauss1[level], sizeImg, stream));
-        context.allocation_size += sizeImg;
-        CUDA_CHECK(cudaMallocAsync((void**)&context.d_gauss2[level], sizeImg, stream));
-        context.allocation_size += sizeImg;
-        CUDA_CHECK(cudaMallocAsync((void**)&context.d_gauss3[level], sizeImg, stream));
-        context.allocation_size += sizeImg;
         // The downsample only ever writes inside levelExtents, and this is the zero it leaves
         // the rest holding. Once, here. Two other things write a Gaussian level: a compact
         // workspace's blend, over image 1's, which are built whole for that reason, and
@@ -1950,15 +1906,9 @@ static cudaError_t laplacian_blend_with_context3(
           CUDA_CHECK(cudaMemsetAsync(context.d_gauss1[level], 0, sizeImg, stream));
         CUDA_CHECK(cudaMemsetAsync(context.d_gauss2[level], 0, sizeImg, stream));
         CUDA_CHECK(cudaMemsetAsync(context.d_gauss3[level], 0, sizeImg, stream));
-        if (!context.reuseInputs) {
-          if (level < context.numLevels - 1) {
-            CUDA_CHECK(cudaMallocAsync((void**)&context.d_reconstruct[level], sizeImg, stream));
-            context.allocation_size += sizeImg;
-          } else {
-            // The coarsest level is reconstructed where it is blended.
-            context.d_reconstruct[level] = context.d_blend[level];
-          }
-        }
+        // The coarsest level is reconstructed where it is blended.
+        if (!context.reuseInputs && level == context.numLevels - 1)
+          context.d_reconstruct[level] = context.d_blend[level];
       } else {
         // Level 0: pointers come from user
         context.d_maskPyr[0] = const_cast<T*>(d_mask);

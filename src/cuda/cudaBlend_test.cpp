@@ -727,8 +727,148 @@ void check_extents_cannot_grow(bool compact) {
   CUDA_CHECK(cudaFree(d_expected));
   CUDA_CHECK(cudaStreamDestroy(stream));
 }
+
+// allocateLevels(): a context that is asked for its levels before its first blend holds, before
+// that blend, what one that is not asked holds after it. For every level above the first that is
+// a mask level, a Gaussian level for each image and, in a standard workspace, one level more to
+// blend or reconstruct into. It blends the same bytes, and neither asking again nor blending
+// asks the device for more.
+template <typename T, int N, Family family>
+void check_levels_asked_for_ahead(bool compact) {
+  using Blend = ExtentBlend<T, N, family>;
+  constexpr int w = kExtentW, h = kExtentH, batch = 2;
+  for (int channels : {3, 4}) {
+    for (int levels : {1, 2, 6}) {
+      SCOPED_TRACE(testing::Message() << "channels=" << channels << " levels=" << levels << " compact=" << compact);
+      const size_t pixels = static_cast<size_t>(w) * h;
+      const size_t values = pixels * batch * channels, bytes = values * sizeof(T);
+      std::array<std::vector<T>, N> host;
+      std::array<T*, N> device{};
+      std::vector<const T*> pointers(N);
+      std::vector<T> mask(pixels * Blend::mask_channels), reference(values), asked_ahead(values);
+      T *d_mask = nullptr, *d_reference = nullptr, *d_asked_ahead = nullptr;
+      cudaStream_t stream;
+      CUDA_CHECK(cudaStreamCreate(&stream));
+      for (int i = 0; i < N; ++i) {
+        host[i].resize(values);
+        CUDA_CHECK(cudaMalloc(&device[i], bytes));
+        pointers[i] = device[i];
+      }
+      CUDA_CHECK(cudaMalloc(&d_mask, mask.size() * sizeof(T)));
+      CUDA_CHECK(cudaMalloc(&d_reference, bytes));
+      CUDA_CHECK(cudaMalloc(&d_asked_ahead, bytes));
+      {
+        typename Blend::Context lazy(w, h, levels, batch, compact), ahead(w, h, levels, batch, compact);
+        ASSERT_EQ(ahead.allocateLevels(channels), cudaSuccess);
+        EXPECT_FALSE(ahead.initialized);
+        size_t expected = 0;
+        for (int level = 1; level < ahead.numLevels; ++level) {
+          const size_t level_pixels = static_cast<size_t>(ahead.widths[level]) * ahead.heights[level];
+          const size_t image = level_pixels * channels * batch * sizeof(T);
+          expected += level_pixels * Blend::mask_channels * sizeof(T) + (compact ? N : N + 1) * image;
+        }
+        EXPECT_EQ(levels > 1, expected > 0);
+        // Any other total is a context short of a buffer or with one of another size, and not one
+        // to blend in.
+        ASSERT_EQ(ahead.allocation_size, expected);
+        // Asked again, on another stream, there is nothing left to ask for.
+        ASSERT_EQ(ahead.allocateLevels(channels, stream), cudaSuccess);
+        EXPECT_EQ(ahead.allocation_size, expected);
+        // The levels are sized for the channels they were asked for with, and are no use to a
+        // blend of images with more: that blend would write past the end of every one of them.
+        const int other = channels == 3 ? 4 : 3;
+        ASSERT_EQ(ahead.allocateLevels(other), cudaErrorInvalidValue);
+        EXPECT_EQ(Blend::run(pointers, d_mask, d_asked_ahead, ahead, other, stream), cudaErrorInvalidValue);
+        EXPECT_FALSE(ahead.initialized);
+        const auto upload = [&]() {
+          for (int camera = 0; camera < N; ++camera)
+            CUDA_CHECK(cudaMemcpyAsync(device[camera], host[camera].data(), bytes, cudaMemcpyHostToDevice, stream));
+        };
+        for (int frame = 0; frame < 2; ++frame) {
+          for (int camera = 0; camera < N; ++camera) {
+            for (size_t i = 0; i < values; ++i) {
+              host[camera][i] = static_cast<T>(float((i * 17 + camera * 131 + frame * 41) % 1023 + 1) / 4.0f);
+              if (channels == 4 && i % 4 == 3)
+                host[camera][i] = static_cast<T>(float((i / 4 + camera + frame) % 5 ? 255 : 0));
+            }
+          }
+          for (size_t i = 0; i < mask.size(); ++i)
+            mask[i] = static_cast<T>(float((i + frame * 11) % 101) / 100.0f);
+          CUDA_CHECK(cudaMemcpyAsync(d_mask, mask.data(), mask.size() * sizeof(T), cudaMemcpyHostToDevice, stream));
+          // A compact workspace of more than one level writes over its first image.
+          upload();
+          ASSERT_EQ(Blend::run(pointers, d_mask, d_reference, lazy, channels, stream), cudaSuccess);
+          upload();
+          ASSERT_EQ(Blend::run(pointers, d_mask, d_asked_ahead, ahead, channels, stream), cudaSuccess);
+          CUDA_CHECK(cudaMemcpyAsync(reference.data(), d_reference, bytes, cudaMemcpyDeviceToHost, stream));
+          CUDA_CHECK(cudaMemcpyAsync(asked_ahead.data(), d_asked_ahead, bytes, cudaMemcpyDeviceToHost, stream));
+          CUDA_CHECK(cudaStreamSynchronize(stream));
+          EXPECT_EQ(std::memcmp(reference.data(), asked_ahead.data(), bytes), 0) << "frame=" << frame;
+          EXPECT_TRUE(ahead.initialized);
+          EXPECT_EQ(lazy.allocation_size, expected) << "frame=" << frame;
+          EXPECT_EQ(ahead.allocation_size, expected) << "frame=" << frame;
+        }
+      }
+      for (T* p : device)
+        CUDA_CHECK(cudaFree(p));
+      CUDA_CHECK(cudaFree(d_mask));
+      CUDA_CHECK(cudaFree(d_reference));
+      CUDA_CHECK(cudaFree(d_asked_ahead));
+      CUDA_CHECK(cudaStreamDestroy(stream));
+    }
+  }
+}
 #endif
 } // namespace
+
+#if GPU_BACKEND_CUDA || GPU_BACKEND_HIP
+TEST(CudaBlendSmallTest, LevelsAskedForAheadAreTheFirstBlends) {
+  for (bool compact : {false, true}) {
+    check_levels_asked_for_ahead<float, 2, Family::Two>(compact);
+    check_levels_asked_for_ahead<__half, 2, Family::Two>(compact);
+    check_levels_asked_for_ahead<float, 3, Family::Three>(compact);
+    check_levels_asked_for_ahead<__half, 3, Family::Three>(compact);
+    check_levels_asked_for_ahead<float, 4, Family::Many>(compact);
+    check_levels_asked_for_ahead<__half, 5, Family::Many>(compact);
+  }
+}
+
+// cudaBatchedLaplacianBlendOptimized3() keeps a set of buffers of its own and does not look for
+// the reference blender's: it would allocate over levels that were asked for ahead. It refuses
+// such a context until a reference blend has made the levels its own.
+TEST(CudaBlendSmallTest, OptimizedBlendRefusesLevelsAskedForAhead) {
+  constexpr int w = 33, h = 17, batch = 1, channels = 4, levels = 3;
+  const size_t bytes = static_cast<size_t>(w) * h * batch * channels * sizeof(float);
+  float *d_image = nullptr, *d_mask = nullptr, *d_output = nullptr;
+  CUDA_CHECK(cudaMalloc(&d_image, bytes));
+  CUDA_CHECK(cudaMalloc(&d_mask, bytes));
+  CUDA_CHECK(cudaMalloc(&d_output, bytes));
+  CUDA_CHECK(cudaMemset(d_image, 0, bytes));
+  CUDA_CHECK(cudaMemset(d_mask, 0, bytes));
+  {
+    CudaBatchLaplacianBlendContext3<float> context(w, h, levels, batch);
+    const auto optimized = [&]() {
+      return cudaBatchedLaplacianBlendOptimized3<float, float>(
+          d_image, d_image, d_image, d_mask, d_output, context, channels, 0);
+    };
+    ASSERT_EQ(context.allocateLevels(channels), cudaSuccess);
+    const size_t asked = context.allocation_size;
+    EXPECT_EQ(optimized(), cudaErrorInvalidValue);
+    EXPECT_FALSE(context.initialized);
+    EXPECT_EQ(context.allocation_size, asked);
+    EXPECT_EQ(
+        (cudaBatchedLaplacianBlendWithContext3<float, float>(
+            d_image, d_image, d_image, d_mask, d_output, context, channels, 0)),
+        cudaSuccess);
+    EXPECT_EQ(context.allocation_size, asked);
+    EXPECT_EQ(optimized(), cudaSuccess);
+    CUDA_CHECK(cudaDeviceSynchronize());
+  }
+  CUDA_CHECK(cudaFree(d_image));
+  CUDA_CHECK(cudaFree(d_mask));
+  CUDA_CHECK(cudaFree(d_output));
+}
+#endif
 
 TEST(CudaBlendExtentTest, TwoImagesBlendTheSameFloat) {
   check_image_extents_change_nothing<float, 2, Family::Two>(false);

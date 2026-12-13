@@ -117,6 +117,72 @@ struct CudaBatchLaplacianBlendContext {
     }
   }
 
+  /**
+   * @brief Sets the level sizes and asks the device for every buffer the blends keep that is not
+   *        there yet, for images of `channels` channels.
+   *
+   * The first blend does this. A caller with something else to ask the device for, which it could
+   * go without, does it before that: a stitcher asks for its pyramid and then for its tap table,
+   * so that a device with room for one of the two refuses the table. Left to the first frame, the
+   * levels would be refused after the table had been given.
+   *
+   * A buffer that is there is left alone, so the first blend after this asks for nothing, one
+   * after a call that was refused part of the way asks for the rest, and the total is what the
+   * first blend alone allocates. Nothing is written to. Level 0, the aliases of a compact
+   * workspace and `initialized` are still the first blend's to set, and that blend can be of
+   * either kind.
+   *
+   * @param channels What the blends will be given. The buffers are sized for it, so any other
+   *                 count, here or in the first blend, is cudaErrorInvalidValue from then on.
+   * @param stream   The stream the allocations are ordered on. A first blend on another stream
+   *                 has to be ordered behind this call, as any two calls on a context are.
+   * @return cudaSuccess, or what the device said to the first request it refused.
+   */
+  cudaError_t allocateLevels(int channels, cudaStream_t stream = nullptr) {
+    if (channels < 1 || channels > 4 || numLevels < 1 || (allocatedChannels && allocatedChannels != channels))
+      return cudaErrorInvalidValue;
+    cudaError_t status = completion.initialize();
+    if (status != cudaSuccess)
+      return status;
+    hm::gpu::CudaStreamFence::RecordOnExit record_completion(completion, stream);
+    allocatedChannels = channels;
+    widths[0] = imageWidth;
+    heights[0] = imageHeight;
+    for (int level = 1; level < numLevels; level++) {
+      widths[level] = (widths[level - 1] + 1) / 2;
+      heights[level] = (heights[level - 1] + 1) / 2;
+      assert(widths[level] && heights[level]);
+    }
+    const auto allocate = [&](T*& buffer, size_t bytes) {
+      if (buffer || status != cudaSuccess)
+        return;
+      status = cudaMallocAsync(reinterpret_cast<void**>(&buffer), bytes, stream);
+      if (status == cudaSuccess)
+        allocation_size += bytes;
+      else
+        buffer = nullptr;
+    };
+    const int last = numLevels - 1;
+    for (int level = 1; level <= last; level++) {
+      const size_t pixels = static_cast<size_t>(widths[level]) * heights[level];
+      const size_t sizeRGB = pixels * channels * batchSize * sizeof(T);
+      // A standard workspace no longer materializes the Laplacian pyramids, and it only writes
+      // the deepest blended level, so those buffers are not allocated: three pyramids' worth,
+      // about four full-resolution frames. cudaMaterializeLaplacianPyramids() allocates what it
+      // needs when a diagnostic asks for them. With a single level even that one is the output.
+      if (!reuseInputs && level == last)
+        allocate(d_blend[level], sizeRGB);
+      allocate(d_maskPyr[level], pixels * sizeof(T));
+      allocate(d_gauss1[level], sizeRGB);
+      allocate(d_gauss2[level], sizeRGB);
+      // A standard workspace reconstructs every level but the coarsest, which stays where it was
+      // blended, into a buffer of its own. A compact one reconstructs over image 1's levels.
+      if (!reuseInputs && level < last)
+        allocate(d_resonstruct[level], sizeRGB);
+    }
+    return status;
+  }
+
   const int numLevels; ///< Number of pyramid levels.
   const int imageWidth; ///< Width of the full-resolution image.
   const int imageHeight; ///< Height of the full-resolution image.
@@ -148,6 +214,7 @@ struct CudaBatchLaplacianBlendContext {
   std::array<std::vector<ImageExtent>, 2> levelExtents;
   hm::gpu::CudaStreamFence completion;
   size_t allocation_size{0}; ///< Total allocated device memory size (in bytes).
+  int allocatedChannels{0}; ///< Channels the level buffers are sized for; 0 before allocateLevels().
 
   std::vector<int> widths; ///< Width of images at each pyramid level.
   std::vector<int> heights; ///< Height of images at each pyramid level.

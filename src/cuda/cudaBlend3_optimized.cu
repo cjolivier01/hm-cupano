@@ -449,6 +449,10 @@ cudaError_t cudaBatchedLaplacianBlendOptimized3(
   // enforce.
   if (channels < 3 || channels > 4)
     return cudaErrorInvalidValue;
+  // Levels asked for ahead of a first blend (allocateLevels()) are the reference blender's set.
+  // The block below does not look for them and would allocate its own over them.
+  if (!context.initialized && context.allocatedChannels)
+    return cudaErrorInvalidValue;
   // This blender takes no notice of imageExtents: it writes every pixel of every level, so what
   // the reference blender latched no longer says where the levels are zero. Without them its
   // next call builds whole levels again, as it does on a context this blender initialized.

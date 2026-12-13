@@ -8,14 +8,15 @@
 #include <cupano/gpu/gpu_runtime.h>
 #include <array>
 #include <cassert>
+#include <cstdio>
 #include <vector>
 
 /**
  * @brief Context for batched Laplacian blending of N_IMAGES inputs.
  *
- * Retains one table of device pointers, allocated and filled on the first processing
- * stream. Later calls allocate nothing, and upload only the table's level-0 row, and that only
- * when the caller passes different images; see d_levelPtrs.
+ * Retains one table of device pointers, allocated with the levels (allocateLevels()) and filled
+ * on the first processing stream. Later calls allocate nothing, and upload only the table's
+ * level-0 row, and that only when the caller passes different images; see d_levelPtrs.
  */
 template <typename T, int N_IMAGES>
 struct CudaBatchLaplacianBlendContextN {
@@ -51,6 +52,8 @@ struct CudaBatchLaplacianBlendContextN {
   std::array<std::vector<ImageExtent>, N_IMAGES> levelExtents;
   hm::gpu::CudaStreamFence completion;
   size_t allocation_size{0};
+  // Channels the level buffers are sized for; 0 before allocateLevels().
+  int allocatedChannels{0};
 
   // Pyramid dimensions per level
   std::vector<int> widths;
@@ -132,6 +135,68 @@ struct CudaBatchLaplacianBlendContextN {
     }
     // free our pointer table
     maybeCudaFree(d_levelPtrs);
+  }
+
+  /**
+   * @brief Sets the level sizes and asks the device for every buffer the blends keep that is not
+   *        there yet, the table of level pointers included, for images of `channels` channels.
+   *        Everything said of CudaBatchLaplacianBlendContext::allocateLevels() holds here.
+   *
+   * As the first blend does, this lowers numLevels to what the image has room for.
+   */
+  cudaError_t allocateLevels(int channels, cudaStream_t stream = nullptr) {
+    if (channels < 1 || channels > 4 || numLevels < 1 || (allocatedChannels && allocatedChannels != channels))
+      return cudaErrorInvalidValue;
+    cudaError_t status = completion.initialize();
+    if (status != cudaSuccess)
+      return status;
+    hm::gpu::CudaStreamFence::RecordOnExit record_completion(completion, stream);
+    allocatedChannels = channels;
+    widths[0] = imageWidth;
+    heights[0] = imageHeight;
+    for (int lvl = 1; lvl < numLevels; ++lvl) {
+      constexpr int kSmallestAllowableSide = 2;
+      if (widths[lvl - 1] < kSmallestAllowableSide || heights[lvl - 1] < kSmallestAllowableSide) {
+        std::fprintf(stderr, "Adjusting max levels from %d to %d\n", numLevels, lvl);
+        numLevels = lvl;
+        break;
+      }
+      widths[lvl] = (widths[lvl - 1] + 1) / 2;
+      heights[lvl] = (heights[lvl - 1] + 1) / 2;
+    }
+    widths.resize(numLevels);
+    heights.resize(numLevels);
+    // allocation_size is the levels'; the pointer table has never been counted in it.
+    const auto allocate = [&](auto*& buffer, size_t bytes, bool counted = true) {
+      if (buffer || status != cudaSuccess)
+        return;
+      status = cudaMallocAsync(reinterpret_cast<void**>(&buffer), bytes, stream);
+      if (status != cudaSuccess)
+        buffer = nullptr;
+      else if (counted)
+        allocation_size += bytes;
+    };
+    const int last = numLevels - 1;
+    for (int lvl = 1; lvl <= last; ++lvl) {
+      const size_t pixels = static_cast<size_t>(widths[lvl]) * heights[lvl];
+      const size_t sizeImg = pixels * channels * batchSize * sizeof(T);
+      // Only the deepest blended level. A standard workspace builds each image's Laplacian in
+      // registers and folds every finer blended level into the reconstruction, so d_lap and the
+      // finer d_blend levels are written by nothing: N + 1 pyramids that used to be allocated
+      // and left untouched, which at N == 6 is better than nine full-resolution frames. With a
+      // single level even the deepest one is the output.
+      if (!reuseInputs && lvl == last)
+        allocate(d_blend[lvl], sizeImg);
+      allocate(d_maskPyr[lvl], pixels * N_IMAGES * sizeof(T));
+      for (int i = 0; i < N_IMAGES; ++i)
+        allocate(d_gauss[i][lvl], sizeImg);
+      // A standard workspace reconstructs every level but the coarsest, which stays where it was
+      // blended, into a buffer of its own. A compact one reconstructs over the first image's.
+      if (!reuseInputs && lvl < last)
+        allocate(d_reconstruct[lvl], sizeImg);
+    }
+    allocate(d_levelPtrs, static_cast<size_t>(numLevels) * N_IMAGES * sizeof(T*), /*counted=*/false);
+    return status;
   }
 };
 // -----------------------------------------------------------------------------

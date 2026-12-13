@@ -130,6 +130,70 @@ struct CudaBatchLaplacianBlendContext3 {
     }
   }
 
+  /**
+   * @brief Sets the level sizes and asks the device for every buffer the reference blends keep
+   *        that is not there yet, for images of `channels` channels. Everything said of
+   *        CudaBatchLaplacianBlendContext::allocateLevels() holds here.
+   *
+   * As the first blend does, this lowers numLevels to what the image has room for.
+   * cudaBatchedLaplacianBlendOptimized3() keeps another set of buffers and would allocate its own
+   * over these, so it refuses a context this has run on until a reference blend has initialized
+   * it.
+   */
+  cudaError_t allocateLevels(int channels, cudaStream_t stream = nullptr) {
+    // The pyramid launches are templated on 3 or 4 channels only.
+    if (channels < 3 || channels > 4 || numLevels < 1 || (allocatedChannels && allocatedChannels != channels))
+      return cudaErrorInvalidValue;
+    cudaError_t status = completion.initialize();
+    if (status != cudaSuccess)
+      return status;
+    hm::gpu::CudaStreamFence::RecordOnExit record_completion(completion, stream);
+    allocatedChannels = channels;
+    widths[0] = imageWidth;
+    heights[0] = imageHeight;
+    for (int level = 1; level < numLevels; level++) {
+      // We can only go down so small
+      constexpr int kSmallestAllowableSide = 2; // maybe useful for unit tests only
+      if (widths[level - 1] < kSmallestAllowableSide || heights[level - 1] < kSmallestAllowableSide) {
+        std::fprintf(stderr, "Adjusting max levels from %d to %d\n", numLevels, level);
+        numLevels = level;
+        break;
+      }
+      widths[level] = (widths[level - 1] + 1) / 2;
+      heights[level] = (heights[level - 1] + 1) / 2;
+    }
+    const auto allocate = [&](T*& buffer, size_t bytes) {
+      if (buffer || status != cudaSuccess)
+        return;
+      status = cudaMallocAsync(reinterpret_cast<void**>(&buffer), bytes, stream);
+      if (status == cudaSuccess)
+        allocation_size += bytes;
+      else
+        buffer = nullptr;
+    };
+    const int last = numLevels - 1;
+    for (int level = 1; level <= last; level++) {
+      const size_t pixels = static_cast<size_t>(widths[level]) * heights[level];
+      const size_t sizeImg = pixels * channels * batchSize * sizeof(T);
+      // The deepest blended level. A standard workspace produces each image's Laplacian in
+      // registers and folds every finer blended level into the reconstruction, so d_lap1/2/3
+      // and the finer d_blend levels are written by nothing: four pyramids, better than five
+      // full-resolution frames, that used to be allocated and left untouched. With a single level
+      // even the deepest one is the output.
+      if (!reuseInputs && level == last)
+        allocate(d_blend[level], sizeImg);
+      allocate(d_maskPyr[level], pixels * 3 * sizeof(T));
+      allocate(d_gauss1[level], sizeImg);
+      allocate(d_gauss2[level], sizeImg);
+      allocate(d_gauss3[level], sizeImg);
+      // A standard workspace reconstructs every level but the coarsest, which stays where it was
+      // blended, into a buffer of its own. A compact one reconstructs over image 1's levels.
+      if (!reuseInputs && level < last)
+        allocate(d_reconstruct[level], sizeImg);
+    }
+    return status;
+  }
+
   int numLevels; ///< Number of pyramid levels.
   const int imageWidth; ///< Width of the full-resolution image.
   const int imageHeight; ///< Height of the full-resolution image.
@@ -163,6 +227,7 @@ struct CudaBatchLaplacianBlendContext3 {
   std::array<std::vector<ImageExtent>, 3> levelExtents;
   hm::gpu::CudaStreamFence completion;
   size_t allocation_size{0}; ///< Total allocated device memory size (in bytes).
+  int allocatedChannels{0}; ///< Channels the level buffers are sized for; 0 before allocateLevels().
 
   std::vector<int> widths; ///< Width of images at each pyramid level.
   std::vector<int> heights; ///< Height of images at each pyramid level.

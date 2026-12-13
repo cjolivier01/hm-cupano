@@ -1874,13 +1874,8 @@ static cudaError_t laplacian_blend_with_context(
 
   // Initialization: set up pyramid dimensions and allocate device memory using channels.
   if (!context.initialized) {
-    context.widths[0] = context.imageWidth;
-    context.heights[0] = context.imageHeight;
-    for (int i = 1; i < context.numLevels; i++) {
-      context.widths[i] = (context.widths[i - 1] + 1) / 2;
-      context.heights[i] = (context.heights[i - 1] + 1) / 2;
-      assert(context.widths[i] && context.heights[i]);
-    }
+    // The level sizes, and whichever of the levels' buffers no call before this one was given.
+    CUDA_CHECK(context.allocateLevels(channels, stream));
     // A compact workspace blends and reconstructs in place over image 1's levels, so those are
     // rebuilt whole whatever the caller knows about the image. Image 2's only ever hold its
     // Gaussian, in either workspace.
@@ -1896,23 +1891,8 @@ static cudaError_t laplacian_blend_with_context(
     }
     for (int level = 0; level < context.numLevels; level++) {
       size_t sizeRGB = context.widths[level] * context.heights[level] * channels * context.batchSize * sizeof(T);
-      size_t sizeMask = context.widths[level] * context.heights[level] * sizeof(T);
-      assert(sizeRGB && sizeMask);
-      // A standard workspace no longer materializes the Laplacian pyramids, and it only writes
-      // the deepest blended level, so those buffers are not allocated: three pyramids' worth,
-      // about four full-resolution frames. cudaMaterializeLaplacianPyramids() allocates what it
-      // needs when a diagnostic asks for them. With a single level even that one is the output.
-      if (!context.reuseInputs && level > 0 && level == context.numLevels - 1) {
-        CUDA_CHECK(cudaMallocAsync((void**)&context.d_blend[level], sizeRGB, stream));
-        context.allocation_size += sizeRGB;
-      }
+      assert(sizeRGB);
       if (level > 0) {
-        CUDA_CHECK(cudaMallocAsync((void**)&context.d_maskPyr[level], sizeMask, stream));
-        context.allocation_size += sizeMask;
-        CUDA_CHECK(cudaMallocAsync((void**)&context.d_gauss1[level], sizeRGB, stream));
-        context.allocation_size += sizeRGB;
-        CUDA_CHECK(cudaMallocAsync((void**)&context.d_gauss2[level], sizeRGB, stream));
-        context.allocation_size += sizeRGB;
         // The downsample only ever writes inside levelExtents, and this is the zero it leaves
         // the rest holding. Once, here: nothing else writes a Gaussian level, apart from a
         // compact workspace's blend over image 1's, which are built whole for that reason.
@@ -2126,20 +2106,13 @@ static cudaError_t laplacian_blend_with_context(
   }
   for (int level = context.numLevels - 2; level >= 0; level--) {
     T* d_temp = nullptr;
-    size_t highSize = context.widths[level] * context.heights[level] * channels * sizeof(T) * context.batchSize;
     if (level > 0) {
-      if (!context.initialized) {
-        if (context.reuseInputs) {
-          d_temp = context.d_blend[level];
-        } else {
-          CUDA_CHECK(cudaMallocAsync((void**)&d_temp, highSize, stream));
-          context.allocation_size += highSize;
-        }
+      // A standard workspace has a buffer for this level already; see allocateLevels().
+      if (!context.initialized && context.reuseInputs) {
         assert(!context.d_resonstruct[level]);
-        context.d_resonstruct[level] = d_temp;
-      } else {
-        d_temp = context.d_resonstruct[level];
+        context.d_resonstruct[level] = context.d_blend[level];
       }
+      d_temp = context.d_resonstruct[level];
     }
     dim3 grid(
         (context.widths[level] + block.x - 1) / block.x,
