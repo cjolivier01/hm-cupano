@@ -43,9 +43,9 @@ struct StitchingContextN {
   bool scratch_needs_clear{true};
   // cudaFull[0] is the one buffer something else can write, end to end, and only in a compact
   // workspace: the blend, when its result goes to cudaBlendOut - which is cudaFull[0] there -
-  // rather than straight to the canvas, and the Laplacian blend in any case, which runs in place
-  // over image 0's pyramid. Set by a frame that did either, and then the next frame has to clear
-  // it. The other buffers are only read.
+  // rather than straight to the canvas, and a Laplacian blend of more than one level in any
+  // case, which runs in place over image 0's pyramid. Set by a frame that did either, and then
+  // the next frame has to clear it. The other buffers are only read.
   bool blend_wrote_scratch{false};
   // Cached raw pointers to cudaFull buffers for blending (length N).
   std::vector<const BaseScalar_t<T_compute>*> cudaFull_raw;
@@ -168,10 +168,19 @@ class CudaStitchPanoN {
   // Dispatch to cudaBlendN for channels=3 or 4, N in [2..8].
   // `blend_origin` is where the blend buffers sit on the canvas: the blend ROI's corner when the
   // blend is minimized, the canvas's own otherwise. `out` is where the result goes: cudaBlendOut,
-  // or a canvas laid out the same way.
-  CudaStatus blend_soft_dispatch(cudaStream_t stream, const cv::Point& blend_origin, BaseScalar_t<T_compute>* out);
+  // or a canvas laid out the same way. With `canvas` it goes there instead, converted, and `out`
+  // receives no result; the caller has checked blend_converts_to(). That does not leave `out`
+  // alone in a compact workspace, where it is cudaFull[0]: a Laplacian blend of more than one
+  // level runs in place over that buffer wherever its result goes.
+  CudaStatus blend_soft_dispatch(
+      cudaStream_t stream,
+      const cv::Point& blend_origin,
+      BaseScalar_t<T_compute>* out,
+      CudaMat<T_pipeline>* canvas = nullptr);
 
- private:
+ protected:
+  // Protected as in CudaStitchPano, so that a test can read the workspace's state through a
+  // subclass.
   std::unique_ptr<StitchingContextN<T_pipeline, T_compute>> stitch_context_;
   std::unique_ptr<CanvasManagerN> canvas_manager_;
   BlendSettings blend_{0};

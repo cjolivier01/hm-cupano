@@ -16,11 +16,14 @@
   } while (0)
 namespace {
 
+using hm::cupano::cuda::canvas_fits;
+using hm::cupano::cuda::IsFlatOutput;
 using hm::cupano::cuda::load_pixel;
 using hm::cupano::cuda::Pixel;
 using hm::cupano::cuda::same_bits;
 using hm::cupano::cuda::sole_term;
 using hm::cupano::cuda::store_pixel;
+using hm::cupano::cuda::store_pixel_as;
 
 // -----------------------------------------------------------------------------
 // 1) Downsample ANY N_IMAGES-channel mask by simple averaging
@@ -265,12 +268,15 @@ __global__ void BatchedComputeLaplacianKernelN(
 
 // -----------------------------------------------------------------------------
 // 4) Blend N_IMAGES Laplacians with N_IMAGES-channel mask
+//
+// OUT is where the result goes: `T*` for a flat buffer like the inputs, which may be one of them,
+// or a CudaSurface for the caller's canvas; see store_pixel_as().
 // -----------------------------------------------------------------------------
-template <typename T, typename F_T, int N_IMAGES, int CHANNELS>
+template <typename T, typename F_T, int N_IMAGES, int CHANNELS, typename OUT = T*>
 __global__ void BatchedBlendKernelN(
     const T* const* laplacians,
     const T* mask, // [H×W×N_IMAGES]
-    T* out, // [batch×H×W×CHANNELS]
+    OUT out, // [batch×H×W×CHANNELS], or a canvas
     int width,
     int height,
     int batchSize) {
@@ -335,8 +341,12 @@ __global__ void BatchedBlendKernelN(
 #pragma unroll
       for (int c = 0; c < ((CHANNELS == 4) ? 3 : CHANNELS); ++c)
         outPix[c] = sole_term<T, F_T>(L[c]);
-      if (image != out || !same_bits(outPix, L))
-        store_pixel<T, CHANNELS>(out + base, outPix);
+      if constexpr (IsFlatOutput<OUT>::value) {
+        if (image != out || !same_bits(outPix, L))
+          store_pixel<T, CHANNELS>(out + base, outPix);
+      } else {
+        store_pixel_as(out, b, x, y, outPix);
+      }
       return;
     }
   }
@@ -392,7 +402,11 @@ __global__ void BatchedBlendKernelN(
         for (int c = 0; c < CHANNELS; ++c)
           fallback[c] = T(0);
       }
-      store_pixel<T, CHANNELS>(out + base, fallback);
+      if constexpr (IsFlatOutput<OUT>::value) {
+        store_pixel<T, CHANNELS>(out + base, fallback);
+      } else {
+        store_pixel_as(out, b, x, y, fallback);
+      }
       return;
     }
   }
@@ -428,7 +442,11 @@ __global__ void BatchedBlendKernelN(
     outPix[c] = static_cast<T>(acc[c]);
   if constexpr (CHANNELS == 4)
     outPix[3] = alpha_out;
-  store_pixel<T, CHANNELS>(out + base, outPix);
+  if constexpr (IsFlatOutput<OUT>::value) {
+    store_pixel<T, CHANNELS>(out + base, outPix);
+  } else {
+    store_pixel_as(out, b, x, y, outPix);
+  }
 }
 
 // -----------------------------------------------------------------------------
@@ -931,22 +949,23 @@ __device__ __forceinline__ Pixel<T, CHANNELS> reconstruct_pixel_1(
 // into the reconstruction instead, see FusedBatchedLaplacianBlendReconstructKernelN. What is left
 // is the non-context API, which materializes every pyramid, and a compact workspace, where the
 // reconstruction aliases the Gaussian scratch and the fused kernel's read order would not hold.
-template <typename T, typename F_T, int CHANNELS>
+// OUT is as for BatchedBlendKernelN: a flat buffer, or the caller's canvas at level 0.
+template <typename T, typename F_T, int CHANNELS, typename OUT = T*>
 __global__
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
 // SM 12.0 has 1536 resident threads per SM. Keep the 128-thread
 // reconstruction blocks within the register budget for all 12 blocks.
 __launch_bounds__(128, 12)
 #endif
-void BatchedReconstructKernel1(
-    const T* lowerRes, // [batch×lowH×lowW×CHANNELS]
-    int lowW,
-    int lowH,
-    const T* laplacian, // [batch×highH×highW×CHANNELS]
-    int highW,
-    int highH,
-    T* out, // [batch×highH×highW×CHANNELS]
-    int batchSize) {
+    void BatchedReconstructKernel1(
+        const T* lowerRes, // [batch×lowH×lowW×CHANNELS]
+        int lowW,
+        int lowH,
+        const T* laplacian, // [batch×highH×highW×CHANNELS]
+        int highW,
+        int highH,
+        OUT out, // [batch×highH×highW×CHANNELS], or a canvas
+        int batchSize) {
   int b = blockIdx.z;
   if (b >= batchSize)
     return;
@@ -960,7 +979,11 @@ void BatchedReconstructKernel1(
   // `laplacian` may alias `out` in destructive scratch mode, so read it before writing.
   const Pixel<T, CHANNELS> lap = load_pixel<T, CHANNELS>(laplacian + baseH);
   const Pixel<T, CHANNELS> outPix = reconstruct_pixel_1<T, F_T, CHANNELS>(lowerRes, lowW, lowH, b, x, y, lap);
-  store_pixel<T, CHANNELS>(out + baseH, outPix);
+  if constexpr (IsFlatOutput<OUT>::value) {
+    store_pixel<T, CHANNELS>(out + baseH, outPix);
+  } else {
+    store_pixel_as(out, b, x, y, outPix);
+  }
 }
 
 // -----------------------------------------------------------------------------
@@ -981,7 +1004,9 @@ void BatchedReconstructKernel1(
 // and from 2030 to 1711 us at <float, float, 4>, on an Orin with four cameras at 5120x1024. The
 // three-channel instantiations fit already and do not change. SM 12.0, where
 // BatchedReconstructKernel1 above has a bound of its own, has not been timed with one here.
-template <typename T, typename F_T, int N_IMAGES, int CHANNELS>
+//
+// OUT is as for BatchedBlendKernelN: a flat buffer, or the caller's canvas at level 0.
+template <typename T, typename F_T, int N_IMAGES, int CHANNELS, typename OUT = T*>
 __global__ CUPANO_ORIN_LAUNCH_BOUNDS void FusedBatchedLaplacianBlendReconstructKernelN(
     const T* const* gaussHigh,
     int highW,
@@ -991,7 +1016,7 @@ __global__ CUPANO_ORIN_LAUNCH_BOUNDS void FusedBatchedLaplacianBlendReconstructK
     int lowH,
     const T* mask, // [highH × highW × N_IMAGES]
     const T* reconLow, // [batch × lowH × lowW × CHANNELS]
-    T* out, // [batch × highH × highW × CHANNELS]
+    OUT out, // [batch × highH × highW × CHANNELS], or a canvas
     int batchSize) {
   int b = blockIdx.z;
   if (b >= batchSize)
@@ -1004,7 +1029,11 @@ __global__ CUPANO_ORIN_LAUNCH_BOUNDS void FusedBatchedLaplacianBlendReconstructK
   const Pixel<T, CHANNELS> lap =
       blend_laplacian_pixel_n<T, F_T, N_IMAGES, CHANNELS>(gaussHigh, highW, highH, gaussLow, lowW, lowH, mask, b, x, y);
   const Pixel<T, CHANNELS> outPix = reconstruct_pixel_1<T, F_T, CHANNELS>(reconLow, lowW, lowH, b, x, y, lap);
-  store_pixel<T, CHANNELS>(out + b * (highW * highH * CHANNELS) + (y * highW + x) * CHANNELS, outPix);
+  if constexpr (IsFlatOutput<OUT>::value) {
+    store_pixel<T, CHANNELS>(out + b * (highW * highH * CHANNELS) + (y * highW + x) * CHANNELS, outPix);
+  } else {
+    store_pixel_as(out, b, x, y, outPix);
+  }
   // No PRINT_STRANGE_ALPHAS counterpart to the two- and three-image fused kernels: the N path has
   // never defined that macro, so BatchedReconstructKernel1 does not run the check either and there
   // is no diagnostic here for the fusion to silence.
@@ -1223,12 +1252,16 @@ cudaError_t cudaBatchedLaplacianBlendN(
 
 // -----------------------------------------------------------------------------
 // 7) Host wrapper using pre-allocated context
+//
+// cudaBatchedLaplacianBlendWithContextN() and cudaBatchedLaplacianBlendToCanvasN(): OUT is `T*`
+// for the one and a CudaSurface for the other. Only the kernel that produces level 0 sees the
+// difference; every level above it is a flat buffer either way.
 // -----------------------------------------------------------------------------
-template <typename T, typename F_T, int N_IMAGES, int CHANNELS>
-cudaError_t cudaBatchedLaplacianBlendWithContextN(
+template <typename T, typename F_T, int N_IMAGES, int CHANNELS, typename OUT>
+static cudaError_t laplacian_blend_with_context_n(
     const std::vector<const T*>& d_imagePtrs, // device pointers in[0..N_IMAGES)
     const T* d_mask, // [H×W×N_IMAGES]
-    T* d_output, // [batch×H×W×CHANNELS]
+    OUT d_output, // [batch×H×W×CHANNELS], or a canvas
     CudaBatchLaplacianBlendContextN<T, N_IMAGES>& context,
     cudaStream_t stream,
     bool cacheMaskPyramid) {
@@ -1297,8 +1330,9 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
       // Only the deepest blended level. A standard workspace builds each image's Laplacian in
       // registers and folds every finer blended level into the reconstruction, so d_lap and the
       // finer d_blend levels are written by nothing: N + 1 pyramids that used to be allocated
-      // and left untouched, which at N == 6 is better than nine full-resolution frames.
-      if (!context.reuseInputs && lvl == context.numLevels - 1) {
+      // and left untouched, which at N == 6 is better than nine full-resolution frames. With a
+      // single level even the deepest one is the output.
+      if (!context.reuseInputs && lvl > 0 && lvl == context.numLevels - 1) {
         CUDA_CHECK(cudaMallocAsync(reinterpret_cast<void**>(&context.d_blend[lvl]), sizeImg, stream));
         context.allocation_size += sizeImg;
       }
@@ -1322,9 +1356,12 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
             context.d_lap[i][lvl] = context.d_gauss[i][lvl];
           context.d_blend[lvl] = context.d_gauss[0][lvl];
           context.d_reconstruct[lvl] = context.d_blend[lvl];
-        } else {
+        } else if (lvl < context.numLevels - 1) {
           CUDA_CHECK(cudaMallocAsync(reinterpret_cast<void**>(&context.d_reconstruct[lvl]), sizeImg, stream));
           context.allocation_size += sizeImg;
+        } else {
+          // The coarsest level is reconstructed where it is blended.
+          context.d_reconstruct[lvl] = context.d_blend[lvl];
         }
       }
     }
@@ -1415,8 +1452,6 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
   }
 
   const int last = context.numLevels - 1;
-  const size_t lastBytes =
-      static_cast<size_t>(context.widths[last]) * context.heights[last] * CHANNELS * batchSize * sizeof(T);
 
   // 4) Fused Laplacian + blend for levels [0, last).
   //
@@ -1444,52 +1479,81 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
   // directly and the level-`last` Laplacian copies are gone. This must be issued *after* the
   // fused loop: in compact mode it writes d_gauss[0][last], which the lvl == last-1 fused launch
   // reads as its upsample taps.
+  //
+  // The result is the reconstruction of this level, so step 6 reads it where the blend put it.
+  // With a single level there is nothing to reconstruct and the blend writes the output.
   {
     int w = context.widths[last], h = context.heights[last];
     dim3 gridBlend((w + block.x - 1) / block.x, (h + block.y - 1) / block.y, batchSize);
 
-    BatchedBlendKernelN<T, F_T, N_IMAGES, CHANNELS><<<gridBlend, block, 0, stream>>>(
-        levelPtrs(last), context.d_maskPyr[last], context.d_blend[last], w, h, batchSize);
+    if (last == 0) {
+      BatchedBlendKernelN<T, F_T, N_IMAGES, CHANNELS, OUT>
+          <<<gridBlend, block, 0, stream>>>(levelPtrs(last), context.d_maskPyr[last], d_output, w, h, batchSize);
+    } else {
+      BatchedBlendKernelN<T, F_T, N_IMAGES, CHANNELS><<<gridBlend, block, 0, stream>>>(
+          levelPtrs(last), context.d_maskPyr[last], context.d_blend[last], w, h, batchSize);
+    }
     CUDA_CHECK(cudaGetLastError());
   }
 
-  // 6) Reconstruct bottom-up (single blended pyramid).
-  if (last == 0) {
-    if (d_output != context.d_blend[0])
-      CUDA_CHECK(cudaMemcpyAsync(d_output, context.d_blend[0], lastBytes, cudaMemcpyDeviceToDevice, stream));
-    context.initialized = true;
-    return cudaSuccess;
-  }
-
-  // Seed reconstruction at the smallest level.
-  if (!context.reuseInputs) {
-    CUDA_CHECK(cudaMemcpyAsync(
-        context.d_reconstruct[last], context.d_blend[last], lastBytes, cudaMemcpyDeviceToDevice, stream));
-  }
-  T* d_reconstruct = context.d_reconstruct[last];
-
+  // 6) Reconstruct bottom-up (single blended pyramid): down to level 1 in the context's own
+  // buffers, and from there into the output.
+  const T* low = last == 0 ? nullptr : context.d_blend[last];
   for (int lvl = last - 1; lvl >= 0; --lvl) {
     int wH = context.widths[lvl], hH = context.heights[lvl];
     int wL = context.widths[lvl + 1], hL = context.heights[lvl + 1];
     dim3 gridRecon((wH + block.x - 1) / block.x, (hH + block.y - 1) / block.y, batchSize);
 
-    const T* low = d_reconstruct;
-    T* out = (lvl == 0 ? d_output : context.d_reconstruct[lvl]);
-
-    if (context.reuseInputs) {
-      BatchedReconstructKernel1<T, F_T, CHANNELS>
-          <<<gridRecon, block, 0, stream>>>(low, wL, hL, context.d_blend[lvl], wH, hH, out, batchSize);
+#define LAUNCH_RECONSTRUCT_N(OUT_, output_)                                                                          \
+  if (context.reuseInputs) {                                                                                         \
+    BatchedReconstructKernel1<T, F_T, CHANNELS, OUT_>                                                                \
+        <<<gridRecon, block, 0, stream>>>(low, wL, hL, context.d_blend[lvl], wH, hH, output_, batchSize);            \
+  } else {                                                                                                           \
+    FusedBatchedLaplacianBlendReconstructKernelN<T, F_T, N_IMAGES, CHANNELS, OUT_><<<gridRecon, block, 0, stream>>>( \
+        levelPtrs(lvl), wH, hH, levelPtrs(lvl + 1), wL, hL, context.d_maskPyr[lvl], low, output_, batchSize);        \
+  }
+    if (lvl > 0) {
+      LAUNCH_RECONSTRUCT_N(T*, context.d_reconstruct[lvl]);
+      low = context.d_reconstruct[lvl];
     } else {
-      FusedBatchedLaplacianBlendReconstructKernelN<T, F_T, N_IMAGES, CHANNELS><<<gridRecon, block, 0, stream>>>(
-          levelPtrs(lvl), wH, hH, levelPtrs(lvl + 1), wL, hL, context.d_maskPyr[lvl], low, out, batchSize);
+      LAUNCH_RECONSTRUCT_N(OUT, d_output);
     }
+#undef LAUNCH_RECONSTRUCT_N
     CUDA_CHECK(cudaGetLastError());
-
-    d_reconstruct = out;
   }
 
   context.initialized = true;
   return cudaSuccess;
+}
+
+template <typename T, typename F_T, int N_IMAGES, int CHANNELS>
+cudaError_t cudaBatchedLaplacianBlendWithContextN(
+    const std::vector<const T*>& d_imagePtrs,
+    const T* d_mask,
+    T* d_output,
+    CudaBatchLaplacianBlendContextN<T, N_IMAGES>& context,
+    cudaStream_t stream,
+    bool cacheMaskPyramid) {
+  // The last kernel stores through this pointer, and a store that faults on the device comes
+  // back, if at all, from some later call.
+  if (!d_output)
+    return cudaErrorInvalidValue;
+  return laplacian_blend_with_context_n<T, F_T, N_IMAGES, CHANNELS, T*>(
+      d_imagePtrs, d_mask, d_output, context, stream, cacheMaskPyramid);
+}
+
+template <typename T, typename T_out, typename F_T, int N_IMAGES, int CHANNELS>
+cudaError_t cudaBatchedLaplacianBlendToCanvasN(
+    const std::vector<const T*>& d_imagePtrs,
+    const T* d_mask,
+    const CudaSurface<T_out>& canvas,
+    CudaBatchLaplacianBlendContextN<T, N_IMAGES>& context,
+    cudaStream_t stream,
+    bool cacheMaskPyramid) {
+  if (!canvas_fits(canvas, context.imageWidth, context.imageHeight))
+    return cudaErrorInvalidValue;
+  return laplacian_blend_with_context_n<T, F_T, N_IMAGES, CHANNELS, CudaSurface<T_out>>(
+      d_imagePtrs, d_mask, canvas, context, stream, cacheMaskPyramid);
 }
 
 // -----------------------------------------------------------------------------
@@ -1571,6 +1635,57 @@ INSTANTIATE_ALPHA_BLEND_N_ALL(8)
 
 #undef INSTANTIATE_ALPHA_BLEND_N_ALL
 #undef INSTANTIATE_ALPHA_BLEND_N
+
+template <typename T, typename T_out, typename F_T, int N_IMAGES, int CHANNELS>
+cudaError_t cudaBatchedAlphaBlendToCanvasN(
+    const T* const* d_imagePtrs,
+    const T* d_mask,
+    const CudaSurface<T_out>& canvas,
+    int imageWidth,
+    int imageHeight,
+    int batchSize,
+    cudaStream_t stream) {
+  if (!d_imagePtrs || !d_mask || batchSize <= 0)
+    return cudaErrorInvalidValue;
+  if (!canvas_fits(canvas, imageWidth, imageHeight))
+    return cudaErrorInvalidValue;
+
+  dim3 block(32, 4);
+  dim3 grid((imageWidth + block.x - 1) / block.x, (imageHeight + block.y - 1) / block.y, batchSize);
+  BatchedBlendKernelN<T, F_T, N_IMAGES, CHANNELS, CudaSurface<T_out>>
+      <<<grid, block, 0, stream>>>(d_imagePtrs, d_mask, canvas, imageWidth, imageHeight, batchSize);
+  CUDA_CHECK(cudaGetLastError());
+  return cudaSuccess;
+}
+
+// The canvas entry points: N in [2..8], three and four channels, float and half into uchar4.
+#define INSTANTIATE_BLEND_TO_CANVAS_N(SCALAR, N_IMAGES, CHANNELS)                                     \
+  template cudaError_t cudaBatchedLaplacianBlendToCanvasN<SCALAR, uchar4, float, N_IMAGES, CHANNELS>( \
+      const std::vector<const SCALAR*>&,                                                              \
+      const SCALAR*,                                                                                  \
+      const CudaSurface<uchar4>&,                                                                     \
+      CudaBatchLaplacianBlendContextN<SCALAR, N_IMAGES>&,                                             \
+      cudaStream_t,                                                                                   \
+      bool);                                                                                          \
+  template cudaError_t cudaBatchedAlphaBlendToCanvasN<SCALAR, uchar4, float, N_IMAGES, CHANNELS>(     \
+      const SCALAR* const*, const SCALAR*, const CudaSurface<uchar4>&, int, int, int, cudaStream_t);
+
+#define INSTANTIATE_BLEND_TO_CANVAS_N_ALL(N_IMAGES)  \
+  INSTANTIATE_BLEND_TO_CANVAS_N(float, N_IMAGES, 3)  \
+  INSTANTIATE_BLEND_TO_CANVAS_N(float, N_IMAGES, 4)  \
+  INSTANTIATE_BLEND_TO_CANVAS_N(__half, N_IMAGES, 3) \
+  INSTANTIATE_BLEND_TO_CANVAS_N(__half, N_IMAGES, 4)
+
+INSTANTIATE_BLEND_TO_CANVAS_N_ALL(2)
+INSTANTIATE_BLEND_TO_CANVAS_N_ALL(3)
+INSTANTIATE_BLEND_TO_CANVAS_N_ALL(4)
+INSTANTIATE_BLEND_TO_CANVAS_N_ALL(5)
+INSTANTIATE_BLEND_TO_CANVAS_N_ALL(6)
+INSTANTIATE_BLEND_TO_CANVAS_N_ALL(7)
+INSTANTIATE_BLEND_TO_CANVAS_N_ALL(8)
+
+#undef INSTANTIATE_BLEND_TO_CANVAS_N_ALL
+#undef INSTANTIATE_BLEND_TO_CANVAS_N
 
 // Explicit instantiations for common pixel types and N in [2..8]
 // float3 (3 channels)

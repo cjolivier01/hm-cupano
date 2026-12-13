@@ -142,6 +142,58 @@ TEST(CudaMatBasic, FlatLikeNeedsTheSameTypeShapeBatchAndUnpaddedRows) {
   EXPECT_TRUE(is_flat_like(workspace, workspace));
 }
 
+// A soft blend computed in floating point can store straight into an 8-bit canvas wherever the
+// blend sources are the CUDA ones, and the stitchers send it there when blend_converts_to() says
+// the canvas fits. This pins the predicate and no more: which pairs have the route, and which
+// canvases. Whether a stitcher acts on the answer is for the stitcher tests, which hold every
+// frame to the route its canvas calls for; the pixels are the same by either. Keyed on the one
+// backend without it, so that a build which loses track of its backend fails here.
+#if GPU_BACKEND_VULKAN
+static_assert(!kBlendConvertsTo<uchar4, float4>);
+#else
+static_assert(kBlendConvertsTo<uchar4, float3> && kBlendConvertsTo<uchar4, float4>);
+static_assert(kBlendConvertsTo<uchar4, half3> && kBlendConvertsTo<uchar4, half4>);
+#endif
+// Only to an 8-bit RGBA canvas, and only from floating point.
+static_assert(!kBlendConvertsTo<float4, float4> && !kBlendConvertsTo<half4, half3>);
+static_assert(!kBlendConvertsTo<uchar3, float3> && !kBlendConvertsTo<uchar4, uchar4>);
+
+TEST(CudaMatBasic, BlendConvertsToAnEightBitCanvasOfTheSameShape) {
+  constexpr int w = 24, h = 10, batch = 2;
+  const bool converts = !GPU_BACKEND_VULKAN;
+  const CudaMat<float4> workspace(batch, w, h);
+  const CudaMat<half3> narrow_workspace(batch, w, h);
+  ASSERT_TRUE(workspace.is_valid());
+  ASSERT_TRUE(narrow_workspace.is_valid());
+
+  // The size of the workspace, with or without padding between the rows.
+  const CudaMat<uchar4> fitted(batch, w, h);
+  const int padded_pitch = (w + 5) * static_cast<int>(sizeof(uchar4));
+  CudaMat<unsigned char> padded_rows(batch, padded_pitch, h);
+  const CudaMat<uchar4> padded(SurfaceInfo{w, h, padded_pitch, padded_rows.data()}, batch);
+  ASSERT_EQ(padded.pitch(), padded_pitch);
+  EXPECT_EQ(blend_converts_to(fitted, workspace), converts);
+  EXPECT_EQ(blend_converts_to(padded, workspace), converts);
+  EXPECT_EQ(blend_converts_to(fitted, narrow_workspace), converts);
+  EXPECT_EQ(blend_converts_to(padded, narrow_workspace), converts);
+
+  // Any other shape keeps the copy.
+  EXPECT_FALSE(blend_converts_to(CudaMat<uchar4>(batch, w + 1, h), workspace));
+  EXPECT_FALSE(blend_converts_to(CudaMat<uchar4>(batch, w - 1, h), workspace));
+  EXPECT_FALSE(blend_converts_to(CudaMat<uchar4>(batch, w, h + 1), workspace));
+  EXPECT_FALSE(blend_converts_to(CudaMat<uchar4>(batch, w, h - 1), workspace));
+  EXPECT_FALSE(blend_converts_to(CudaMat<uchar4>(batch - 1, w, h), workspace));
+  EXPECT_FALSE(blend_converts_to(CudaMat<uchar4>(batch + 1, w, h), workspace));
+
+  // So does a canvas that is not 8-bit: one of the compute type is is_flat_like()'s to judge, and
+  // the two never both say yes.
+  const CudaMat<float4> flat(batch, w, h);
+  EXPECT_FALSE(blend_converts_to(flat, workspace));
+  EXPECT_TRUE(is_flat_like(flat, workspace));
+  EXPECT_FALSE(is_flat_like(fitted, workspace));
+  EXPECT_FALSE(blend_converts_to(CudaMat<half4>(batch, w, h), narrow_workspace));
+}
+
 #if GPU_BACKEND_CUDA
 TEST(CudaMatBasic, ExplicitStreamAllocationAndFreeCanBeCaptured) {
   cudaStream_t stream;

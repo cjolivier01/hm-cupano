@@ -552,6 +552,46 @@ bool is_flat_like(const CudaMat<T_canvas>& canvas, const CudaMat<T_workspace>& w
     return false;
   }
 }
+
+/**
+ * @brief Whether a soft blend computed in `T_workspace` can store its result in a canvas of
+ *        `T_canvas` itself, converting each pixel as it stores it: the `...ToCanvas` blend entry
+ *        points.
+ *
+ * Those are compiled from the CUDA sources, for an 8-bit RGBA canvas and the floating-point
+ * compute types. Anywhere else the blend writes the workspace and the result is converted by a
+ * copy of its own.
+ *
+ * half4 is here on the strength of the blend kernels, which are built for it and which
+ * cudaBlend_test runs. No stitcher reaches them yet: with 8-bit inputs none links over half4
+ * compute, because the remap kernels read uchar4 into float3, float4, half3 and uchar4 only.
+ */
+template <typename T_canvas, typename T_workspace>
+inline constexpr bool kBlendConvertsTo =
+#if GPU_BACKEND_CUDA || GPU_BACKEND_HIP
+    std::is_same_v<T_canvas, uchar4> &&
+    (std::is_same_v<T_workspace, float3> || std::is_same_v<T_workspace, float4> || std::is_same_v<T_workspace, half3> ||
+     std::is_same_v<T_workspace, half4>);
+#else
+    false;
+#endif
+
+/**
+ * @brief Whether such a blend over `workspace` can write `canvas`: a pixel type it converts to,
+ *        and the same width, height and batch size.
+ *
+ * The canvas's rows may be padded, which is_flat_like() cannot allow: this blend addresses the
+ * canvas a pixel at a time, as the copy it replaces does.
+ */
+template <typename T_canvas, typename T_workspace>
+bool blend_converts_to(const CudaMat<T_canvas>& canvas, const CudaMat<T_workspace>& workspace) {
+  if constexpr (kBlendConvertsTo<T_canvas, T_workspace>) {
+    return canvas.width() == workspace.width() && canvas.height() == workspace.height() &&
+        canvas.batch_size() == workspace.batch_size();
+  } else {
+    return false;
+  }
+}
 } // namespace hm
 
 // Include inline implementations for template methods.

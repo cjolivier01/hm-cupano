@@ -123,7 +123,8 @@ struct CudaBatchLaplacianBlendContext3 {
         maybeCudaFree(d_gauss2[level]);
         maybeCudaFree(d_gauss3[level]);
         maybeCudaFree(d_maskPyr[level]);
-        if (!reuseInputs)
+        // The reference blender reconstructs the coarsest level where it was blended, in d_blend.
+        if (!reuseInputs && d_reconstruct[level] != d_blend[level])
           maybeCudaFree(d_reconstruct[level]);
       }
     }
@@ -139,6 +140,10 @@ struct CudaBatchLaplacianBlendContext3 {
   // its pyramid. Images 2 and 3 are only read, and their levels are written by the downsample
   // alone, each call, inside each image's extent. The stitcher counts on the first of those to
   // leave their scratch uncleared between frames.
+  //
+  // With one level there is no pyramid to run over and not even image 1 is written: the blend
+  // reads the images and writes the output. The stitcher counts on that too, and leaves image
+  // 1's scratch uncleared after a one-level blend that wrote the canvas.
   const bool reuseInputs;
   /// Where each image can be non-zero at full resolution, one entry per image.
   ///
@@ -173,10 +178,13 @@ struct CudaBatchLaplacianBlendContext3 {
   //
   // The per-frame path fuses the Laplacian into the blend and the blend into the reconstruction,
   // so in a standard workspace these are allocated and written only where something still reads
-  // them: d_blend[numLevels - 1], the coarsest level, which is the reconstruction's seed. Every
-  // other entry stays null - there is no three-image counterpart to
-  // cudaMaterializeLaplacianPyramids() to fill them on demand. A compact workspace aliases all of
-  // them onto the Gaussian scratch instead; see reuseInputs.
+  // them: d_blend[numLevels - 1], the coarsest level, which is also that level's reconstruction
+  // and is read as such where it lies - d_reconstruct[numLevels - 1] is the same buffer. A
+  // one-level context has no such level: its blend is the output. Every other entry stays null -
+  // there is no three-image counterpart to cudaMaterializeLaplacianPyramids() to fill them on
+  // demand. A compact workspace aliases all of them onto the Gaussian scratch instead; see
+  // reuseInputs. (cudaBatchedLaplacianBlendOptimized3() still fills every level, and gives the
+  // coarsest reconstruction a buffer of its own on a context it initialized.)
   std::vector<T*> d_lap1; ///< Image 1.
   std::vector<T*> d_lap2; ///< Image 2.
   std::vector<T*> d_lap3; ///< Image 3.
@@ -314,7 +322,9 @@ cudaError_t cudaBatchedLaplacianBlend3(
  * @param d_image2 Device pointer to the second set of full-resolution images.
  * @param d_image3 Device pointer to the third set of full-resolution images.
  * @param d_mask   Device pointer to the shared **3-channel** mask.
- * @param d_output Device pointer where the final blended images will be stored.
+ * @param d_output Device pointer where the final blended images will be stored. A null one is
+ *        refused: with cudaErrorInvalidValue by the CUDA and HIP sources, with
+ *        cudaErrorInvalidDevicePointer by the Vulkan mirror.
  * @param context  Reference to a CudaBatchLaplacianBlendContext3 that holds preallocated buffers and blending
  * parameters.
  * @param channels Number of image channels: 3 for RGB or 4 for RGBA. Anything else returns
@@ -331,6 +341,34 @@ cudaError_t cudaBatchedLaplacianBlendWithContext3(
     const T* d_image3,
     const T* d_mask,
     T* d_output,
+    CudaBatchLaplacianBlendContext3<T>& context,
+    int channels,
+    cudaStream_t stream,
+    bool cacheMaskPyramid = true);
+
+/**
+ * @brief cudaBatchedLaplacianBlendWithContext3() with the result written to a canvas of another
+ *        pixel type.
+ *
+ * The blend's last kernel converts each finished pixel and stores it in @p canvas, where the
+ * other entry point stores it in a flat buffer of `T` that the caller then converts in a pass of
+ * its own. The conversion is perform_cast<T_out>, the one copy_roi_batched() makes, applied to the
+ * same value, so @p canvas ends up byte for byte as that copy would leave it.
+ *
+ * Everything said of cudaBatchedLaplacianBlendWithContext3() holds, and the two can be called on
+ * the same @p context in any order. Instantiated for `T` in {float, __half} and `T_out = uchar4`.
+ *
+ * @param canvas One image per batch entry, `context.imageWidth` by `context.imageHeight`
+ *        exactly; rows may be padded. Not an alias of any input.
+ * @param channels 3 or 4.
+ */
+template <typename T, typename T_out, typename F_T = float>
+cudaError_t cudaBatchedLaplacianBlendToCanvas3(
+    const T* d_image1,
+    const T* d_image2,
+    const T* d_image3,
+    const T* d_mask,
+    const CudaSurface<T_out>& canvas,
     CudaBatchLaplacianBlendContext3<T>& context,
     int channels,
     cudaStream_t stream,
@@ -362,6 +400,27 @@ cudaError_t cudaBatchedAlphaBlend3(
     const T* d_image3,
     const T* d_mask,
     T* d_output,
+    int imageWidth,
+    int imageHeight,
+    int channels,
+    int batchSize,
+    cudaStream_t stream = 0);
+
+/**
+ * @brief cudaBatchedAlphaBlend3() with the result written to a canvas of another pixel type; see
+ *        cudaBatchedLaplacianBlendToCanvas3().
+ *
+ * @param canvas One image per batch entry, @p imageWidth by @p imageHeight exactly; rows may be
+ *        padded. Not an alias of any input.
+ * @param channels 3 or 4.
+ */
+template <typename T, typename T_out, typename F_T = float>
+cudaError_t cudaBatchedAlphaBlendToCanvas3(
+    const T* d_image1,
+    const T* d_image2,
+    const T* d_image3,
+    const T* d_mask,
+    const CudaSurface<T_out>& canvas,
     int imageWidth,
     int imageHeight,
     int channels,

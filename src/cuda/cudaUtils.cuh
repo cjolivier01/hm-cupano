@@ -356,6 +356,75 @@ DECLARE_PERFORM_CAST_F3_TO_UCHAR_4(half3)
 DECLARE_PERFORM_CAST_UCHAR4_TO_3(float3)
 DECLARE_PERFORM_CAST_UCHAR4_TO_3(half3)
 
+//------------------------------------------------------------------------------
+// Results that go straight to a canvas.
+//
+// A soft blend ends with one kernel that produces the finished full-resolution pixel. That kernel
+// can store it where every pyramid level lives, a flat buffer of the compute scalar, or - through
+// store_pixel_as() - in the caller's canvas, a pitched surface of the pipeline's pixel type. The
+// second saves the pass copy_roi_batched would otherwise make over every pixel to convert it.
+//
+// The conversion is perform_cast, the function that copy calls, applied to the pixel as it would
+// have been stored: rounded to T first, then cast. So the canvas gets the same bytes either way.
+//------------------------------------------------------------------------------
+
+// The vector type a flat buffer of T holds when it has CHANNELS channels - the type the buffer's
+// CudaMat is declared with, and so the one perform_cast is declared on.
+template <typename T, int CHANNELS>
+struct PixelVector;
+template <>
+struct PixelVector<float, 3> {
+  using type = float3;
+};
+template <>
+struct PixelVector<float, 4> {
+  using type = float4;
+};
+template <>
+struct PixelVector<__half, 3> {
+  using type = half3;
+};
+template <>
+struct PixelVector<__half, 4> {
+  using type = half4;
+};
+
+template <typename T_out, typename T, int CHANNELS>
+__device__ __forceinline__ void store_pixel_as(
+    CudaSurface<T_out>& canvas,
+    int b,
+    int x,
+    int y,
+    const Pixel<T, CHANNELS>& v) {
+  typename PixelVector<T, CHANNELS>::type pixel;
+  pixel.x = v.c[0];
+  pixel.y = v.c[1];
+  pixel.z = v.c[2];
+  if constexpr (CHANNELS == 4) {
+    pixel.w = v.c[3];
+  }
+  *surface_ptr(canvas, b, x, y) = perform_cast<T_out>(pixel);
+}
+
+// Kernels that can do either take the output as a template parameter: `T*` for a flat buffer,
+// CudaSurface<T_out> for a canvas.
+template <typename OUT>
+struct IsFlatOutput {
+  static constexpr bool value = false;
+};
+template <typename T>
+struct IsFlatOutput<T*> {
+  static constexpr bool value = true;
+};
+
+// Whether a canvas is one a blend of `width` x `height` images can write: that size exactly, with
+// rows at least a row of pixels apart.
+template <typename T_out>
+inline bool canvas_fits(const CudaSurface<T_out>& canvas, int width, int height) {
+  return canvas.d_ptr && width > 0 && height > 0 && canvas.width == static_cast<std::uint32_t>(width) &&
+      canvas.height == static_cast<std::uint32_t>(height) && canvas.pitch >= canvas.width * sizeof(T_out);
+}
+
 } // namespace cuda
 } // namespace cupano
 } // namespace hm
