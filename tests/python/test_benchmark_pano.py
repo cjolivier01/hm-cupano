@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import tifffile
 from PIL import Image
 
 from scripts import benchmark_pano as benchmark
@@ -69,6 +70,48 @@ def test_generated_inputs_have_valid_seam_ownership(tmp_path: Path) -> None:
             assert (directory / image_name).is_file()
             for suffix in ("", "_x", "_y"):
                 assert (directory / f"mapping_{index:04d}{suffix}.tif").is_file()
+
+
+def test_warped_inputs_have_offset_cameras_and_unmapped_borders(tmp_path: Path) -> None:
+    width = 256
+    height = 32
+    overlap = 128
+    stride = width - overlap
+
+    for config in benchmark.selected_configurations(["2x", "3x", "nx"], [2, 3, 4]):
+        directory = benchmark.prepare_benchmark_directory(
+            tmp_path, width, height, overlap, config, warp=True
+        )
+        y_offsets = benchmark.WARP_Y_OFFSETS[: config.num_images]
+        assert len(set(y_offsets)) == config.num_images
+        with Image.open(directory / "seam_file.png") as seam_image:
+            seam = np.array(seam_image)
+        # The canvas has to reach the lowest camera, or the C++ loader rejects the seam.
+        assert seam.shape == (
+            height + max(y_offsets),
+            width + (config.num_images - 1) * stride,
+        )
+        for index in range(config.num_images):
+            with tifffile.TiffFile(directory / f"mapping_{index:04d}.tif") as position:
+                tags = position.pages[0].tags
+                assert tags["XPosition"].value == (index * stride, 1)
+                assert tags["YPosition"].value == (y_offsets[index], 1)
+            map_x, map_y = (
+                benchmark.cv2.imread(
+                    str(directory / f"mapping_{index:04d}_{axis}.tif"),
+                    benchmark.cv2.IMREAD_UNCHANGED,
+                )
+                for axis in "xy"
+            )
+            assert map_x.dtype == np.uint16 and map_x.shape == (height, width)
+            assert map_y.dtype == np.uint16 and map_y.shape == (height, width)
+            # A pixel with no source says so in both maps, and a warped grid has some: without
+            # them this layout is the identity one moved up and down.
+            unmapped = map_x == benchmark.UNMAPPED
+            assert np.array_equal(unmapped, map_y == benchmark.UNMAPPED)
+            assert 0 < np.count_nonzero(unmapped) < unmapped.size
+            assert map_x[~unmapped].max() < width
+            assert map_y[~unmapped].max() < height
 
 
 def test_n_camera_cpp_benchmark_passes_image_count(monkeypatch, tmp_path: Path) -> None:
