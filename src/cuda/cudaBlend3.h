@@ -323,7 +323,8 @@ cudaError_t cudaBatchedLaplacianBlend3(
  * @param d_image3 Device pointer to the third set of full-resolution images.
  * @param d_mask   Device pointer to the shared **3-channel** mask.
  * @param d_output Device pointer where the final blended images will be stored. A null one is
- *        refused with cudaErrorInvalidValue.
+ *        refused: with cudaErrorInvalidValue by the CUDA and HIP sources, with
+ *        cudaErrorInvalidDevicePointer by the Vulkan mirror.
  * @param context  Reference to a CudaBatchLaplacianBlendContext3 that holds preallocated buffers and blending
  * parameters.
  * @param channels Number of image channels: 3 for RGB or 4 for RGBA. Anything else returns

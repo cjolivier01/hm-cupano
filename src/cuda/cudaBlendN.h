@@ -215,7 +215,7 @@ cudaError_t cudaBatchedLaplacianBlendN(
  * @param d_imagePtrs Device pointers to each input batch image array.
  * @param d_mask      Device pointer to mask array H×W×N_IMAGES.
  * @param d_output    Device pointer for output array batch×H×W×CHANNELS. A null one is refused
- *                    with cudaErrorInvalidValue.
+ *                    with cudaErrorInvalidValue, by the Vulkan mirror as well.
  * @param context     Pre-initialized CudaBatchLaplacianBlendContextN.
  * @param stream      CUDA stream to use.
  * @param cacheMaskPyramid Whether to reuse derived mask levels while the mask pointer is unchanged.

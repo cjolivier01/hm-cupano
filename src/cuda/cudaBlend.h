@@ -322,7 +322,8 @@ cudaError_t cudaBatchedLaplacianBlend(
  * @param d_mask Device pointer to the shared mask. Latched on the initializing call and read by
  *        every call thereafter; must stay allocated while @p context is alive.
  * @param d_output Device pointer where the final blended images will be stored. A null one is
- *        refused with cudaErrorInvalidValue.
+ *        refused: with cudaErrorInvalidValue by the CUDA and HIP sources, with
+ *        cudaErrorInvalidDevicePointer by the Vulkan mirror.
  * @param context Reference to a CudaBatchLaplacianBlendContext that holds preallocated buffers and blending parameters.
  * @param channels 3 for RGB or 4 for RGBA. Must be the same on every call sharing a @p context.
  * @param stream CUDA stream to use for all kernel launches and memory copies (default is 0).
@@ -389,7 +390,8 @@ cudaError_t cudaBatchedLaplacianBlendToCanvas(
  * A one-level context has no such level, and its only blend went to the caller's output without
  * touching `d_blend[0]`. That level is blended again here, by the kernel that wrote the output
  * and from the same images and mask, so it is the output byte for byte - unless the output was
- * image 1, as above.
+ * image 1, as above, or a canvas. cudaBatchedLaplacianBlendToCanvas() stores each pixel
+ * converted, and `d_blend[0]` is then the pixel the canvas's value was cast from.
  *
  * Requires an initialized, non-`reuseInputs` context: with reused scratch the Laplacian buffers
  * alias the Gaussian pyramid and cannot hold both. The buffers it allocates belong to the
