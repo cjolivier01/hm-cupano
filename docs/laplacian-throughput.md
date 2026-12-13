@@ -103,3 +103,93 @@ afterward, another 8.1% gain. Resident compute warps averaged 78.60% before and
 79.00% afterward; SM activity was 96.25% and 95.80%. These are separate runs from
 the kernel comparison above. Removing memory traffic improves throughput without
 needing larger batches or higher occupancy.
+
+## Building the pyramid from the camera frames
+
+A Laplacian of more than one level used to start from remapped images. One remap
+kernel per camera wrote a canvas-sized buffer in the compute type, the downsample
+read those buffers to build level 1, and the kernel that produces level 0 read one
+pixel of each. Nothing else on the frame path read them. A full-canvas blend now
+skips the remap pass, as alpha and a one-level Laplacian already did (see
+[alpha blend mode](alpha-blend-mode.md)). The entry points are
+`cudaBatchedLaplacianBlendRemapped{,3,N}` and `...RemappedToCanvas{,3,N}`, and two
+kernels per camera count do the reading:
+
+- `FusedBatchedDownsampleRemappedKernel{,3,N}` builds level 1. It fetches the
+  four pixels of each 2x2 block with `remapped_pixel()`, which returns what the
+  remap would have stored, and averages them as the flat downsample does. It
+  stays inside each camera's extent.
+- `FusedBatchedLaplacianBlendReconstructRemappedKernel{,3,N}` writes the panorama
+  in a standard workspace, and `FusedBatchedLaplacianBlendRemappedKernel{,3,N}`
+  blends level 0 in a compact one. Level 0 of a seam mask is one-hot, so nearly
+  every pixel has a lone tap: the kernel reads the tap, the frame pixel it names
+  and that one camera's half-resolution neighbours. A pixel with no tap, or
+  whose tap lands outside the frame or on a transparent pixel, gathers every
+  camera through its maps and goes by the mask, which is what the flat kernel
+  computes from the buffers.
+
+Every level above 0 is built and blended by the kernels that were there before,
+from the same level 1, so the panorama is the same bytes.
+
+What this costs: each frame pixel is read twice a frame, once by the downsample
+and once by the level-0 kernel, and each map entry once. Before, the remap read
+the map entry and the frame pixel once and wrote the remapped pixel, and the
+pyramid read that back twice in the compute type, 6 to 16 bytes a pixel. The
+lone-tap table is four bytes per canvas pixel and is now built for a Laplacian
+of more than one level too. The remap buffers are still allocated: the first one
+stages the result for a canvas the blend cannot write and is where a compact
+workspace blends level 0, and a minimized blend and the pyramid dump remap into
+all of them.
+
+It also costs device code. The two- and three-camera blenders gain 21 kernels
+each, about 0.4 MB and 0.5 MB. The N-camera blender is compiled for two to eight
+cameras and six pixel pairs, which makes 147 new kernels, and its device image
+goes from 5.6 MB to 12.1 MB on SM 8.7 and from 5.3 MB to 11.6 MB on SM 8.9. The
+file that carries it gets smaller all the same: nvcc stored the old image as it
+was and stores the new one compressed. `cuobjdump -xelf` shows what it unpacks
+to.
+
+On SM 8.7 the level-0 kernels need a few more registers than their flat twins.
+The two-camera ones are unbounded, as the flat ones are: at most 53 registers
+against 49 in a standard workspace, and 48 against 45 in a compact one. The
+three-camera standard kernel and both N-camera kernels keep
+`CUPANO_ORIN_LAUNCH_BOUNDS` and compile to 40 registers, at the price of deeper
+spill frames: up to 56 bytes for three cameras, where the flat kernel has 40,
+and up to 64 for N, where the flat ones have 24. Without the bound those
+kernels take up to 58 and 54 registers and have no frame beyond the 8 bytes of
+the alpha diagnostic, so the frames are spills and not copies of the camera
+table. The bound on those three is inherited: it was timed on the flat kernels
+they stand in for, and the gathered ones have not been timed with and without
+it. The gathered downsample needs no more registers than the flat one (30 at
+most against 39). On SM 8.9, where nothing is bounded, no N-camera kernel has a
+stack frame.
+
+The two- and three-camera kernels share their pixel functions with the flat
+kernels. The N-camera ones do not: `blend_laplacian_pixel_n_remapped()` repeats
+`blend_laplacian_pixel_n()` step for step. Sharing one body changed the code of
+34 flat N kernels, and their launch bounds were chosen from timings of the code
+they had, so the flat text is untouched and the two functions have to be edited
+together. `cudaBlend_test` compares their output byte for byte.
+
+A two- or three-camera blend context latches its level-0 pointers on the first
+call. It therefore serves flat calls or gathered ones, whichever came first, and
+returns `cudaErrorInvalidValue` to the other kind. The N context binds level 0
+on every call and takes both. A compact context has no level-0 image to blend
+into when the cameras are gathered, so these entry points take one canvas-sized
+scratch buffer for it. A standard workspace ignores that argument.
+
+A stitcher on this route keeps no remapped frame, so there is nothing to rebuild
+a pyramid from afterwards. `CudaStitchPano::dump_soft_blend_pyramid(image1,
+image2, directory, stream)` takes the frames, blends them once more down the
+remap-first route in a context of its own, and dumps that. The form without
+frames returns an error that says so.
+
+`CudaBlendRemappedTest` in `cudaBlend_test` compares each entry point with
+`batched_remap_kernel_ex_offset()` followed by the flat blend, byte for byte: 1,
+2, 3 and 6 levels, both workspaces, with and without extents, a batch of two,
+maps with holes and out-of-frame entries at both outside alphas, every compiled
+pixel pair and two to eight cameras. It repeats each with a table of no taps and
+with taps that name a camera the blend does not have, which must change nothing,
+and with taps moved by a pixel, which must. `blendRemapped_test` and the three
+stitcher tests run every output route on a stitcher that gathers and on one
+whose table was taken away and require the same bytes.

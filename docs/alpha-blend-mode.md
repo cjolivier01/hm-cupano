@@ -249,10 +249,10 @@ stitchers. In the three-camera stitcher the route stands in for either remap and
 entry outside the frame the alpha that remap would have: opaque for the reference remap,
 transparent for the fused one.
 
-A stitcher builds the table only where a frame could use it: the blend is a single pass
-(`BlendSettings::is_single_pass()`), it is not minimized, and the pipeline's pixel type - or
-packed `Rgb10A2`, where the pipeline is `half4` - is the input of one of those pairs
-(`kStitcherAlphaBlendRemaps`). A `uchar3` pipeline, a `<half4, float4>` stitcher and every
+A stitcher builds the table only where a frame could use it: the blend is alpha or a Laplacian
+(one of more than one level reads the same table, see below), it is not minimized, and the
+pipeline's pixel type - or packed `Rgb10A2`, where the pipeline is `half4` - is the input of one
+of those pairs (`kStitcherAlphaBlendRemaps`). A `uchar3` pipeline, a `<half4, float4>` stitcher and every
 stitcher of the Vulkan build have no such pair, build no table and pay nothing for it. Nor is
 there a table for maps that are not as the uploader takes them - `CV_16U`, a camera's two the same
 size, rows in one run of memory - or when the device will not allocate or take the table. That
@@ -293,6 +293,10 @@ mask, so it takes the same route, and with no seam band every pixel its camera m
 It keeps no remapped frame, so its pyramid dump has to be given the frames; see
 [low-memory stitching](low-memory-stitching.md).
 
+A Laplacian of more levels does not remap first either, but it has a pyramid to build, so it
+uses two kernels of its own that read the same maps and the same table; see
+[building the pyramid from the camera frames](laplacian-throughput.md#building-the-pyramid-from-the-camera-frames).
+
 ## Tests
 
 - `//src/pano:featherMask_test` and `tests/python/test_feather.py` check the weight field on the
@@ -312,20 +316,21 @@ It keeps no remapped frame, so its pyramid dump has to be given the frames; see
 - `//src/pano:blendRemapped_test` builds each stitcher twice and takes the lone-tap table away
   from one, which sends it down the remap-first route. The two must return the same bytes over
   three frames, for 2, 3 and N cameras (N from 2 to 8), both three-camera remap routes and a
-  stitcher that alternates them, both workspaces, alpha and a one-level Laplacian, and every
-  pixel pair above that the stitcher links for. The maps are nothing like the identity, with
-  unmapped entries and entries outside the frame; the frames have padded rows, transparent
-  pixels and, where they are floating point, negative zeros that lone taps land on. The
-  stitcher that kept its table must not have remapped a frame and the other must have, and a
-  pair that leaves `kAlphaBlendRemaps` stops the test from building. The comparison also runs
+  stitcher that alternates them, both workspaces, alpha and Laplacians of one, two and four
+  levels, and every pixel pair above that the stitcher links for. The maps are nothing like the
+  identity, with unmapped entries and entries outside the frame; the frames have padded rows,
+  transparent pixels and, where they are floating point, negative zeros that lone taps land on.
+  The stitcher that kept its table must not have remapped a frame and the other must have, and
+  a pair that leaves `kAlphaBlendRemaps` stops the test from building. The comparison also runs
   on a panorama scaled by `max_output_width` and on a rig that was asked to minimize and could
   not.
 
   Further cases swap the table for one that sends every pixel to one frame pixel, which must
   change the image; check each stitcher's table against the map entries it should hold; send a
   frame to each kind of canvas after each kind, the workspace of the stitcher with a table
-  poisoned beforehand, so that nothing but a staged or borrowed result may land in it and the
-  stitcher that remaps first has to get the same bytes whatever the frame before left; follow
+  poisoned beforehand, so that nothing but a staged or borrowed result, or the first level of a
+  compact pyramid, may land in it and the stitcher that remaps first has to get the same bytes
+  whatever the frame before left; follow
   a staged result with a frame that remaps; and check which stitchers have a table at all: none
   where the blend minimizes, where the pixel types have no pair, or where the maps are not as
   uploaded. A stitcher that goes without has to say so, in one line and not when it is quiet,
