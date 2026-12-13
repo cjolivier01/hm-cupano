@@ -894,6 +894,16 @@ void check_unweighted_image_has_no_say_3() {
 // down already drops such a neighbour: in the Laplacian of the image that has the weight, and in
 // the reconstruction, whose upsample finds no image at all inside that hole.
 //
+// Where no image is valid the blend has no pixel to take and stores zero, at every level. A
+// one-level blend is zero there, and a deeper one is the reconstruction's upsample alone under
+// alpha 0: the constant colour where a cell that upsample weights has a covered pixel under it,
+// zero where none has. These pixels are what pins the cell the reconstruction's upsample starts
+// from, the one that holds the pixel itself: wherever an image covers the pixel that cell is
+// valid, so an upsample that took all four neighbours for kept without looking at that one gets
+// every covered pixel right. At (41,43) it is empty and the other three are valid. The same slip
+// in an image's Laplacian changes no result, so nothing here can see it: the Laplacian of a
+// transparent pixel is never used.
+//
 // The holes stay 32 pixels or more from the cells the seams fall in at the coarsest level: a
 // transparent image that has part of the weight leaves the others' weights to be renormalized,
 // and that quotient need not be exact.
@@ -920,6 +930,27 @@ void check_constant_colour_survives_holes_3() {
         return true;
     }
     return false;
+  };
+  const auto covered = [&](int x, int y) { return !(in_hole(0, x, y) && in_hole(1, x, y) && in_hole(2, x, y)); };
+  // Whether the blend one level down is valid in this cell: a pixel under it is covered.
+  const auto cell_covered = [&](int cx, int cy) {
+    for (int y = 2 * cy; y < std::min(2 * cy + 2, h); ++y) {
+      for (int x = 2 * cx; x < std::min(2 * cx + 2, w); ++x) {
+        if (covered(x, y))
+          return true;
+      }
+    }
+    return false;
+  };
+  // Whether the upsample at this pixel has a valid cell to take the colour from. It weights the
+  // cell the pixel is in, the next one across at an odd x, the next one down at an odd y and the
+  // diagonal one at both.
+  const auto upsample_finds_colour = [&](int x, int y) {
+    const int cx = x / 2, cy = y / 2;
+    const int cx1 = std::min(cx + 1, (w + 1) / 2 - 1), cy1 = std::min(cy + 1, (h + 1) / 2 - 1);
+    const bool across = x % 2 != 0, down = y % 2 != 0;
+    return cell_covered(cx, cy) || (across && cell_covered(cx1, cy)) || (down && cell_covered(cx, cy1)) ||
+        (across && down && cell_covered(cx1, cy1));
   };
 
   std::array<std::vector<float>, 3> images;
@@ -948,10 +979,11 @@ void check_constant_colour_survives_holes_3() {
       ASSERT_EQ(out.size(), images[0].size());
       for (int y = 0; y < h; ++y) {
         for (int x = 0; x < w; ++x) {
-          if (in_hole(0, x, y) && in_hole(1, x, y) && in_hole(2, x, y))
-            continue;
+          const bool valid = covered(x, y);
+          // Where nothing covers the pixel, the upsample alone, which one level does not have.
+          const bool coloured = valid || (levels > 1 && upsample_finds_colour(x, y));
           for (int c = 0; c < channels; ++c) {
-            const float want = c == 3 ? 255.0f : kColour[c];
+            const float want = c == 3 ? (valid ? 255.0f : 0.0f) : (coloured ? kColour[c] : 0.0f);
             const float got = out[(static_cast<size_t>(y) * w + x) * channels + c];
             ASSERT_TRUE(same_bits(got, want))
                 << "pixel (" << x << "," << y << ") channel " << c << ": got " << got << ", want " << want;

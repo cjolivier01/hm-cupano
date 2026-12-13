@@ -1012,11 +1012,22 @@ void check_unweighted_camera_has_no_say_2() {
 // down already drops such a neighbour: in the Laplacian of the image that has the weight, and in
 // the reconstruction, whose upsample finds neither image inside that hole.
 //
+// Where neither image is valid the answer is image 2's own transparent pixel, hole colour and
+// alpha 0. With image 1 transparent the blend takes image 2 whatever the mask says, so every
+// level's detail there is image 2's Laplacian, and around this hole image 2's pyramid and the
+// blended one are valid in the same cells, so the upsample that Laplacian subtracted is the one
+// the reconstruction adds back. These pixels are what pins the cell an upsample starts from, the
+// one that holds the pixel itself: wherever an image covers the pixel that cell is valid, so an
+// upsample that took all four neighbours for kept without looking at that one gets every covered
+// pixel right. At (41,43) it is empty and the other three are valid, in image 2's Laplacian and
+// in the reconstruction alike.
+//
 // The holes stay clear of the seam.
 template <typename T>
 void check_constant_colour_survives_holes_2() {
   constexpr int w = 176, h = 52, seam = 83, channels = 4;
   constexpr float kColour[3] = {40.0f, 80.0f, 120.0f};
+  constexpr float kHoleColour = 200.0f;
   struct Hole {
     int x0, y0, x1, y1;
     bool in1, in2;
@@ -1043,9 +1054,10 @@ void check_constant_colour_survives_holes_2() {
       for (int x = 0; x < w; ++x) {
         float* pixel = &images[image][(static_cast<size_t>(y) * w + x) * channels];
         const bool hole = in_hole(image, x, y);
-        // A transparent pixel holds another colour, which must not show anywhere.
+        // A transparent pixel holds another colour, which must not show where either image is
+        // valid.
         for (int c = 0; c < 3; ++c)
-          pixel[c] = hole ? 200.0f : kColour[c];
+          pixel[c] = hole ? kHoleColour : kColour[c];
         pixel[3] = hole ? 0.0f : 255.0f;
         mask[static_cast<size_t>(y) * w + x] = x < seam ? 1.0f : 0.0f;
       }
@@ -1060,10 +1072,10 @@ void check_constant_colour_survives_holes_2() {
       ASSERT_EQ(out.size(), images[0].size());
       for (int y = 0; y < h; ++y) {
         for (int x = 0; x < w; ++x) {
-          if (in_hole(0, x, y) && in_hole(1, x, y))
-            continue;
+          const bool covered = !(in_hole(0, x, y) && in_hole(1, x, y));
           for (int c = 0; c < channels; ++c) {
-            const float want = c == 3 ? 255.0f : kColour[c];
+            // Where neither image is valid, image 2's transparent pixel as it went in.
+            const float want = c == 3 ? (covered ? 255.0f : 0.0f) : (covered ? kColour[c] : kHoleColour);
             const float got = out[(static_cast<size_t>(y) * w + x) * channels + c];
             ASSERT_TRUE(same_bits(got, want))
                 << "pixel (" << x << "," << y << ") channel " << c << ": got " << got << ", want " << want;
