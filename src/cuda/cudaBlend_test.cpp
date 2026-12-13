@@ -976,6 +976,23 @@ struct CanvasBlend {
 // the blend kernels' shortcut; and at four channels a fifth of each image is transparent, which
 // is their fallback.
 //
+// Those values differ from camera to camera, and a blend of them lands within a rounding of an
+// integer only by accident. A canvas kernel compiled to round one product where its flat twin
+// fuses it into a multiply-add would store another byte only there. The N-image kernels meet
+// such accidents in these frames and the two-image ones do not: worked out in float for the
+// two-image blend without a pyramid, no byte of these frames tells one way of contracting the
+// sum from another. So the last two frames give every camera the same image, as an overlap
+// mostly does. The blend is then that image again, give or take a rounding, and the cast drops
+// all of a value that came out just under its integer: the same sums then differ in hundreds of
+// bytes a frame. One frame is 255 throughout. The other holds every integer a byte does, in an
+// order that keeps neighbours far apart, so a pyramid has Laplacians to blend.
+//
+// The weights are the ones the other frames use. Where each camera has its own, those two
+// frames divide a pixel's weights by their sum, as the stitchers' masks are: the three-image
+// kernel takes them as they come at three channels, and would blend the image scaled by that sum
+// rather than the image. A half result is rounded to half before the cast, and a rounding of
+// the float sum is lost in that one, so these frames add nothing for half.
+//
 // With `cache_mask` the mask is the same on every frame and both routes are told so, as the
 // stitchers tell them: the context builds its mask pyramid in whichever call comes first and
 // every later one reads it. A second context, which builds the pyramid on every call, says what
@@ -1032,18 +1049,23 @@ void check_canvas_blend_is_the_copied_blend(bool compact, bool cache_mask = fals
           for (int camera = 0; camera < N; ++camera)
             CUDA_CHECK(cudaMemcpyAsync(device[camera], host[camera].data(), bytes, cudaMemcpyHostToDevice, stream));
         };
-        for (int frame = 0; frame < 4; ++frame) {
+        for (int frame = 0; frame < 6; ++frame) {
+          const bool same_image = frame >= 4;
           for (int camera = 0; camera < N; ++camera) {
             for (size_t i = 0; i < values; ++i) {
               const size_t pixel = i / channels;
-              host[camera][i] = static_cast<T>(float(int((i * 17 + camera * 131 + frame * 41) % 1279) - 64) / 4.0f);
+              float value = float(int((i * 17 + camera * 131 + frame * 41) % 1279) - 64) / 4.0f;
+              if (same_image)
+                value = frame == 4 ? 255.0f : float((pixel * 37 + (i % channels) * 85) % 256);
+              host[camera][i] = static_cast<T>(value);
               if (i % channels == 3) {
                 // Mostly opaque, with holes: in one camera, and in every camera at once, where the
                 // blend has nothing to show and stores alpha 0. Without a pyramid there is a
                 // partial alpha as well, which has to reach the canvas as the copy would have
                 // truncated it. A pyramid gets none: its kernels report every alpha that is
-                // neither 0 nor 255, by the thousand.
-                float alpha = (pixel + camera + frame) % 5 ? 255.0f : 0.0f;
+                // neither 0 nor 255, by the thousand. Cameras that hold the same image have the
+                // same holes.
+                float alpha = same_image || (pixel + camera + frame) % 5 ? 255.0f : 0.0f;
                 if (pixel % 11 == 3)
                   alpha = 0.0f;
                 else if (pixel % 13 == 5 && levels <= 1)
@@ -1055,14 +1077,22 @@ void check_canvas_blend_is_the_copied_blend(bool compact, bool cache_mask = fals
           // Each depth and channel count has a mask of its own: a context that never built the
           // pyramid it keeps must not find the right one in memory an earlier context freed.
           const int mask_shift = (cache_mask ? 0 : frame * 11) + channels * 3 + levels;
+          // A kept mask is the same on every frame, so it stays as it is.
+          const bool unit_sum = same_image && !cache_mask && Blend::mask_channels > 1;
           for (size_t pixel = 0; pixel < pixels; ++pixel) {
-            for (int c = 0; c < Blend::mask_channels; ++c) {
-              const size_t i = pixel * Blend::mask_channels + c;
-              float weight = float((i + mask_shift) % 101) / 100.0f;
+            const auto weight_of = [&](int c) {
               if (pixel % 7 == 0)
-                weight = static_cast<int>(pixel / 7 % N) == c ? 1.0f : 0.0f;
-              mask[i] = static_cast<T>(weight);
+                return static_cast<int>(pixel / 7 % N) == c ? 1.0f : 0.0f;
+              return float((pixel * Blend::mask_channels + c + mask_shift) % 101) / 100.0f;
+            };
+            float sum = 1.0f;
+            if (unit_sum) {
+              sum = 0.0f;
+              for (int c = 0; c < Blend::mask_channels; ++c)
+                sum += weight_of(c);
             }
+            for (int c = 0; c < Blend::mask_channels; ++c)
+              mask[pixel * Blend::mask_channels + c] = static_cast<T>(weight_of(c) / sum);
           }
           CUDA_CHECK(cudaMemcpyAsync(d_mask, mask.data(), mask.size() * sizeof(T), cudaMemcpyHostToDevice, stream));
           CUDA_CHECK(cudaMemsetAsync(d_direct, untouched, canvas_bytes, stream));
