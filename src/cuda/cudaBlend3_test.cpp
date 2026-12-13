@@ -1174,7 +1174,7 @@ TEST(CudaBlend3SmallTest, OptimizedBlenderBindsLevelZeroOnEveryCall) {
   }
   EXPECT_EQ(download(d_out), download(d_ref)) << "optimized blend on a shared context ignored its own images";
 
-  // One level: the reconstruct loop does not run, so the memcpy to d_reconstruct[0] is the only
+  // One level: the reconstruct loop does not run, so the copy of the one blended level is the only
   // write to the output. A second call on the same context has to land on the second output.
   CUDA_CHECK(cudaMemset(d_out, 0, values * sizeof(float)));
   {

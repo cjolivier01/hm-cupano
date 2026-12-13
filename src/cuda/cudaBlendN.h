@@ -14,7 +14,8 @@
  * @brief Context for batched Laplacian blending of N_IMAGES inputs.
  *
  * Retains one table of device pointers, allocated and filled on the first processing
- * stream, so subsequent calls neither allocate nor upload pointer lists.
+ * stream. Later calls allocate nothing, and upload only the table's level-0 row, and that only
+ * when the caller passes different images; see d_levelPtrs.
  */
 template <typename T, int N_IMAGES>
 struct CudaBatchLaplacianBlendContextN {
@@ -65,7 +66,8 @@ struct CudaBatchLaplacianBlendContextN {
   // them onto the Gaussian scratch instead; see reuseInputs.
   std::array<std::vector<T*>, N_IMAGES> d_lap;
   std::vector<T*> d_blend;
-  // Reconstruction scratch buffers (levels > 0); level 0 uses caller output pointer
+  // Reconstruction scratch buffers for the levels above 0. Level 0 is reconstructed straight
+  // into the output each call is passed; that pointer is not kept, and entry 0 stays null.
   std::vector<T*> d_reconstruct;
 
   bool initialized{false};

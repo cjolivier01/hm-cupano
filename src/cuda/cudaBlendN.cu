@@ -1256,7 +1256,6 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
 
   // Bind level-0 pointers (safe even when already initialized).
   context.d_maskPyr[0] = const_cast<T*>(d_mask);
-  context.d_reconstruct[0] = d_output;
   for (int i = 0; i < N_IMAGES; ++i) {
     context.d_gauss[i][0] = const_cast<T*>(d_imagePtrs[i]);
     if (context.reuseInputs)
