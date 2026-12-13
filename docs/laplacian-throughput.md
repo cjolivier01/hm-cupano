@@ -141,6 +141,35 @@ stages the result for a canvas the blend cannot write and is where a compact
 workspace blends level 0, and a minimized blend and the pyramid dump remap into
 all of them.
 
+The table is asked for at construction, and a blend context used to allocate its
+pyramid at the first frame. Left that way, a device with room for the pyramid
+and not for the table as well would be given the table and then refused a level
+at its first frame, where it used to stitch. So a stitcher with a Laplacian of
+more than one level now asks for the levels at construction, before either tap
+table: `allocate_levels_ahead()` (`cudaMat.h`) calls the context's
+`allocateLevels()`. That is also what the first blend calls, and it leaves alone
+a buffer that is already there, so the buffers and their total are what they
+were and the first frame allocates nothing. The request is made in the default
+stream's order, and the constructor then waits for that stream, which is the
+dependency a first frame on another stream needs. Such a device is refused the
+table, says so and remaps first, as it does under alpha. A level refused at
+construction is not reported there, any more than a scratch buffer is: the
+first frame asks again for whatever is missing and returns the error. This
+covers a minimized Laplacian too, whose hard-seam table is asked for at
+construction in the same way.
+
+The order ends with the constructor. A canvas that `process()` allocates, on
+every call, for a caller that hands it none and cannot be lent the workspace's
+is still asked for after the table. A device that had room for the table and
+has none left for that canvas fails the frame with an error, where it stitched
+before a pyramid had a table. Measured on the 4090 with the device capped at
+everything a stitcher asks for through its first frame less half a table, for
+pyramids of three and eleven levels over the whole canvas, with two cameras,
+three on either route, and N of two and four. Handed a canvas, or lent the
+workspace's, every one of them loses its table, says so and stitches the same
+bytes. Left to allocate its canvas, every one of them keeps its table and fails
+its first frame, the canvas refused.
+
 It also costs device code. The two- and three-camera blenders gain 21 kernels
 each, about 0.4 MB and 0.5 MB. The N-camera blender is compiled for two to eight
 cameras and six pixel pairs, which makes 147 new kernels, and its device image

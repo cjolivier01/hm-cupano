@@ -263,13 +263,15 @@ Laplacian's case.) Its status is still ok, and where no CUDA error was pending t
 leaves none behind for a later call to find; unless it was built quiet the stitcher prints one
 line saying that it goes without the table, since nothing else tells a frame that takes twice as
 long from one that does not. Each constructor asks the device for the table last, after its
-scratch buffers and remap maps, whose allocations it does not check: a device with room for
-everything but the table then refuses the table, which a stitcher can go without, and not a
-buffer it cannot. That holds for what a constructor allocates. A canvas the stitcher allocates
-itself, for a caller that hands `process()` none, is asked for when the frame comes, after the
-table: a device that had room for the table and has none left for that canvas fails the frame
-with an error, where it would have stitched without the table's four bytes a pixel. A frame
-takes the route when the stitcher has a table and the frame's own
+scratch buffers and remap maps, whose allocations it does not check, and after the levels of a
+pyramid, which it asks for at construction for this reason
+([building the pyramid from the camera frames](laplacian-throughput.md#building-the-pyramid-from-the-camera-frames)):
+a device with room for everything but the table then refuses the table, which a stitcher can go
+without, and not a buffer it cannot. That holds for what a constructor allocates. A canvas the
+stitcher allocates itself, for a caller that hands `process()` none, is asked for when the frame
+comes, after the table: a device that had room for the table and has none left for that canvas
+fails the frame with an error, where it would have stitched without the table's four bytes a
+pixel. A frame takes the route when the stitcher has a table and the frame's own
 pixel type has a pair. Building the table takes host memory for the length of the constructor: a
 float copy of the mask, four bytes per mask channel and pixel, which is released before the taps
 are worked out, and then five bytes per canvas pixel until the table is on the device.

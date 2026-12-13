@@ -273,7 +273,8 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
         return;
       }
     } else {
-      // Create the blending context for this N once; buffers are allocated lazily on first blend.
+      // Create the blending context for this N once. A pyramid's levels are asked for further
+      // down, ahead of the first blend that would otherwise allocate them.
       switch (n) {
         case 2:
           stitch_context_->laplacian_blend_context
@@ -417,8 +418,17 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
     }
   }
 
+  // A pyramid's levels are asked for here and not at the first frame, so that they come before
+  // the tap tables (allocate_levels_ahead()).
+  std::visit(
+      [](auto& context) {
+        if constexpr (!std::is_same_v<std::decay_t<decltype(context)>, std::monostate>)
+          allocate_levels_ahead(context, detailN::num_channels_v<T_compute>);
+      },
+      stitch_context_->laplacian_blend_context);
+
   // The lone-tap table is the last thing this constructor asks the device for, after the scratch
-  // buffers and the remap maps (upload_lone_taps()).
+  // buffers, the remap maps and a pyramid's levels (upload_lone_taps()).
   if (!lone_tap_mask.empty()) {
     stitch_context_->cudaBlendLoneTaps = upload_lone_taps(
         lone_tap_mask,
@@ -433,14 +443,15 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
   // The hard-seam tap table, where this stitcher has a hard-seam map to render from and the map
   // is the canvas's size (hard_seam_taps_would_fit()): camera i owns the pixels labelled i. It is
   // the last thing this constructor asks the device for, after the seam map, the scratch buffers
-  // of a blend that minimizes and the remap maps, whose allocations are not checked, and after
-  // that blend's mask and the device arrays, whose allocations are (upload_hard_seam_taps()).
-  // That is the constructor's order: a canvas process() allocates for a caller that hands it
-  // none, a Laplacian pyramid at its first blend and the blend context's table of level pointers
-  // at that blend (d_levelPtrs, cudaBlendN.h) are still asked for after the table. No stitcher
-  // gets this table and the blend's: that one is for a blend of the whole canvas, this one for a
-  // hard seam or under a blend that minimizes. In each of the three stitchers the blend's is
-  // asked for first all the same.
+  // of a blend that minimizes and the remap maps, whose allocations are not checked, after that
+  // blend's mask and the device arrays, whose allocations are (upload_hard_seam_taps()), and
+  // after the levels of its pyramid (allocate_levels_ahead()). That is the constructor's order:
+  // a canvas process() allocates for a caller that hands it none, and the table of level pointers
+  // the context of a one-level Laplacian allocates at its first blend (d_levelPtrs,
+  // cudaBlendN.h), are still asked for after the table. No stitcher gets this table and the
+  // blend's: that one is for a blend of the whole canvas, this one for a hard seam or under a
+  // blend that minimizes. In each of the three stitchers the blend's is asked for first all the
+  // same.
   if constexpr (kHardSeamTapsInto<T_pipeline>) {
     if (stitch_context_->cudaBlendHardSeam) {
       std::vector<unsigned char> camera_labels(n);

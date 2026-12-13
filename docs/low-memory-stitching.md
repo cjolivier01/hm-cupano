@@ -41,8 +41,12 @@ the upload completes. Borrowed matrices never free their pointers.
 
 All three panorama paths pass their processing stream when allocating managed
 output (and when wrapping borrowed output for download). Destroy owned managed
-outputs before destroying that stream. Blend pyramids and pointer tables allocate
-on their processing stream. Blend contexts record completion events and order
+outputs before destroying that stream. A blend context allocates its pyramid and
+pointer table on the stream of its first blend, unless it was asked for them
+before that (`allocateLevels()`): the stitchers ask at construction, on the
+default stream, so that the levels come before the tap tables, and then wait for
+that stream, so that a frame on any stream can use them. Blend contexts
+record completion events and order
 their async cleanup after the last call, so contexts can outlive caller streams.
 Successive calls on a context must use the same stream or establish an explicit
 GPU dependency before switching streams; a host mutex alone does not order work

@@ -685,6 +685,49 @@ inline void note_missing_tap_table(
 }
 
 /**
+ * @brief Asks the device, at construction, for the levels of a stitcher's Laplacian pyramid
+ *        (allocateLevels() of its blend context), which its first frame would otherwise ask for.
+ *
+ * The stitchers do this before they ask for a tap table. A table given at construction and a
+ * level refused at the first frame would stop a device that has room for the pyramid and not for
+ * both; refused the table instead, the same device stitches by the route that needs none. Nothing
+ * a frame computes changes, nor what a stitcher has allocated once it has blended a frame. A
+ * canvas process() allocates for a caller that hands it none is still asked for after the tables,
+ * on every call.
+ *
+ * The levels are asked for in the default stream's order and the frames use them on a stream of
+ * the caller's, so this then waits for the default stream. That is the dependency two calls on a
+ * blend context owe each other when they change streams (CudaStreamFence): a context frees its
+ * levels in the default stream's order, behind its last blend, and memory freed there can be
+ * handed out again at once.
+ *
+ * A refusal is not reported by the constructor, any more than a scratch buffer's is: the first
+ * frame asks again for whatever is missing and returns the error. The CUDA runtime's record of
+ * it is cleared as detail::upload_tap_table() clears its own, so that the first frame's remap
+ * does not report it. A blend of one level keeps no buffers, and neither does a backend that
+ * blends at full resolution.
+ *
+ * @param context  One of CudaBatchLaplacianBlendContext, ...3 and ...N.
+ * @param channels What the stitcher's blends are given.
+ */
+template <typename BlendContext>
+inline void allocate_levels_ahead(BlendContext& context, int channels) {
+#if GPU_BACKEND_CUDA || GPU_BACKEND_HIP
+  if (context.numLevels < 2)
+    return;
+  const bool clean = cudaPeekAtLastError() == cudaSuccess;
+  const cudaError_t asked = context.allocateLevels(channels);
+  // Whatever the default stream was still waiting for is over before a frame touches a level.
+  const cudaError_t ordered = cudaStreamSynchronize(nullptr);
+  if (asked != cudaSuccess && ordered == cudaSuccess && clean)
+    (void)cudaGetLastError();
+#else
+  (void)context;
+  (void)channels;
+#endif
+}
+
+/**
  * @brief Uploads the lone-tap table (kNoLoneTap, cudaTypes.h) of a soft-seam mask over cameras
  *        with these remap maps.
  *
@@ -700,10 +743,10 @@ inline void note_missing_tap_table(
  *         and where no CUDA error was pending before it, it leaves none for a later call to find
  *         (detail::upload_tap_table()); the stitchers say that they go without
  *         (note_missing_tap_table()). They ask for the table after the scratch buffers and remap
- *         maps they allocate at construction, whose results they do not check, so that a device
- *         with room for all but the table refuses the table and not a scratch buffer or a map. The
- *         host arrays the table is built in are allocated as any other, and a host out of memory
- *         throws.
+ *         maps they allocate at construction, whose results they do not check, and after the
+ *         levels of a pyramid (allocate_levels_ahead()), so that a device with room for all but
+ *         the table refuses the table and not a scratch buffer, a map or a level. The host arrays
+ *         the table is built in are allocated as any other, and a host out of memory throws.
  */
 template <typename LoneCameras>
 inline std::unique_ptr<CudaMat<int>> upload_lone_taps(
@@ -769,12 +812,14 @@ inline constexpr bool kHardSeamTapsInto = kHardSeamTaps<T_output, T_output> || k
  *         a later call to find (detail::upload_tap_table()); the stitchers ask for this table
  *         after everything else they allocate at construction, so that a device with room for
  *         all of that but the table refuses the table and not a scratch buffer or a map; and a
- *         host out of memory throws. The order covers the constructor only. On the frame route
- *         a canvas process() allocates for a caller that hands it none, a Laplacian pyramid
- *         allocated at the first blend and, in the N-camera stitcher, the blend context's table
- *         of level pointers at that blend are asked for after the table, and so is what the
- *         two-camera stitcher's pyramid dump allocates. The stitchers ask for no table over a
- *         seam map that is not their canvas's size (hard_seam_taps_would_fit()).
+ *         host out of memory throws. The levels of a minimized Laplacian's pyramid are part of
+ *         that: the stitchers ask for them at construction, before the table
+ *         (allocate_levels_ahead()). The order covers the constructor only. On the frame route
+ *         a canvas process() allocates for a caller that hands it none and, in the N-camera
+ *         stitcher, the table of level pointers the context of a one-level Laplacian allocates
+ *         at its first blend are asked for after the table, and so is what the two-camera
+ *         stitcher's pyramid dump allocates. The stitchers ask for no table over a seam map that
+ *         is not their canvas's size (hard_seam_taps_would_fit()).
  */
 inline std::unique_ptr<CudaMat<int>> upload_hard_seam_taps(
     const cv::Mat& labels,

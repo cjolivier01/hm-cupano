@@ -2,16 +2,23 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <climits>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <functional>
 #include <initializer_list>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <string>
+#include <thread>
+#include <tuple>
 #include <type_traits>
+#include <variant>
 #include <vector>
 
 #include "cupano/cuda/cudaRemap.h"
@@ -68,6 +75,12 @@ struct Pano2 : cuda::CudaStitchPano<P, C> {
   bool scratch_needs_clear() {
     return this->stitch_context_->scratch_needs_clear;
   }
+  // Of the blend context: the bytes of its pyramid's levels, whether they have been asked for,
+  // and whether it has blended a frame.
+  std::tuple<size_t, bool, bool> pyramid() const {
+    const auto& context = *this->stitch_context_->laplacian_blend_context;
+    return {context.allocation_size, context.allocatedChannels != 0, context.initialized};
+  }
   // A blend context belongs to one route, so a stitcher sent down the other needs another.
   void swap_blend_context(Pano2& other) {
     std::swap(this->stitch_context_->laplacian_blend_context, other.stitch_context_->laplacian_blend_context);
@@ -106,6 +119,12 @@ struct Pano3 : cuda::CudaStitchPano3<P, C> {
   }
   bool scratch_needs_clear() {
     return this->stitch_context_->scratch_needs_clear;
+  }
+  // Of the blend context: the bytes of its pyramid's levels, whether they have been asked for,
+  // and whether it has blended a frame.
+  std::tuple<size_t, bool, bool> pyramid() const {
+    const auto& context = *this->stitch_context_->laplacian_blend_context;
+    return {context.allocation_size, context.allocatedChannels != 0, context.initialized};
   }
   // A blend context belongs to one route, so a stitcher sent down the other needs another.
   void swap_blend_context(Pano3& other) {
@@ -150,6 +169,18 @@ struct PanoN : cuda::CudaStitchPanoN<P, C> {
   }
   bool scratch_needs_clear() {
     return this->stitch_context_->scratch_needs_clear;
+  }
+  // Of the blend context: the bytes of its pyramid's levels, whether they have been asked for,
+  // and whether it has blended a frame.
+  std::tuple<size_t, bool, bool> pyramid() const {
+    return std::visit(
+        [](const auto& context) -> std::tuple<size_t, bool, bool> {
+          if constexpr (std::is_same_v<std::decay_t<decltype(context)>, std::monostate>)
+            return {0, false, false};
+          else
+            return {context.allocation_size, context.allocatedChannels != 0, context.initialized};
+        },
+        this->stitch_context_->laplacian_blend_context);
   }
   // The N-camera blend context takes either route's calls.
   void swap_blend_context(PanoN&) {}
@@ -1355,6 +1386,202 @@ TEST(BlendRemappedTest, NoTableFromMapsThatAreNotAsUploaded) {
   // One level, and pyramids.
   EXPECT_GE(laplacians, 3);
 }
+
+// A pyramid's levels are asked for when the stitcher is built, as its tap tables are, and ahead
+// of them (allocate_levels_ahead()): left to the first frame, a level would be refused by a
+// device that had just given a table the stitcher could have gone without. So the levels are all
+// there before the first frame and no frame asks for more, on either route and under a blend
+// that minimizes. `run` is as for expect_the_same_bytes(), and `in_context` whether the frames
+// blend in the context at all: one level over the whole canvas is a single pass that does not.
+template <class Pano, class Run>
+void expect_the_pyramid_is_there_before_the_first_frame(
+    Pano& pano,
+    const std::vector<Camera>& cameras,
+    int levels,
+    bool in_context,
+    Run run) {
+  ASSERT_TRUE(pano.status().ok()) << pano.status().message();
+  size_t bytes;
+  bool asked, blended;
+  std::tie(bytes, asked, blended) = pano.pyramid();
+  EXPECT_FALSE(blended);
+  // One level is blended straight into the output: its context keeps nothing, and is asked for
+  // nothing until a frame blends in it.
+  EXPECT_EQ(levels > 1, asked);
+  EXPECT_EQ(levels > 1, bytes > 0);
+  for (int frame = 0; frame < 2; ++frame) {
+    Frames<typename Pano::Pipeline> inputs;
+    inputs.fill(cameras, frame);
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    auto result = run(pano, inputs.ptrs, nullptr, std::unique_ptr<CudaMat<typename Pano::Pipeline>>());
+    ASSERT_TRUE(result.ok()) << result.status().message();
+    ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+    EXPECT_EQ(pano.pyramid(), std::make_tuple(bytes, asked || in_context, in_context)) << "frame=" << frame;
+  }
+}
+
+#if GPU_BACKEND_CUDA || GPU_BACKEND_HIP
+TEST(BlendRemappedTest, APyramidsLevelsAreAskedForAtConstruction) {
+  using P = uchar4;
+  using C = float4;
+  // With its table, with the table taken away, and under a blend that minimizes, which has none.
+  enum class Route { kGathers, kRemapsFirst, kMinimizes };
+  constexpr const char* kRouteNames[] = {"", ", no table", ", minimized"};
+  for (int levels : {1, 2, 4})
+    for (bool compact : {false, true})
+      for (const Route route : {Route::kGathers, Route::kRemapsFirst, Route::kMinimizes}) {
+        SCOPED_TRACE(
+            ::testing::Message() << levels << " levels" << (compact ? ", compact" : ", standard")
+                                 << kRouteNames[static_cast<int>(route)]);
+        const BlendSettings blend(levels);
+        const bool minimize = route == Route::kMinimizes;
+        const bool in_context = levels > 1 || route != Route::kGathers;
+        const auto a_rig = [&](int n) { return minimize ? minimized_rig(n) : warped_rig(n); };
+        const auto prepare = [&](auto& pano) {
+          ASSERT_EQ(minimize, pano.minimizes_blend());
+          ASSERT_EQ(!minimize, pano.blend_taps() != nullptr);
+          if (route == Route::kRemapsFirst)
+            pano.blend_taps().reset();
+        };
+        {
+          SCOPED_TRACE("two cameras");
+          const Rig rig = a_rig(2);
+          Pano2<P, C> pano(kBatch, blend, two_camera_masks(rig.masks), true, minimize, 0, compact);
+          prepare(pano);
+          expect_the_pyramid_is_there_before_the_first_frame(pano, rig.cameras, levels, in_context, run_two);
+        }
+        for (bool fused : {false, true}) {
+          SCOPED_TRACE(fused ? "three cameras, fused remap" : "three cameras, reference remap");
+          const Rig rig = a_rig(3);
+          Pano3<P, C> pano(kBatch, blend, three_camera_masks(rig.masks), true, 0, minimize, compact);
+          prepare(pano);
+          expect_the_pyramid_is_there_before_the_first_frame(pano, rig.cameras, levels, in_context, run_three(fused));
+        }
+        {
+          SCOPED_TRACE("four cameras");
+          const Rig rig = a_rig(4);
+          PanoN<P, C> pano(kBatch, blend, rig.masks, minimize, true, 0, compact);
+          prepare(pano);
+          expect_the_pyramid_is_there_before_the_first_frame(pano, rig.cameras, levels, in_context, run_n);
+        }
+      }
+}
+#endif
+
+// A level the device refuses while a stitcher is built is left to the first frame, which asks
+// again and returns the error. Like a refused table, the refusal must not stay behind as this
+// thread's last CUDA error, where the first frame's remap would find it and report it as its
+// own, and an error that was already pending is not the constructor's to clear. Level 1 of an
+// image 2^20 pixels square is four tebibytes.
+#if GPU_BACKEND_CUDA || GPU_BACKEND_HIP
+TEST(BlendRemappedTest, ARefusedLevelIsLeftToTheFirstFrame) {
+  constexpr int kSide = 1 << 20, kChannels = 4;
+  float* d_small = nullptr;
+  ASSERT_EQ(cudaSuccess, cudaMalloc(&d_small, 64 * sizeof(float)));
+  const auto check = [&](auto& context, auto& pending, const auto& blend) {
+    (void)cudaGetLastError();
+    allocate_levels_ahead(context, kChannels);
+    EXPECT_EQ(context.allocation_size, 0u);
+    EXPECT_FALSE(context.initialized);
+    EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+    // The first frame asks again and returns what the device says to that. Nothing is launched
+    // before the levels are there, so the images can be any size.
+    const cudaError_t refusal = context.allocateLevels(kChannels);
+    EXPECT_NE(refusal, cudaSuccess);
+    EXPECT_NE(refusal, cudaErrorInvalidValue);
+    // The blend reports the refusal on stderr. That is kept out of this test's log, where "out of
+    // memory" reads as a device that was full.
+    testing::internal::CaptureStderr();
+    const cudaError_t returned = blend(context);
+    testing::internal::GetCapturedStderr();
+    EXPECT_EQ(returned, refusal);
+    EXPECT_EQ(context.allocation_size, 0u);
+    EXPECT_FALSE(context.initialized);
+    (void)cudaGetLastError();
+
+    void* refused = nullptr;
+    EXPECT_NE(cudaMalloc(&refused, size_t{1} << 42), cudaSuccess);
+    allocate_levels_ahead(pending, kChannels);
+    EXPECT_NE(cudaGetLastError(), cudaSuccess);
+  };
+  {
+    SCOPED_TRACE("two images");
+    CudaBatchLaplacianBlendContext<float> context(kSide, kSide, 2, 1), pending(kSide, kSide, 2, 1);
+    check(context, pending, [&](auto& c) {
+      return cudaBatchedLaplacianBlendWithContext<float, float>(d_small, d_small, d_small, d_small, c, kChannels, 0);
+    });
+  }
+  {
+    SCOPED_TRACE("three images");
+    CudaBatchLaplacianBlendContext3<float> context(kSide, kSide, 2, 1), pending(kSide, kSide, 2, 1);
+    check(context, pending, [&](auto& c) {
+      return cudaBatchedLaplacianBlendWithContext3<float, float>(
+          d_small, d_small, d_small, d_small, d_small, c, kChannels, 0);
+    });
+  }
+  {
+    SCOPED_TRACE("N images");
+    CudaBatchLaplacianBlendContextN<float, 2> context(kSide, kSide, 2, 1), pending(kSide, kSide, 2, 1);
+    const std::vector<const float*> images = {d_small, d_small};
+    check(context, pending, [&](auto& c) {
+      return cudaBatchedLaplacianBlendWithContextN<float, float, 2, 4>(images, d_small, d_small, c, 0);
+    });
+  }
+  EXPECT_EQ(cudaSuccess, cudaFree(d_small));
+}
+#endif
+
+// The levels are asked for in the default stream's order, and a frame uses them on a stream of
+// its own. A blend context frees its levels in the default stream's order, behind its last
+// blend, and memory freed there can be handed out again at once. So the request is followed by a
+// wait for the default stream: what that stream was waiting for is over before the constructor
+// returns, and a frame on any stream may touch the levels. Here it waits for a stream that is
+// held up until another thread lets it go.
+#if GPU_BACKEND_CUDA
+struct Gate {
+  std::mutex mutex;
+  std::condition_variable opened;
+  bool open = false;
+};
+
+void CUDART_CB wait_at_the_gate(void* data) {
+  Gate& gate = *static_cast<Gate*>(data);
+  std::unique_lock<std::mutex> lock(gate.mutex);
+  gate.opened.wait(lock, [&] { return gate.open; });
+}
+
+TEST(BlendRemappedTest, LevelsAskedForAheadWaitForTheDefaultStream) {
+  cudaStream_t held = nullptr;
+  cudaEvent_t passed = nullptr;
+  ASSERT_EQ(cudaSuccess, cudaStreamCreateWithFlags(&held, cudaStreamNonBlocking));
+  ASSERT_EQ(cudaSuccess, cudaEventCreateWithFlags(&passed, cudaEventDisableTiming));
+  Gate gate;
+  ASSERT_EQ(cudaSuccess, cudaLaunchHostFunc(held, wait_at_the_gate, &gate));
+  ASSERT_EQ(cudaSuccess, cudaEventRecord(passed, held));
+  // As a context's cleanup makes the default stream wait for the context's last blend.
+  ASSERT_EQ(cudaSuccess, cudaStreamWaitEvent(nullptr, passed, 0));
+  std::atomic<bool> let_go{false};
+  std::thread opener([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    let_go = true;
+    {
+      std::lock_guard<std::mutex> lock(gate.mutex);
+      gate.open = true;
+    }
+    gate.opened.notify_all();
+  });
+  {
+    CudaBatchLaplacianBlendContext<float> context(64, 48, 3, 1);
+    allocate_levels_ahead(context, 4);
+    EXPECT_TRUE(let_go.load()) << "the levels were handed back while the default stream was still waiting";
+    EXPECT_GT(context.allocation_size, 0u);
+    opener.join();
+  }
+  EXPECT_EQ(cudaSuccess, cudaStreamSynchronize(held));
+  EXPECT_EQ(cudaSuccess, cudaEventDestroy(passed));
+  EXPECT_EQ(cudaSuccess, cudaStreamDestroy(held));
+}
+#endif
 
 // A table with no tap in it blends the same bytes, only slower, so nothing above tells a
 // stitcher that built one from a stitcher that built the right one. The tap camera `i` of a rig
