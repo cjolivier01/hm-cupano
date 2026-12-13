@@ -128,47 +128,73 @@ kernels per camera count do the reading:
   camera through its maps and goes by the mask, which is what the flat kernel
   computes from the buffers.
 
-Every level above 0 is built and blended by the kernels that were there before,
-from the same level 1, so the panorama is the same bytes.
+Level 1 comes out of the new downsample as the bytes the flat one makes of the
+remapped buffers. Every level above 1 is built, and every level above 0 blended,
+by the kernels that were there before, so the panorama is the same bytes.
 
 What this costs: each frame pixel is read twice a frame, once by the downsample
 and once by the level-0 kernel, and each map entry once. Before, the remap read
 the map entry and the frame pixel once and wrote the remapped pixel, and the
 pyramid read that back twice in the compute type, 6 to 16 bytes a pixel. The
 lone-tap table is four bytes per canvas pixel and is now built for a Laplacian
-of more than one level too. The remap buffers are still allocated: the first one
-stages the result for a canvas the blend cannot write and is where a compact
-workspace blends level 0, and a minimized blend and the pyramid dump remap into
-all of them.
+of more than one level too.
+
+The remap buffers are still allocated. What they are for is the stitcher that is
+refused its table, which remaps into all of them. A stitcher that has its table
+uses one buffer: the first camera's stages the result for a canvas the blend
+cannot write and is where a compact workspace blends level 0, and a standard
+N-camera workspace stages in `cudaBlendOut`, which no remap writes. The
+two-camera pyramid dump that takes frames remaps into both of its buffers, in a
+standard workspace only. Nothing else reaches the rest once the table is up:
+not the second and third buffers of three cameras, not any `cudaFull[i]` of a
+standard N workspace or any but the first of a compact one, not the second
+buffer of a compact two-camera workspace. They could be freed when the table
+upload has succeeded, since the table is asked for last. That is not done here.
+
+Building the table takes host memory for a moment at construction, which a
+pyramid's stitcher did not need before: a float copy of the mask next to a byte
+map, 5 bytes a canvas pixel with two cameras, 13 with three and 4N+1 with N, and
+then the map and the taps, 5 bytes. The N-camera constructor holds its own mask
+through that, so it peaks at 8N+1 bytes a pixel at float compute: 33 with four
+cameras, about 0.5 GB over an 8000x2000 canvas. On a Jetson that comes out of
+the memory the device shares with the host, after the levels have been given,
+and the order described below does not cover it: a host that cannot give it
+throws, where a device that refuses the table is handled.
 
 The table is asked for at construction, and a blend context used to allocate its
 pyramid at the first frame. Left that way, a device with room for the pyramid
 and not for the table as well would be given the table and then refused a level
-at its first frame, where it used to stitch. So a stitcher with a Laplacian of
-more than one level now asks for the levels at construction, before either tap
-table: `allocate_levels_ahead()` (`cudaMat.h`) calls the context's
-`allocateLevels()`. That is also what the first blend calls, and it leaves alone
-a buffer that is already there, so the buffers and their total are what they
-were and the first frame allocates nothing. The request is made in the default
-stream's order, and the constructor then waits for that stream, which is the
-dependency a first frame on another stream needs. Such a device is refused the
-table, says so and remaps first, as it does under alpha. A level refused at
-construction is not reported there, any more than a scratch buffer is: the
-first frame asks again for whatever is missing and returns the error. This
-covers a minimized Laplacian too, whose hard-seam table is asked for at
-construction in the same way.
+at its first frame, where it used to stitch. So a stitcher with a Laplacian now
+asks for the levels at construction, before either tap table:
+`allocate_levels_ahead()` (`cudaMat.h`) calls the context's `allocateLevels()`.
+That is also what the first blend calls, and it leaves alone a buffer that is
+already there, so the buffers and their total are what they were and the first
+frame allocates nothing. One level has no level buffers; the N-camera context
+keeps a table of level pointers at any depth, and that is asked for ahead as
+well. The request is made in the default stream's order, and the constructor
+then waits for that stream, which is the dependency a first frame on another
+stream needs. Such a device is refused the table, says so and remaps first, as
+it does under alpha. A level refused at construction is not reported there, any
+more than a scratch buffer is: the first frame asks again for whatever is
+missing and returns the error. A two- or three-camera stitcher then returns that
+error for every later frame, as it does after any frame that failed; the
+N-camera stitcher asks again on each frame. The order covers a minimized
+Laplacian too, whose hard-seam table is asked for at construction in the same
+way. The pyramid is now held from construction and not from the first frame, so
+a program that builds a second stitcher before it drops the first holds two
+pyramids at that moment, where it held one until the new stitcher's first frame.
 
 The order ends with the constructor. A canvas that `process()` allocates, on
 every call, for a caller that hands it none and cannot be lent the workspace's
-is still asked for after the table. A device that had room for the table and
-has none left for that canvas fails the frame with an error, where it stitched
-before a pyramid had a table. Measured on the 4090 with the device capped at
-everything a stitcher asks for through its first frame less half a table, for
-pyramids of three and eleven levels over the whole canvas, with two cameras,
-three on either route, and N of two and four. Handed a canvas, or lent the
-workspace's, every one of them loses its table, says so and stitches the same
-bytes. Left to allocate its canvas, every one of them keeps its table and fails
-its first frame, the canvas refused.
+is still asked for after the table. A device that had room for the table and has
+none left for that canvas fails the frame with an error, where it stitched
+before a pyramid had a table. Measured on the 4090, a discrete GPU with memory
+of its own, capped at everything a stitcher asks for through its first frame
+less half a table, for pyramids of three and eleven levels over the whole
+canvas, with two cameras, three on either route, and N of two and four. Handed a
+canvas, or lent the workspace's, every one of them loses its table, says so and
+stitches the same bytes. Left to allocate its canvas, every one of them keeps
+its table and fails its first frame, the canvas refused.
 
 It also costs device code. The two- and three-camera blenders gain 21 kernels
 each, about 0.4 MB and 0.5 MB. The N-camera blender is compiled for two to eight
@@ -216,9 +242,19 @@ frames returns an error that says so.
 `CudaBlendRemappedTest` in `cudaBlend_test` compares each entry point with
 `batched_remap_kernel_ex_offset()` followed by the flat blend, byte for byte: 1,
 2, 3 and 6 levels, both workspaces, with and without extents, a batch of two,
-maps with holes and out-of-frame entries at both outside alphas, every compiled
-pixel pair and two to eight cameras. It repeats each with a table of no taps and
+maps with holes and out-of-frame entries, every compiled pixel pair and two to
+eight cameras. Two and three cameras run at both outside alphas, and each
+N-camera count at one of the two. It repeats each with a table of no taps and
 with taps that name a camera the blend does not have, which must change nothing,
-and with taps moved by a pixel, which must. `blendRemapped_test` and the three
-stitcher tests run every output route on a stitcher that gathers and on one
-whose table was taken away and require the same bytes.
+and with taps moved by a pixel, which must. The pyramids of two and three
+cameras run over frames whose alphas are 0 or 255, and for three cameras the -1
+a floating-point frame draws, because their level-0 kernels print a line for
+every other alpha they blend; a two-camera check of its own puts an alpha below
+zero under a tap of each camera. `blendRemapped_test` and the three stitcher
+tests run every output route on a stitcher that gathers and on one whose table
+was taken away and require the same bytes. `blendRemapped_test` also watches
+the device requests a constructor makes, through `cudaMalloc()` and
+`cudaMallocAsync()` of its own that hand each call on to the runtime: every
+level has to be asked for before the table, a stitcher built on a device half a
+table short has to come up without its table and with its whole pyramid, and
+one refused a level has to fail its first frame and no sooner.

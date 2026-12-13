@@ -203,8 +203,9 @@ struct CudaBatchLaplacianBlendContext {
   ///
   /// A caller that knows an image is zero outside a rectangle - every channel, alpha included, on
   /// every call - can say so here before the first blend, and the Gaussian pyramid is then built
-  /// only inside it. Past the rectangle a level would average zeros to zero; the level buffers
-  /// start out zeroed and nothing else writes them, so the result is the same without the work.
+  /// only inside it. Past the rectangle a level would average zeros to zero; the first blend
+  /// clears the level buffers once and nothing else writes them, so the result is the same
+  /// without the work.
   /// Defaults to the whole image. Latched by the first blend, like the level-0 pointers; an
   /// entry made larger after that fails the blend with cudaErrorInvalidValue, and one made
   /// smaller changes nothing. With reuseInputs set, image 1 is built whole all the same: the
@@ -593,8 +594,8 @@ cudaError_t cudaBatchedAlphaBlendRemappedToCanvas(
  * camera's remap grid, followed by cudaBatchedLaplacianBlendWithContext() would give - the same
  * bits - without the remap passes. Level 1 of each Gaussian pyramid is averaged straight from the
  * camera's frames, through its maps, and the kernel that produces level 0 takes its
- * full-resolution pixel from the frame the lone-tap table names. Every level above 0 is built
- * and blended as before.
+ * full-resolution pixel from the frame the lone-tap table names. Every level above 1 is built,
+ * and every level above 0 blended, as before.
  *
  * A context serves either this or the flat entry points, not both: the first call latches which,
  * and the other kind then returns cudaErrorInvalidValue. cudaMaterializeLaplacianPyramids() refuses

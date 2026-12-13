@@ -213,9 +213,9 @@ struct CudaBatchLaplacianBlendContext3 {
   ///
   /// A caller that knows an image is zero outside a rectangle - every channel, alpha included, on
   /// every call - can say so here before the first blend, and the Gaussian pyramid is then built
-  /// only inside it. Past the rectangle a level would average zeros to zero; the level buffers
-  /// start out zeroed and the reference blender writes them nowhere else, so the result is the
-  /// same without the work. Defaults to the whole image. Latched by the first
+  /// only inside it. Past the rectangle a level would average zeros to zero; the first blend
+  /// clears the level buffers once and the reference blender writes them nowhere else, so the
+  /// result is the same without the work. Defaults to the whole image. Latched by the first
   /// cudaBatchedLaplacianBlendWithContext3(); an entry made larger after that fails the blend
   /// with cudaErrorInvalidValue, and one made smaller changes nothing. With reuseInputs set,
   /// image 1 is built whole all the same: the blend runs in place over its levels, so they do

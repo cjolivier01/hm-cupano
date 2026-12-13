@@ -1836,9 +1836,9 @@ cudaError_t cudaBatchedLaplacianBlend(
 // cudaBatchedLaplacianBlendRemapped() and ...ToCanvas(), with GATHER_CHANNELS the channel count
 // of their compute type. Those have no level-0 buffer: the downsample that builds level 1 and
 // the kernel that produces level 0 gather their pixels through the maps, the latter by way of
-// `d_loneTaps` where the table has a tap. Every level above 0 is built and blended as before. A
-// compact workspace still blends level 0 into a full-resolution buffer before it reconstructs,
-// and `d_scratch` is that buffer; nothing else reads either argument.
+// `d_loneTaps` where the table has a tap. Every level above 1 is built, and every level above 0
+// blended, as before. A compact workspace still blends level 0 into a full-resolution buffer
+// before it reconstructs, and `d_scratch` is that buffer; nothing else reads either argument.
 template <typename T, typename F_T, typename OUT, typename IN = const T*, int GATHER_CHANNELS = 0>
 static cudaError_t laplacian_blend_with_context(
     const typename NotDeduced<IN>::type& image1,

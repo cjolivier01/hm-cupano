@@ -90,6 +90,9 @@ struct LevelExtents {
 // The images are done one after the other rather than tap by tap. That is the same arithmetic in
 // the same order for each of them, and it keeps one image's accumulators live at a time instead
 // of all N_IMAGES sets: tap by tap this kernel took 64 registers at eight four-channel images.
+//
+// FusedBatchedDownsampleRemappedKernelN below is this body again with another load. The two have
+// to change together; cudaBlend_test.cpp holds them to the same bytes.
 template <typename T, typename F_T, int N_IMAGES, int CHANNELS>
 __global__ void FusedBatchedDownsampleKernelN(
     const T* const* inputs,
@@ -168,7 +171,8 @@ __global__ void FusedBatchedDownsampleKernelN(
 // the frames and the full-resolution remapped images are never stored. remapped_pixel() returns
 // what the remap would have left in the buffer the other kernel reads, so the averages are the
 // same bits. The cameras arrive by value and are indexed by the counter of the unrolled loop only;
-// see BatchedBlendKernelN.
+// see BatchedBlendKernelN. Apart from the load the body is a copy of that kernel's, line for line,
+// and has to change with it.
 template <typename T, typename F_T, int N_IMAGES, int CHANNELS, typename T_in>
 __global__ void FusedBatchedDownsampleRemappedKernelN(
     const RemapSources<T_in, N_IMAGES> images,
@@ -1790,9 +1794,9 @@ cudaError_t cudaBatchedLaplacianBlendN(
 // read, for cudaBatchedLaplacianBlendRemappedN() and ...ToCanvasN(). Those have no level-0
 // buffer: the downsample that builds level 1 and the kernel that produces level 0 gather their
 // pixels through the maps, the latter by way of `d_loneTaps` where the table has a tap. Every
-// level above 0 is built and blended as before. A compact workspace still blends level 0 into a
-// full-resolution buffer before it reconstructs, and `d_scratch` is that buffer; nothing else
-// reads either argument.
+// level above 1 is built, and every level above 0 blended, as before. A compact workspace still
+// blends level 0 into a full-resolution buffer before it reconstructs, and `d_scratch` is that
+// buffer; nothing else reads either argument.
 // -----------------------------------------------------------------------------
 template <typename T_in, int N_IMAGES>
 static bool remap_sources_are_valid(const RemapSources<T_in, N_IMAGES>& images) {

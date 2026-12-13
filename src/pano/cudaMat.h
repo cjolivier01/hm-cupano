@@ -578,11 +578,12 @@ inline constexpr bool kBlendConvertsTo =
 #endif
 
 /**
- * @brief Whether an alpha blend can read `T_input` cameras through their remap maps, and so do
- *        without remapping them into `T_workspace` buffers first: the `...Remapped` alpha entry
- *        points.
+ * @brief Whether a soft blend can read `T_input` cameras through their remap maps, and so do
+ *        without remapping them into `T_workspace` buffers first: the `...Remapped` entry points
+ *        of the alpha blend and of the Laplacian (`cudaBatchedAlphaBlendRemapped{,3,N}`,
+ *        `cudaBatchedLaplacianBlendRemapped{,3,N}` and their `...ToCanvas` forms).
  *
- * Those are compiled from the CUDA sources for the pairs in CUPANO_REMAPPED_ALPHA_PAIRS
+ * Both families are compiled from the CUDA sources for the pairs in CUPANO_REMAPPED_ALPHA_PAIRS
  * (cudaUtils.cuh), which this has to match. Any other pair, and any other backend, remaps into
  * the workspace and blends that.
  */

@@ -93,11 +93,11 @@ that hands it none (a hard seam and a minimized blend never borrow one from the 
 two-camera stitcher's `dump_soft_blend_pyramid()`, a diagnostic and not a frame, allocates after the
 constructor as well. A device that has room for the table and then not for that canvas has given the
 table its four bytes a pixel and fails the frame with an error, where the same stitcher without a
-table would have stitched. Measured with the device capped at everything a stitcher asks for through
-its first frame less half a table, for a hard seam and a minimized three-level blend, with two
-cameras, three on either route, and N of two and four. Handed a canvas, every one of them loses its
-table and nothing else. Handed none, every one of them keeps its table and fails its first frame,
-the canvas refused.
+table would have stitched. Measured on the 4090, a discrete GPU, capped at everything a stitcher
+asks for through its first frame less half a table, for a hard seam and a minimized three-level
+blend, with two cameras, three on either route, and N of two and four. Handed a canvas, every one of
+them loses its table and nothing else. Handed none, every one of them keeps its table and fails its
+first frame, the canvas refused.
 
 The table costs four bytes a canvas pixel on the device, in a stitcher built with a hard seam or
 with a minimized blend that engages, in a compact workspace as in a standard one. A blend asked to
