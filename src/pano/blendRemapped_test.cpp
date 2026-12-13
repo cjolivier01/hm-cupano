@@ -68,6 +68,10 @@ struct Pano2 : cuda::CudaStitchPano<P, C> {
   bool scratch_needs_clear() {
     return this->stitch_context_->scratch_needs_clear;
   }
+  // A blend context belongs to one route, so a stitcher sent down the other needs another.
+  void swap_blend_context(Pano2& other) {
+    std::swap(this->stitch_context_->laplacian_blend_context, other.stitch_context_->laplacian_blend_context);
+  }
 };
 template <typename P, typename C>
 struct Pano3 : cuda::CudaStitchPano3<P, C> {
@@ -102,6 +106,10 @@ struct Pano3 : cuda::CudaStitchPano3<P, C> {
   }
   bool scratch_needs_clear() {
     return this->stitch_context_->scratch_needs_clear;
+  }
+  // A blend context belongs to one route, so a stitcher sent down the other needs another.
+  void swap_blend_context(Pano3& other) {
+    std::swap(this->stitch_context_->laplacian_blend_context, other.stitch_context_->laplacian_blend_context);
   }
 };
 template <typename P, typename C>
@@ -143,6 +151,8 @@ struct PanoN : cuda::CudaStitchPanoN<P, C> {
   bool scratch_needs_clear() {
     return this->stitch_context_->scratch_needs_clear;
   }
+  // The N-camera blend context takes either route's calls.
+  void swap_blend_context(PanoN&) {}
 };
 
 // A camera of a rig: its frame, its remap grid, and where the grid sits on the canvas.
@@ -819,28 +829,33 @@ TEST(BlendRemappedTest, TheStitchersReadTheirTables) {
 //
 // No stitcher goes from one route to the other by itself. The pyramid dump sends one down the
 // route that remaps for a frame, and this does what the dump does, by hand: the table is set
-// aside. So the frames are one that remaps into a canvas the blend writes directly, which leaves
-// the scratch clean, one that reads the cameras through their maps into a canvas it cannot
-// write, and one that remaps again. A second stitcher remaps all three.
+// aside, and the blend context with it, because a context belongs to one route. So the frames
+// are one that remaps into a canvas the blend writes directly, which leaves the scratch clean,
+// one that reads the cameras through their maps into a canvas it cannot write, and one that
+// remaps again. A second stitcher remaps all three.
 template <typename T_input, class Pano, class Run>
 void expect_a_staged_blend_is_cleared_away(
     Pano& switched,
     Pano& remap_first,
+    Pano& spare,
     const std::vector<Camera>& cameras,
     Run run) {
-  for (Pano* pano : {&switched, &remap_first})
+  for (Pano* pano : {&switched, &remap_first, &spare})
     ASSERT_TRUE(pano->status().ok()) << pano->status().message();
   ASSERT_TRUE(switched.blend_taps() != nullptr);
   ASSERT_TRUE(remap_first.blend_taps() != nullptr);
   remap_first.blend_taps().reset();
-  // The table while the stitcher remaps.
+  // The table while the stitcher remaps. The spare stitcher holds the context of the route the
+  // stitcher is not on, and blends nothing.
   Taps table = std::move(switched.blend_taps());
   for (int frame = 0; frame < 3; ++frame) {
     Frames<T_input> inputs;
     inputs.fill(cameras, frame);
     ASSERT_FALSE(::testing::Test::HasFatalFailure());
-    if (frame > 0)
+    if (frame > 0) {
       std::swap(table, switched.blend_taps());
+      switched.swap_blend_context(spare);
+    }
     const bool staged = frame == 1;
     ASSERT_EQ(staged, switched.blend_taps() != nullptr);
     auto new_result = run(switched, inputs.ptrs, nullptr, staged ? larger_canvas(switched) : dirty_canvas(switched));
@@ -860,7 +875,7 @@ void expect_a_staged_blend_is_cleared_away(
 
 template <typename P, typename C, typename T_input>
 void check_staged_blends_are_cleared_away() {
-  for (const auto& [name, blend] : single_pass_blends())
+  for (const auto& [name, blend] : soft_blends())
     for (bool compact : {false, true}) {
       SCOPED_TRACE(::testing::Message() << name << (compact ? ", compact" : ", standard"));
       {
@@ -868,23 +883,26 @@ void check_staged_blends_are_cleared_away() {
         const Rig rig = warped_rig(2);
         const ControlMasks m = two_camera_masks(rig.masks);
         Pano2<P, C> a(kBatch, blend, m, true, /*minimize_blend=*/false, 0, compact),
-            b(kBatch, blend, m, true, /*minimize_blend=*/false, 0, compact);
-        expect_a_staged_blend_is_cleared_away<T_input>(a, b, rig.cameras, run_two);
+            b(kBatch, blend, m, true, /*minimize_blend=*/false, 0, compact),
+            c(kBatch, blend, m, true, /*minimize_blend=*/false, 0, compact);
+        expect_a_staged_blend_is_cleared_away<T_input>(a, b, c, rig.cameras, run_two);
       }
       for (bool fused : {false, true}) {
         SCOPED_TRACE(fused ? "three cameras, fused remap" : "three cameras, reference remap");
         const Rig rig = warped_rig(3);
         const ControlMasks3 m = three_camera_masks(rig.masks);
         Pano3<P, C> a(kBatch, blend, m, true, 0, /*minimize_blend=*/false, compact),
-            b(kBatch, blend, m, true, 0, /*minimize_blend=*/false, compact);
-        expect_a_staged_blend_is_cleared_away<T_input>(a, b, rig.cameras, run_three(fused));
+            b(kBatch, blend, m, true, 0, /*minimize_blend=*/false, compact),
+            c(kBatch, blend, m, true, 0, /*minimize_blend=*/false, compact);
+        expect_a_staged_blend_is_cleared_away<T_input>(a, b, c, rig.cameras, run_three(fused));
       }
       {
         SCOPED_TRACE("four cameras");
         const Rig rig = warped_rig(4);
         PanoN<P, C> a(kBatch, blend, rig.masks, /*minimize_blend=*/false, true, 0, compact),
-            b(kBatch, blend, rig.masks, /*minimize_blend=*/false, true, 0, compact);
-        expect_a_staged_blend_is_cleared_away<T_input>(a, b, rig.cameras, run_n);
+            b(kBatch, blend, rig.masks, /*minimize_blend=*/false, true, 0, compact),
+            c(kBatch, blend, rig.masks, /*minimize_blend=*/false, true, 0, compact);
+        expect_a_staged_blend_is_cleared_away<T_input>(a, b, c, rig.cameras, run_n);
       }
     }
 }
