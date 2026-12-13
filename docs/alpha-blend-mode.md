@@ -219,13 +219,39 @@ pixel on the device.
 The stitchers take this route when the blend covers the whole canvas and the pixel types are a
 pair the entry points are compiled for (`kAlphaBlendRemaps`, `cudaMat.h`): `uchar4` input over
 `float3`, `float4` or `half3`; `float4` over `float4`; `half4` over `half4`; packed `Rgb10A2`
-over `half4`. Those come from the CUDA sources, which the HIP build shares. Other pairs, the
-Vulkan backend and a minimized blend remap first. In the three-camera stitcher the route stands
-in for either remap and gives a map entry outside the frame the alpha that remap would have:
-opaque for the reference remap, transparent for the fused one.
+over `half4`. The three-camera stitcher has five of the six: it does not link for `uchar4` over
+`float3`. Those come from the CUDA sources, which the HIP build shares, though the route has not
+been built or run there. Other pairs, the Vulkan backend and a minimized blend remap first. A blend that was asked to minimize and found
+no region to minimize covers the whole canvas and takes the route like any other, in all three
+stitchers. In the three-camera stitcher the route stands in for either remap and gives a map
+entry outside the frame the alpha that remap would have: opaque for the reference remap,
+transparent for the fused one.
+
+A stitcher builds the table only where a frame could use it: the blend is a single pass
+(`BlendSettings::is_single_pass()`), it is not minimized, and the pipeline's pixel type - or
+packed `Rgb10A2`, where the pipeline is `half4` - is the input of one of those pairs
+(`kStitcherAlphaBlendRemaps`). A `uchar3` pipeline, a `<half4, float4>` stitcher and every
+stitcher of the Vulkan build have no such pair, build no table and pay nothing for it. Nor is
+there a table for maps that are not as the uploader takes them - `CV_16U`, a camera's two the same
+size, rows in one run of memory - or when the table cannot be allocated; nothing is reported, and
+that stitcher remaps first. A frame takes the route when the stitcher has a table and the frame's
+own pixel type has a pair.
+
+The result goes where the canvas can take it. A `uchar4` canvas over floating-point compute
+that is the size of the panorama is written by the kernel, each pixel converted as it is stored
+(`cudaBatchedAlphaBlendRemappedToCanvas{,3,N}`), padded rows or not. A canvas of the compute
+type with unpadded rows is written directly too, and that includes one borrowed from the
+workspace. For any other canvas the result is staged in the first scratch buffer - `cudaFull1`
+with two cameras, `cudaFull0` with three, `cudaBlendOut` with N - and copied. A frame that
+staged or borrowed has written a buffer the remaps fill, and sets `blend_wrote_scratch` so that
+a frame that remaps afterwards clears that buffer first; no other frame on this route writes
+the workspace at all. With N cameras `cudaBlendOut` is a remap buffer only in a compact
+workspace, so only there is the flag set.
 
 A Laplacian of one level has no pyramid either. It is `BatchedBlendKernel{,3,N}` over the hard
 mask, so it takes the same route, and with no seam band every pixel its camera maps has a tap.
+It keeps no remapped frame, so its pyramid dump has to be given the frames; see
+[low-memory stitching](low-memory-stitching.md).
 
 ## Tests
 
@@ -245,11 +271,36 @@ mask, so it takes the same route, and with no seam band every pixel its camera m
   minimized and full-canvas blends agree, and compact and reference workspaces agree.
 - `//src/pano:blendRemapped_test` builds each stitcher twice and takes the lone-tap table away
   from one, which sends it down the remap-first route. The two must return the same bytes over
-  three frames, for 2, 3 and N cameras (N of 2, 3, 5 and 8), both three-camera remap routes,
-  both workspaces, alpha and a one-level Laplacian, and every pixel pair above. The maps are
-  nothing like the identity, with unmapped entries and entries outside the frame, and the frames
-  have padded rows and transparent pixels.
+  three frames, for 2, 3 and N cameras (N from 2 to 8), both three-camera remap routes and a
+  stitcher that alternates them, both workspaces, alpha and a one-level Laplacian, and every
+  pixel pair above that the stitcher links for. The maps are nothing like the identity, with
+  unmapped entries and entries outside the frame; the frames have padded rows, transparent
+  pixels and, where they are floating point, negative zeros that lone taps land on. The
+  stitcher that kept its table must not have remapped a frame and the other must have, and a
+  pair that leaves `kAlphaBlendRemaps` stops the test from building. The comparison also runs
+  on a panorama scaled by `max_output_width` and on a rig that was asked to minimize and could
+  not.
+
+  Further cases swap the table for one that sends every pixel to one frame pixel, which must
+  change the image; check each stitcher's table against the map entries it should hold; send a
+  frame to each kind of canvas after each kind, the workspace of the stitcher with a table
+  poisoned beforehand, so that nothing but a staged or borrowed result may land in it and the
+  stitcher that remaps first has to get the same bytes whatever the frame before left; follow
+  a staged result with a frame that remaps; and check which stitchers have a table at all: none
+  where the blend minimizes, where the pixel types have no pair, or where the maps are not as
+  uploaded.
 - `CudaBlendRemappedTest` in `cudaBlend_test` does the same below the stitchers, against
-  `batched_remap_kernel_ex_offset()` followed by the flat blend, and then with a table of no
-  taps, a table whose taps name a camera the blend does not have, and a table whose taps point
-  somewhere else. The first two must not change a byte and the third must.
+  `batched_remap_kernel_ex_offset()` followed by the flat blend, for two, three and N cameras
+  (N from 2 to 8), and then with a table of no taps, a table whose taps name a camera the blend
+  does not have, and a table whose taps point somewhere else. The first two must not change a
+  byte and the third must. The masks mix weights whose products a float holds exactly with
+  weights whose products it does not, and the floating-point frames have negative zeros under
+  lone taps. It also checks what the entry points refuse, the lone-camera maps against the
+  kernels' own tests on the weights, and the limits of the table: the 14-bit coordinates, the
+  eight cameras, the grid edges and the unmapped marker.
+- `CudaPanoDumpTest` in `cudaPano_test` compares the pyramid dump that takes frames, file for
+  file, with the dump of a stitcher that remaps first, at one and three levels and a batch of
+  two, and checks what it leaves: the stitcher's table and context where they were after a dump
+  that worked and after one that could not write, the frames that follow unchanged, a borrowed
+  output overwritten, the dump without frames refused until another frame is remapped, and both
+  forms refused in a compact workspace.
