@@ -88,6 +88,10 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
   seam_index_padded = seam_index_padded.clone();
   cv::Mat seam_index_for_roi = seam_index_padded;
 
+  // The mask a lone-tap table is to be built from, where this stitcher gets one. It is built at
+  // the end of this constructor.
+  cv::Mat lone_tap_mask;
+
   // Seam mask setup
   if (stitch_context_->is_hard_seam()) {
     stitch_context_->cudaBlendHardSeam = std::make_unique<CudaMat<unsigned char>>(seam_index_padded);
@@ -227,16 +231,8 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
     }
     // A blend that was asked to minimize and found no region to (minimizes_blend()) runs over the
     // whole canvas like any other, and reads the cameras the same way.
-    if (kStitcherAlphaBlendRemaps<T_pipeline, T_compute> && blend.is_single_pass() && !minimizes_blend()) {
-      stitch_context_->cudaBlendLoneTaps = upload_lone_taps(
-          seam_color_f,
-          [n](const float* weights, size_t pixels) { return cudaLoneCameraMapN(weights, pixels, n); },
-          masks.img_col,
-          masks.img_row,
-          canvas_manager_->canvas_positions());
-      if (!stitch_context_->cudaBlendLoneTaps)
-        note_missing_tap_table("CudaStitchPanoN", "lone-tap", seam_color_f.size(), quiet);
-    }
+    if (kStitcherAlphaBlendRemaps<T_pipeline, T_compute> && blend.is_single_pass() && !minimizes_blend())
+      lone_tap_mask = seam_color_f;
 
     stitch_context_->cudaFull.resize(n);
     stitch_context_->cudaFull_raw.resize(n);
@@ -415,6 +411,19 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
         return;
       }
     }
+  }
+
+  // The lone-tap table is the last thing this constructor asks the device for, after the scratch
+  // buffers and the remap maps (upload_lone_taps()).
+  if (!lone_tap_mask.empty()) {
+    stitch_context_->cudaBlendLoneTaps = upload_lone_taps(
+        lone_tap_mask,
+        [n](const float* weights, size_t pixels) { return cudaLoneCameraMapN(weights, pixels, n); },
+        masks.img_col,
+        masks.img_row,
+        canvas_manager_->canvas_positions());
+    if (!stitch_context_->cudaBlendLoneTaps)
+      note_missing_tap_table("CudaStitchPanoN", "lone-tap", lone_tap_mask.size(), quiet);
   }
 }
 

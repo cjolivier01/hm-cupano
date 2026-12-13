@@ -314,6 +314,17 @@ CudaStitchPano3<T_pipeline, T_compute>::CudaStitchPano3(
   cv::Mat seam_indexed = masks.whole_seam_mask_image;
   assert(seam_indexed.type() == CV_8UC1);
 
+  // The remappers go to the device before the seam's buffers, as in the two-camera stitcher, so
+  // that the lone-tap table is the last thing this constructor asks the device for
+  // (upload_lone_taps()).
+  assert(masks.img0_col.type() == CV_16U);
+  stitch_context_->remap_0_x = std::make_unique<CudaMat<uint16_t>>(masks.img0_col);
+  stitch_context_->remap_0_y = std::make_unique<CudaMat<uint16_t>>(masks.img0_row);
+  stitch_context_->remap_1_x = std::make_unique<CudaMat<uint16_t>>(masks.img1_col);
+  stitch_context_->remap_1_y = std::make_unique<CudaMat<uint16_t>>(masks.img1_row);
+  stitch_context_->remap_2_x = std::make_unique<CudaMat<uint16_t>>(masks.img2_col);
+  stitch_context_->remap_2_y = std::make_unique<CudaMat<uint16_t>>(masks.img2_row);
+
   if (!stitch_context_->is_hard_seam()) {
     cv::Mat seam_index_for_blend = seam_indexed;
 
@@ -435,15 +446,6 @@ CudaStitchPano3<T_pipeline, T_compute>::CudaStitchPano3(
     // Hard-seam: single channel
     stitch_context_->cudaBlendHardSeam = std::make_unique<CudaMat<unsigned char>>(seam_indexed);
   }
-
-  // Now load the remappers into context:
-  assert(masks.img0_col.type() == CV_16U);
-  stitch_context_->remap_0_x = std::make_unique<CudaMat<uint16_t>>(masks.img0_col);
-  stitch_context_->remap_0_y = std::make_unique<CudaMat<uint16_t>>(masks.img0_row);
-  stitch_context_->remap_1_x = std::make_unique<CudaMat<uint16_t>>(masks.img1_col);
-  stitch_context_->remap_1_y = std::make_unique<CudaMat<uint16_t>>(masks.img1_row);
-  stitch_context_->remap_2_x = std::make_unique<CudaMat<uint16_t>>(masks.img2_col);
-  stitch_context_->remap_2_y = std::make_unique<CudaMat<uint16_t>>(masks.img2_row);
 }
 
 namespace tmp3 {

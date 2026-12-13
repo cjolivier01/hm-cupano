@@ -234,10 +234,13 @@ packed `Rgb10A2`, where the pipeline is `half4` - is the input of one of those p
 stitcher of the Vulkan build have no such pair, build no table and pay nothing for it. Nor is
 there a table for maps that are not as the uploader takes them - `CV_16U`, a camera's two the same
 size, rows in one run of memory - or when the device will not allocate or take the table. That
-stitcher remaps first. Its status is still ok and the refusal leaves no CUDA error of its own
-behind for a later call to find; unless it was built quiet the stitcher prints one line saying
-that it goes without the table, since nothing else tells a frame that takes twice as long from
-one that does not. A frame takes the route when the stitcher has a table and the frame's own
+stitcher remaps first. Its status is still ok, and where no CUDA error was pending the refusal
+leaves none behind for a later call to find; unless it was built quiet the stitcher prints one
+line saying that it goes without the table, since nothing else tells a frame that takes twice as
+long from one that does not. Each constructor asks the device for the table last, after its
+scratch buffers and remap maps, whose allocations it does not check: a device with room for
+everything but the table then refuses the table, which a stitcher can go without, and not a
+buffer it cannot. A frame takes the route when the stitcher has a table and the frame's own
 pixel type has a pair. Building the table takes host memory for the length of the constructor: a
 float copy of the mask, four bytes per mask channel and pixel, which is released before the taps
 are worked out, and then five bytes per canvas pixel until the table is on the device.
@@ -296,7 +299,11 @@ It keeps no remapped frame, so its pyramid dump has to be given the frames; see
   stitcher that remaps first has to get the same bytes whatever the frame before left; follow
   a staged result with a frame that remaps; and check which stitchers have a table at all: none
   where the blend minimizes, where the pixel types have no pair, or where the maps are not as
-  uploaded.
+  uploaded. A stitcher that goes without has to say so, in one line and not when it is quiet,
+  and one that has its table has to say nothing. A table the device refuses has to leave no
+  CUDA error behind, and has to leave one that was pending. A canvas borrowed over a seam image
+  wider than it has to come back as the view of the staging buffer that it is, with the bytes
+  of the stitcher that remaps first.
 - `CudaBlendRemappedTest` in `cudaBlend_test` does the same below the stitchers, against
   `batched_remap_kernel_ex_offset()` followed by the flat blend, for two, three and N cameras
   (N from 2 to 8), and then with a table of no taps, a table whose taps name a camera the blend

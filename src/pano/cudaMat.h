@@ -613,9 +613,10 @@ namespace detail {
 /// The allocation and the copy are checked here, and the CUDA runtime's record of a failure is
 /// cleared: a CudaMat built from a cv::Mat looks at neither result, and an error nobody has read
 /// stays with the thread until the next cudaGetLastError(). That would be the first frame's
-/// remap, which would report it as its own. An error that was pending before the upload is some
-/// earlier call's and is left for its reader: the constructors allocate their scratch just before
-/// the table and look at none of those results either.
+/// remap, which would report it as its own. Where an error was already pending, which is some
+/// earlier call's, nothing is cleared and the thread still has one to report; the runtime keeps
+/// only the latest, so its code may by then be this upload's. The stitchers' constructors ask for
+/// their scratch buffers and remap maps before the table and look at none of those results.
 inline std::unique_ptr<CudaMat<int>> upload_tap_table(const int* taps, int width, int height) {
   const bool clean = cudaPeekAtLastError() == cudaSuccess;
   const cv::Mat host(height, width, CV_32S, const_cast<int*>(taps));
@@ -630,13 +631,14 @@ inline std::unique_ptr<CudaMat<int>> upload_tap_table(const int* taps, int width
 } // namespace detail
 
 /// Says, unless `quiet`, that a stitcher goes without a tap table it would have used. Its frames
-/// then take the route that needs none, which is slower, and nothing else would say why.
-inline void note_missing_tap_table(const char* stitcher, const char* table, cv::Size canvas, bool quiet) {
+/// then take the route that needs none, which is slower, and nothing else would say why. `size` is
+/// the table's, which is that of the seam image it is built over.
+inline void note_missing_tap_table(const char* stitcher, const char* table, cv::Size size, bool quiet) {
   if (!quiet)
-    std::cout << stitcher << ": no " << table << " table for the " << canvas.width << "x" << canvas.height
-              << " canvas (" << (static_cast<size_t>(canvas.area()) * sizeof(int) >> 20)
-              << " MiB the device did not give, or remap maps it cannot be built from); frames take the "
-              << "slower route that needs none" << std::endl;
+    std::cout << stitcher << ": no " << table << " table (" << size.width << "x" << size.height << ", "
+              << static_cast<size_t>(size.area()) * sizeof(int)
+              << " bytes): the device did not give it, or this stitcher's maps cannot give one; frames take "
+              << "the slower route that needs none" << std::endl;
 }
 
 /**
@@ -651,10 +653,13 @@ inline void note_missing_tap_table(const char* stitcher, const char* table, cv::
  * @param positions    Where each camera's remap grid sits on the canvas the mask covers.
  * @return The table, or null where there is none to be had: maps that are not as above, or a
  *         table the device would not allocate or take. A stitcher without a table remaps each
- *         camera into its buffer first, which needs none. The device's refusal is not thrown and
- *         leaves no CUDA error of its own for a later call to find (detail::upload_tap_table());
- *         the stitchers say that they go without (note_missing_tap_table()). The host arrays
- *         the table is built in are allocated as any other, and a host out of memory throws.
+ *         camera into its buffer first, which needs none. The device's refusal is not thrown,
+ *         and where no CUDA error was pending before it, it leaves none for a later call to find
+ *         (detail::upload_tap_table()); the stitchers say that they go without
+ *         (note_missing_tap_table()). They ask for the table after everything else they allocate
+ *         at construction, none of which they check, so that a device with room for all but the
+ *         table refuses the table and not a scratch buffer or a map. The host arrays the table is
+ *         built in are allocated as any other, and a host out of memory throws.
  */
 template <typename LoneCameras>
 inline std::unique_ptr<CudaMat<int>> upload_lone_taps(
