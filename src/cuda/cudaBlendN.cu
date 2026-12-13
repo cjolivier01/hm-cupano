@@ -163,6 +163,84 @@ __global__ void FusedBatchedDownsampleKernelN(
   }
 }
 
+// FusedBatchedDownsampleKernelN for the first level of cameras that are remapped as they are read
+// (RemapSources): each 2x2 block is gathered through its camera's maps, so level 1 is built from
+// the frames and the full-resolution remapped images are never stored. remapped_pixel() returns
+// what the remap would have left in the buffer the other kernel reads, so the averages are the
+// same bits. The cameras arrive by value and are indexed by the counter of the unrolled loop only;
+// see BatchedBlendKernelN.
+template <typename T, typename F_T, int N_IMAGES, int CHANNELS, typename T_in>
+__global__ void FusedBatchedDownsampleRemappedKernelN(
+    const RemapSources<T_in, N_IMAGES> images,
+    int inW,
+    int inH,
+    T* const* outputs,
+    int outW,
+    int outH,
+    int batchSize,
+    LevelExtents<N_IMAGES> extents) {
+  constexpr int sumCh = (CHANNELS > 3 ? 3 : CHANNELS);
+  int b = blockIdx.z;
+  if (b >= batchSize)
+    return;
+  int x = blockIdx.x * blockDim.x + threadIdx.x;
+  int y = blockIdx.y * blockDim.y + threadIdx.y;
+  if (x >= outW || y >= outH)
+    return;
+
+  int inX = x * 2, inY = y * 2;
+  int outBase = b * (outW * outH * CHANNELS) + (y * outW + x) * CHANNELS;
+#pragma unroll
+  for (int i = 0; i < N_IMAGES; ++i) {
+    if (!extent_contains(extents.of[i], x, y))
+      continue;
+
+    // accumulators
+    F_T sums[3] = {};
+    int count = 0;
+    T alpha = {};
+
+#pragma unroll
+    for (int dy = 0; dy < 2; ++dy)
+#pragma unroll
+      for (int dx = 0; dx < 2; ++dx) {
+        int ix = inX + dx, iy = inY + dy;
+        if (ix >= inW || iy >= inH)
+          continue;
+        const Pixel<T, CHANNELS> p = remapped_pixel<T, CHANNELS>(images.image[i], b, ix, iy);
+        bool keep = true;
+        if constexpr (CHANNELS == 4) {
+          T a = p[3];
+          if (static_cast<F_T>(a) > static_cast<F_T>(alpha)) {
+            alpha = a;
+          }
+          keep = (static_cast<F_T>(a) != F_T(0));
+        }
+        if (!keep)
+          continue;
+#pragma unroll
+        for (int c = 0; c < sumCh; ++c)
+          sums[c] += static_cast<F_T>(p[c]);
+        ++count;
+      }
+
+    Pixel<T, CHANNELS> o;
+    if (count > 0) {
+#pragma unroll
+      for (int c = 0; c < sumCh; ++c)
+        o[c] = static_cast<T>(sums[c] / count);
+    } else {
+#pragma unroll
+      for (int c = 0; c < sumCh; ++c)
+        o[c] = T(0);
+    }
+    if constexpr (CHANNELS == 4) {
+      o[3] = alpha;
+    }
+    store_pixel<T, CHANNELS>(outputs[i] + outBase, o);
+  }
+}
+
 // -----------------------------------------------------------------------------
 // 3) Compute Laplacian for N_IMAGES inputs
 // -----------------------------------------------------------------------------
@@ -1129,6 +1207,366 @@ __global__ CUPANO_ORIN_LAUNCH_BOUNDS void FusedBatchedLaplacianBlendReconstructK
   // is no diagnostic here for the fusion to silence.
 }
 
+// -----------------------------------------------------------------------------
+// The first pyramid level over cameras that are remapped as they are read.
+//
+// A Laplacian of more than one level reads each full-resolution remapped image twice: the
+// downsample averages its 2x2 blocks into level 1, and the kernel that produces level 0 reads one
+// pixel of it. Neither needs the image in a buffer. FusedBatchedDownsampleRemappedKernelN gathers
+// the blocks through the maps, and the kernels below gather the pixel, so the N_IMAGES remap
+// passes and full-resolution buffers go, and every level above 0 is built and blended as before.
+// -----------------------------------------------------------------------------
+
+// Where the four low-resolution neighbours of one high-resolution pixel are, and what each weighs
+// in its upsample: the geometry at the top of blend_laplacian_pixel_n(). The same for every
+// contributor.
+template <typename F_T>
+struct UpsampleTapsN {
+  F_T dx, dy;
+  F_T w00, w10, w01, w11;
+  int base00, base10, base01, base11;
+};
+
+template <typename F_T, int CHANNELS>
+__device__ __forceinline__ UpsampleTapsN<F_T> upsample_taps_n(int lowW, int lowH, int b, int x, int y) {
+  const int gxi = x >> 1;
+  const int gyi = y >> 1;
+  const int gxi1 = min(gxi + 1, lowW - 1);
+  const int gyi1 = min(gyi + 1, lowH - 1);
+  UpsampleTapsN<F_T> taps;
+  taps.dx = static_cast<F_T>(x - 2 * gxi) * static_cast<F_T>(0.5f);
+  taps.dy = static_cast<F_T>(y - 2 * gyi) * static_cast<F_T>(0.5f);
+
+  taps.w00 = (1 - taps.dx) * (1 - taps.dy);
+  taps.w10 = taps.dx * (1 - taps.dy);
+  taps.w01 = (1 - taps.dx) * taps.dy;
+  taps.w11 = taps.dx * taps.dy;
+
+  taps.base00 = b * (lowW * lowH * CHANNELS) + (gyi * lowW + gxi) * CHANNELS;
+  taps.base10 = b * (lowW * lowH * CHANNELS) + (gyi * lowW + gxi1) * CHANNELS;
+  taps.base01 = b * (lowW * lowH * CHANNELS) + (gyi1 * lowW + gxi) * CHANNELS;
+  taps.base11 = b * (lowW * lowH * CHANNELS) + (gyi1 * lowW + gxi1) * CHANNELS;
+  return taps;
+}
+
+// One contributor's Laplacian pixel, in registers: laplacian_of() in blend_laplacian_pixel_n(),
+// given the high-resolution pixel `H` instead of loading it. `low` is that contributor's low level,
+// the whole batch's buffer.
+template <typename T, typename F_T, int CHANNELS>
+__device__ __forceinline__ Pixel<T, CHANNELS> laplacian_pixel_n(
+    const Pixel<T, CHANNELS>& H,
+    const T* low,
+    const UpsampleTapsN<F_T>& taps) {
+  const F_T dx = taps.dx, dy = taps.dy;
+  const F_T w00 = taps.w00, w10 = taps.w10, w01 = taps.w01, w11 = taps.w11;
+
+  const Pixel<T, CHANNELS> L00 = load_pixel<T, CHANNELS>(low + taps.base00);
+  const Pixel<T, CHANNELS> L10 = load_pixel<T, CHANNELS>(low + taps.base10);
+  const Pixel<T, CHANNELS> L01 = load_pixel<T, CHANNELS>(low + taps.base01);
+  const Pixel<T, CHANNELS> L11 = load_pixel<T, CHANNELS>(low + taps.base11);
+
+  bool keep00 = true;
+  bool keep10 = true;
+  bool keep01 = true;
+  bool keep11 = true;
+  if constexpr (CHANNELS == 4) {
+    keep00 = L00[3] != T(0);
+    keep10 = L10[3] != T(0);
+    keep01 = L01[3] != T(0);
+    keep11 = L11[3] != T(0);
+  }
+  // dx and dy are each 0 or 0.5, so the four weights are exact and, with every neighbour kept,
+  // sum to exactly 1. Dividing by that returns the numerator unchanged, so the division is
+  // skipped rather than approximated.
+  const bool all_kept = keep00 && keep10 && keep01 && keep11;
+
+  Pixel<T, CHANNELS> lap;
+#pragma unroll
+  for (int c = 0; c < CHANNELS; ++c) {
+    if (CHANNELS == 4 && c == 3) {
+      lap[3] = H[3];
+    } else {
+      F_T v00 = static_cast<F_T>(L00[c]);
+      F_T v10 = static_cast<F_T>(L10[c]);
+      F_T v01 = static_cast<F_T>(L01[c]);
+      F_T v11 = static_cast<F_T>(L11[c]);
+      F_T up;
+      if constexpr (CHANNELS == 4) {
+        F_T sW = 0, sV = 0;
+        if (keep00) {
+          sW += w00;
+          sV += v00 * w00;
+        }
+        if (keep10) {
+          sW += w10;
+          sV += v10 * w10;
+        }
+        if (keep01) {
+          sW += w01;
+          sV += v01 * w01;
+        }
+        if (keep11) {
+          sW += w11;
+          sV += v11 * w11;
+        }
+        if (all_kept) {
+          up = sV;
+        } else {
+          up = (sW > 0 ? sV / sW : F_T(0));
+        }
+      } else {
+        F_T v0 = v00 * (1 - dx) + v10 * dx;
+        F_T v1 = v01 * (1 - dx) + v11 * dx;
+        up = v0 * (1 - dy) + v1 * dy;
+      }
+      // Round through T exactly as the split kernel's store did, so half-precision pipelines
+      // see the same value the blend used to read back.
+      lap[c] = static_cast<T>(static_cast<F_T>(H[c]) - up);
+    }
+  }
+  return lap;
+}
+
+// blend_laplacian_pixel_n() for level 0 of cameras that are remapped as they are read: the same
+// pixel, from the frames and the maps instead of from N_IMAGES remapped buffers.
+//
+// Where the lone-tap table (kNoLoneTap, cudaTypes.h) has a tap, the mask gives one camera all the
+// weight and the tap says where in its frame the maps put the pixel: this reads the tap and that
+// pixel, and neither the N_IMAGES weights nor the maps. The result is that camera's Laplacian as
+// it comes, which is what blend_laplacian_pixel_n() returns for a lone contributor with an alpha
+// above zero. Level 0 of a seam mask is one-hot, so that is every pixel a camera covers. Anything
+// else - no tap, a tap that points outside the frame, a transparent pixel, which has to be handed
+// on - goes by the mask and the maps, as the flat kernels go by the mask and their buffers.
+//
+// That second half is blend_laplacian_pixel_n() again, step for step, with remapped_pixel() where
+// it loads; the comments there say why each step is what it is. It is a copy rather than a second
+// form of each load in one body, which is how BatchedBlendKernelN takes its two kinds of input:
+// the flat kernels carry launch bounds that were timed against the code they compile to, and
+// a shared body changed that code. The two have to change together; cudaBlend_test.cpp holds
+// them to the same bytes.
+//
+// The cameras arrive by value, so they are indexed by the counter of an unrolled loop only, and
+// the frames of the camera a tap names, which is known at run time only, are picked with
+// pick_surface(); see BatchedBlendKernelN. `gaussLow` is a table in device memory and takes any
+// index.
+template <typename T, typename F_T, int N_IMAGES, int CHANNELS, typename T_in>
+__device__ __forceinline__ Pixel<T, CHANNELS> blend_laplacian_pixel_n_remapped(
+    const RemapSources<T_in, N_IMAGES>& images,
+    int highW,
+    const T* const* gaussLow,
+    int lowW,
+    int lowH,
+    const T* mask, // [highH × highW × N_IMAGES]
+    const int* loneTaps,
+    int b,
+    int x,
+    int y) {
+  const int pix = y * highW + x;
+
+  // Upsample geometry, shared by every contributor.
+  const UpsampleTapsN<F_T> taps = upsample_taps_n<F_T, CHANNELS>(lowW, lowH, b, x, y);
+
+  const int tap = loneTaps[pix];
+  if (tap >= 0) {
+    // No frames unless the tap names one of these cameras, and then lone_tap_pixel() reads
+    // nothing.
+    const int camera = lone_tap_camera(tap);
+    CudaSurface<T_in> frames{};
+#pragma unroll
+    for (int i = 0; i < N_IMAGES; ++i) {
+      frames = pick_surface(i == camera, images.image[i].src, frames);
+    }
+    Pixel<T, CHANNELS> H;
+    if (lone_tap_pixel<T, CHANNELS>(frames, tap, b, H)) {
+      bool whole = true;
+      if constexpr (CHANNELS == 4)
+        whole = static_cast<F_T>(H[3]) > F_T(0);
+      if (whole)
+        return laplacian_pixel_n<T, F_T, CHANNELS>(H, gaussLow[camera], taps);
+    }
+  }
+
+  const Pixel<T, N_IMAGES> maskPix = load_pixel<T, N_IMAGES>(mask + pix * N_IMAGES);
+  F_T w[N_IMAGES], sumW = 0;
+#pragma unroll
+  for (int i = 0; i < N_IMAGES; ++i) {
+    w[i] = static_cast<F_T>(maskPix[i]);
+    sumW += w[i];
+  }
+
+  // One contributor with all the weight, and no tap for it.
+  int only = -1;
+  int contributors = 0;
+  F_T only_weight = F_T(0);
+#pragma unroll
+  for (int i = 0; i < N_IMAGES; ++i) {
+    if (w[i] != F_T(0)) {
+      only = i;
+      only_weight = w[i];
+      ++contributors;
+    }
+  }
+  if (contributors == 1 && only_weight > F_T(0)) {
+    Pixel<T, CHANNELS> H{};
+#pragma unroll
+    for (int i = 0; i < N_IMAGES; ++i) {
+      if (i == only)
+        H = remapped_pixel<T, CHANNELS>(images.image[i], b, x, y);
+    }
+    bool whole = true;
+    if constexpr (CHANNELS == 4)
+      whole = static_cast<F_T>(H[3]) > F_T(0);
+    if (whole)
+      return laplacian_pixel_n<T, F_T, CHANNELS>(H, gaussLow[only], taps);
+  }
+
+  if (sumW > 0)
+#pragma unroll
+    for (int i = 0; i < N_IMAGES; ++i)
+      w[i] /= sumW;
+
+  // Alpha-aware weight renormalization.
+  if constexpr (CHANNELS == 4) {
+    F_T sumW2 = 0;
+#pragma unroll
+    for (int i = 0; i < N_IMAGES; ++i) {
+      if (w[i] == F_T(0))
+        continue;
+      // A camera that is gathered has no alpha to read on its own; the sum below gathers the
+      // pixel again, from lines this thread has just read.
+      const T alpha = remapped_pixel<T, CHANNELS>(images.image[i], b, x, y)[3];
+      if (static_cast<F_T>(alpha) == F_T(0)) {
+        w[i] = F_T(0);
+      } else {
+        sumW2 += w[i];
+      }
+    }
+    if (sumW2 > F_T(0)) {
+#pragma unroll
+      for (int i = 0; i < N_IMAGES; ++i) {
+        w[i] /= sumW2;
+      }
+    } else {
+      // The mask selected only transparent pixels: the first camera of the highest alpha above
+      // zero, whose pixel is in hand by the time it has won.
+      T max_alpha = T(0);
+      int max_alpha_index = -1;
+      Pixel<T, CHANNELS> max_alpha_pixel{};
+#pragma unroll
+      for (int i = 0; i < N_IMAGES; ++i) {
+        const Pixel<T, CHANNELS> candidate = remapped_pixel<T, CHANNELS>(images.image[i], b, x, y);
+        if (candidate[3] > max_alpha) {
+          max_alpha = candidate[3];
+          max_alpha_index = i;
+          max_alpha_pixel = candidate;
+        }
+      }
+      Pixel<T, CHANNELS> fallback;
+      if (max_alpha_index >= 0 && max_alpha != T(0)) {
+        fallback = laplacian_pixel_n<T, F_T, CHANNELS>(max_alpha_pixel, gaussLow[max_alpha_index], taps);
+      } else {
+#pragma unroll
+        for (int c = 0; c < CHANNELS; ++c)
+          fallback[c] = T(0);
+      }
+      return fallback;
+    }
+  }
+
+  constexpr int color_channels = (CHANNELS == 4) ? 3 : CHANNELS;
+  F_T acc[color_channels] = {};
+  T alpha_out = T(0);
+#pragma unroll
+  for (int i = 0; i < N_IMAGES; ++i) {
+    if (w[i] == F_T(0))
+      continue;
+    const Pixel<T, CHANNELS> lap =
+        laplacian_pixel_n<T, F_T, CHANNELS>(remapped_pixel<T, CHANNELS>(images.image[i], b, x, y), gaussLow[i], taps);
+#pragma unroll
+    for (int c = 0; c < color_channels; ++c)
+      acc[c] += w[i] * static_cast<F_T>(lap[c]);
+    if constexpr (CHANNELS == 4) {
+      if (static_cast<F_T>(lap[3]) > static_cast<F_T>(alpha_out)) {
+        alpha_out = lap[3];
+      }
+    }
+  }
+
+  Pixel<T, CHANNELS> outPix;
+#pragma unroll
+  for (int c = 0; c < color_channels; ++c)
+    outPix[c] = static_cast<T>(acc[c]);
+  if constexpr (CHANNELS == 4)
+    outPix[3] = alpha_out;
+  return outPix;
+}
+
+// FusedBatchedLaplacianBlendKernelN for level 0 of cameras that are remapped as they are read. A
+// compact workspace runs it: `out` is the one full-resolution buffer that route still has, and it
+// is none of the cameras' frames. `gaussLow` is level 1 of every image.
+//
+// CUPANO_ORIN_LAUNCH_BOUNDS as on the kernel it stands in for, which runs this launch otherwise.
+template <typename T, typename F_T, int N_IMAGES, int CHANNELS, typename T_in>
+__global__ CUPANO_ORIN_LAUNCH_BOUNDS void FusedBatchedLaplacianBlendRemappedKernelN(
+    const RemapSources<T_in, N_IMAGES> images,
+    int highW,
+    int highH,
+    const T* const* gaussLow,
+    int lowW,
+    int lowH,
+    const T* __restrict__ mask, // [highH × highW × N_IMAGES]
+    const int* __restrict__ loneTaps,
+    T* __restrict__ out, // [batch × highH × highW × CHANNELS]
+    int batchSize) {
+  int b = blockIdx.z;
+  if (b >= batchSize)
+    return;
+  int x = blockIdx.x * blockDim.x + threadIdx.x;
+  int y = blockIdx.y * blockDim.y + threadIdx.y;
+  if (x >= highW || y >= highH)
+    return;
+
+  const Pixel<T, CHANNELS> outPix = blend_laplacian_pixel_n_remapped<T, F_T, N_IMAGES, CHANNELS>(
+      images, highW, gaussLow, lowW, lowH, mask, loneTaps, b, x, y);
+  store_pixel<T, CHANNELS>(out + b * (highW * highH * CHANNELS) + (y * highW + x) * CHANNELS, outPix);
+}
+
+// FusedBatchedLaplacianBlendReconstructKernelN for level 0 of cameras that are remapped as they
+// are read: the kernel that writes the panorama, from a tap, a frame pixel and the half-resolution
+// levels under it. OUT is as for BatchedBlendKernelN.
+//
+// CUPANO_ORIN_LAUNCH_BOUNDS as on the kernel it stands in for, which runs this launch otherwise.
+template <typename T, typename F_T, int N_IMAGES, int CHANNELS, typename OUT, typename T_in>
+__global__ CUPANO_ORIN_LAUNCH_BOUNDS void FusedBatchedLaplacianBlendReconstructRemappedKernelN(
+    const RemapSources<T_in, N_IMAGES> images,
+    int highW,
+    int highH,
+    const T* const* gaussLow,
+    int lowW,
+    int lowH,
+    const T* __restrict__ mask, // [highH × highW × N_IMAGES]
+    const int* __restrict__ loneTaps,
+    const T* __restrict__ reconLow, // [batch × lowH × lowW × CHANNELS]
+    OUT out, // [batch × highH × highW × CHANNELS], or a canvas
+    int batchSize) {
+  int b = blockIdx.z;
+  if (b >= batchSize)
+    return;
+  int x = blockIdx.x * blockDim.x + threadIdx.x;
+  int y = blockIdx.y * blockDim.y + threadIdx.y;
+  if (x >= highW || y >= highH)
+    return;
+
+  const Pixel<T, CHANNELS> lap = blend_laplacian_pixel_n_remapped<T, F_T, N_IMAGES, CHANNELS>(
+      images, highW, gaussLow, lowW, lowH, mask, loneTaps, b, x, y);
+  const Pixel<T, CHANNELS> outPix = reconstruct_pixel_1<T, F_T, CHANNELS>(reconLow, lowW, lowH, b, x, y, lap);
+  if constexpr (IsFlatOutput<OUT>::value) {
+    store_pixel<T, CHANNELS>(out + b * (highW * highH * CHANNELS) + (y * highW + x) * CHANNELS, outPix);
+  } else {
+    store_pixel_as(out, b, x, y, outPix);
+  }
+}
+
 } // namespace
 
 // -----------------------------------------------------------------------------
@@ -1346,21 +1784,49 @@ cudaError_t cudaBatchedLaplacianBlendN(
 // cudaBatchedLaplacianBlendWithContextN() and cudaBatchedLaplacianBlendToCanvasN(): OUT is `T*`
 // for the one and a CudaSurface for the other. Only the kernel that produces level 0 sees the
 // difference; every level above it is a flat buffer either way.
+//
+// IMAGES is how the images come. A vector of device pointers is flat buffers, which are level 0
+// of the Gaussian pyramids. RemapSources<T_in, N_IMAGES> is cameras that are remapped as they are
+// read, for cudaBatchedLaplacianBlendRemappedN() and ...ToCanvasN(). Those have no level-0
+// buffer: the downsample that builds level 1 and the kernel that produces level 0 gather their
+// pixels through the maps, the latter by way of `d_loneTaps` where the table has a tap. Every
+// level above 0 is built and blended as before. A compact workspace still blends level 0 into a
+// full-resolution buffer before it reconstructs, and `d_scratch` is that buffer; nothing else
+// reads either argument.
 // -----------------------------------------------------------------------------
-template <typename T, typename F_T, int N_IMAGES, int CHANNELS, typename OUT>
+template <typename T_in, int N_IMAGES>
+static bool remap_sources_are_valid(const RemapSources<T_in, N_IMAGES>& images) {
+  for (int i = 0; i < N_IMAGES; ++i) {
+    if (!remap_source_is_valid(images.image[i]))
+      return false;
+  }
+  return true;
+}
+
+template <typename T, typename F_T, int N_IMAGES, int CHANNELS, typename OUT, typename IMAGES = std::vector<const T*>>
 static cudaError_t laplacian_blend_with_context_n(
-    const std::vector<const T*>& d_imagePtrs, // device pointers in[0..N_IMAGES)
+    const typename NotDeduced<IMAGES>::type& images, // device pointers in[0..N_IMAGES), or cameras
+    T* d_scratch,
+    const int* d_loneTaps,
     const T* d_mask, // [H×W×N_IMAGES]
     OUT d_output, // [batch×H×W×CHANNELS], or a canvas
     CudaBatchLaplacianBlendContextN<T, N_IMAGES>& context,
     cudaStream_t stream,
     bool cacheMaskPyramid) {
+  constexpr bool kGathers = !std::is_same<IMAGES, std::vector<const T*>>::value;
   CUDA_CHECK(context.completion.initialize());
   hm::gpu::CudaStreamFence::RecordOnExit record_completion(context.completion, stream);
 
   // 1) Validate
-  if ((int)d_imagePtrs.size() != N_IMAGES)
-    return cudaErrorInvalidValue;
+  if constexpr (kGathers) {
+    if (!remap_sources_are_valid(images) || !d_loneTaps)
+      return cudaErrorInvalidValue;
+    if (context.reuseInputs && context.numLevels > 1 && !d_scratch)
+      return cudaErrorInvalidValue;
+  } else {
+    if ((int)images.size() != N_IMAGES)
+      return cudaErrorInvalidValue;
+  }
   if (context.numLevels < 1)
     return cudaErrorInvalidValue;
   // An extent that has grown since it was latched would be blended against levels that are still
@@ -1380,7 +1846,13 @@ static cudaError_t laplacian_blend_with_context_n(
   // Bind level-0 pointers (safe even when already initialized).
   context.d_maskPyr[0] = const_cast<T*>(d_mask);
   for (int i = 0; i < N_IMAGES; ++i) {
-    context.d_gauss[i][0] = const_cast<T*>(d_imagePtrs[i]);
+    if constexpr (kGathers) {
+      // No level-0 images. A compact workspace blends level 0 into the first one's place all the
+      // same.
+      context.d_gauss[i][0] = i == 0 && context.reuseInputs ? d_scratch : nullptr;
+    } else {
+      context.d_gauss[i][0] = const_cast<T*>(images[i]);
+    }
     if (context.reuseInputs)
       context.d_lap[i][0] = context.d_gauss[i][0];
   }
@@ -1536,6 +2008,16 @@ static cudaError_t laplacian_blend_with_context_n(
     LevelExtents<N_IMAGES> extents;
     for (int i = 0; i < N_IMAGES; ++i)
       extents.of[i] = context.levelExtents[i][lvl + 1];
+    // Level 1 of cameras that are remapped as they are read comes straight from their frames.
+    if constexpr (kGathers) {
+      if (lvl == 0) {
+        using T_in = typename RemapPixelOf<IMAGES>::type;
+        FusedBatchedDownsampleRemappedKernelN<T, F_T, N_IMAGES, CHANNELS, T_in>
+            <<<gridImg, block, 0, stream>>>(images, inW, inH, levelPtrs(1), outW, outH, batchSize, extents);
+        CUDA_CHECK(cudaGetLastError());
+        continue;
+      }
+    }
     FusedBatchedDownsampleKernelN<T, F_T, N_IMAGES, CHANNELS>
         <<<gridImg, block, 0, stream>>>(levelPtrs(lvl), inW, inH, levelPtrs(lvl + 1), outW, outH, batchSize, extents);
     CUDA_CHECK(cudaGetLastError());
@@ -1560,6 +2042,15 @@ static cudaError_t laplacian_blend_with_context_n(
     int wL = context.widths[lvl + 1], hL = context.heights[lvl + 1];
     dim3 gridLap((wH + block.x - 1) / block.x, (hH + block.y - 1) / block.y, batchSize);
 
+    if constexpr (kGathers) {
+      if (lvl == 0) {
+        using T_in = typename RemapPixelOf<IMAGES>::type;
+        FusedBatchedLaplacianBlendRemappedKernelN<T, F_T, N_IMAGES, CHANNELS, T_in><<<gridLap, block, 0, stream>>>(
+            images, wH, hH, levelPtrs(1), wL, hL, context.d_maskPyr[0], d_loneTaps, context.d_blend[0], batchSize);
+        CUDA_CHECK(cudaGetLastError());
+        continue;
+      }
+    }
     FusedBatchedLaplacianBlendKernelN<T, F_T, N_IMAGES, CHANNELS><<<gridLap, block, 0, stream>>>(
         levelPtrs(lvl), wH, hH, levelPtrs(lvl + 1), wL, hL, context.d_maskPyr[lvl], context.d_blend[lvl], batchSize);
     CUDA_CHECK(cudaGetLastError());
@@ -1577,8 +2068,14 @@ static cudaError_t laplacian_blend_with_context_n(
     dim3 gridBlend((w + block.x - 1) / block.x, (h + block.y - 1) / block.y, batchSize);
 
     if (last == 0) {
-      BatchedBlendKernelN<T, F_T, N_IMAGES, CHANNELS, OUT>
-          <<<gridBlend, block, 0, stream>>>(levelPtrs(last), context.d_maskPyr[last], d_output, w, h, batchSize);
+      if constexpr (kGathers) {
+        // One level is the single-pass blend; see cudaBatchedAlphaBlendRemappedN().
+        BatchedBlendKernelN<T, F_T, N_IMAGES, CHANNELS, OUT, IMAGES>
+            <<<gridBlend, block, 0, stream>>>(images, context.d_maskPyr[0], d_output, w, h, batchSize, d_loneTaps);
+      } else {
+        BatchedBlendKernelN<T, F_T, N_IMAGES, CHANNELS, OUT>
+            <<<gridBlend, block, 0, stream>>>(levelPtrs(last), context.d_maskPyr[last], d_output, w, h, batchSize);
+      }
     } else {
       BatchedBlendKernelN<T, F_T, N_IMAGES, CHANNELS><<<gridBlend, block, 0, stream>>>(
           levelPtrs(last), context.d_maskPyr[last], context.d_blend[last], w, h, batchSize);
@@ -1605,6 +2102,17 @@ static cudaError_t laplacian_blend_with_context_n(
     if (lvl > 0) {
       LAUNCH_RECONSTRUCT_N(T*, context.d_reconstruct[lvl]);
       low = context.d_reconstruct[lvl];
+    } else if constexpr (kGathers) {
+      // A compact workspace has level 0 blended in d_blend[0] by now, whichever way it was read.
+      if (context.reuseInputs) {
+        BatchedReconstructKernel1<T, F_T, CHANNELS, OUT>
+            <<<gridRecon, block, 0, stream>>>(low, wL, hL, context.d_blend[0], wH, hH, d_output, batchSize);
+      } else {
+        using T_in = typename RemapPixelOf<IMAGES>::type;
+        FusedBatchedLaplacianBlendReconstructRemappedKernelN<T, F_T, N_IMAGES, CHANNELS, OUT, T_in>
+            <<<gridRecon, block, 0, stream>>>(
+                images, wH, hH, levelPtrs(1), wL, hL, context.d_maskPyr[0], d_loneTaps, low, d_output, batchSize);
+      }
     } else {
       LAUNCH_RECONSTRUCT_N(OUT, d_output);
     }
@@ -1629,7 +2137,7 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
   if (!d_output)
     return cudaErrorInvalidValue;
   return laplacian_blend_with_context_n<T, F_T, N_IMAGES, CHANNELS, T*>(
-      d_imagePtrs, d_mask, d_output, context, stream, cacheMaskPyramid);
+      d_imagePtrs, nullptr, nullptr, d_mask, d_output, context, stream, cacheMaskPyramid);
 }
 
 template <typename T, typename T_out, typename F_T, int N_IMAGES, int CHANNELS>
@@ -1643,8 +2151,96 @@ cudaError_t cudaBatchedLaplacianBlendToCanvasN(
   if (!canvas_fits(canvas, context.imageWidth, context.imageHeight))
     return cudaErrorInvalidValue;
   return laplacian_blend_with_context_n<T, F_T, N_IMAGES, CHANNELS, CudaSurface<T_out>>(
-      d_imagePtrs, d_mask, canvas, context, stream, cacheMaskPyramid);
+      d_imagePtrs, nullptr, nullptr, d_mask, canvas, context, stream, cacheMaskPyramid);
 }
+
+// -----------------------------------------------------------------------------
+// The Laplacian blend over cameras that are remapped as they are read; see
+// laplacian_blend_with_context_n().
+// -----------------------------------------------------------------------------
+template <typename T_in, typename T_compute, int N_IMAGES, typename F_T>
+cudaError_t cudaBatchedLaplacianBlendRemappedN(
+    const RemapSources<T_in, N_IMAGES>& images,
+    const BaseScalar_t<T_compute>* d_mask,
+    const int* d_loneTaps,
+    BaseScalar_t<T_compute>* d_scratch,
+    BaseScalar_t<T_compute>* d_output,
+    CudaBatchLaplacianBlendContextN<BaseScalar_t<T_compute>, N_IMAGES>& context,
+    cudaStream_t stream,
+    bool cacheMaskPyramid) {
+  using T = BaseScalar_t<T_compute>;
+  constexpr int kChannels = static_cast<int>(sizeof(T_compute) / sizeof(T));
+  if (!d_mask || !d_output)
+    return cudaErrorInvalidValue;
+  return laplacian_blend_with_context_n<T, F_T, N_IMAGES, kChannels, T*, RemapSources<T_in, N_IMAGES>>(
+      images, d_scratch, d_loneTaps, d_mask, d_output, context, stream, cacheMaskPyramid);
+}
+
+template <typename T_in, typename T_compute, typename T_out, int N_IMAGES, typename F_T>
+cudaError_t cudaBatchedLaplacianBlendRemappedToCanvasN(
+    const RemapSources<T_in, N_IMAGES>& images,
+    const BaseScalar_t<T_compute>* d_mask,
+    const int* d_loneTaps,
+    BaseScalar_t<T_compute>* d_scratch,
+    const CudaSurface<T_out>& canvas,
+    CudaBatchLaplacianBlendContextN<BaseScalar_t<T_compute>, N_IMAGES>& context,
+    cudaStream_t stream,
+    bool cacheMaskPyramid) {
+  using T = BaseScalar_t<T_compute>;
+  constexpr int kChannels = static_cast<int>(sizeof(T_compute) / sizeof(T));
+  if (!d_mask)
+    return cudaErrorInvalidValue;
+  if (!canvas_fits(canvas, context.imageWidth, context.imageHeight))
+    return cudaErrorInvalidValue;
+  return laplacian_blend_with_context_n<T, F_T, N_IMAGES, kChannels, CudaSurface<T_out>, RemapSources<T_in, N_IMAGES>>(
+      images, d_scratch, d_loneTaps, d_mask, canvas, context, stream, cacheMaskPyramid);
+}
+
+#define INSTANTIATE_LAPLACIAN_BLEND_REMAPPED_N(T_in, T_compute, N_IMAGES)                    \
+  template cudaError_t cudaBatchedLaplacianBlendRemappedN<T_in, T_compute, N_IMAGES, float>( \
+      const RemapSources<T_in, N_IMAGES>&,                                                   \
+      const BaseScalar_t<T_compute>*,                                                        \
+      const int*,                                                                            \
+      BaseScalar_t<T_compute>*,                                                              \
+      BaseScalar_t<T_compute>*,                                                              \
+      CudaBatchLaplacianBlendContextN<BaseScalar_t<T_compute>, N_IMAGES>&,                   \
+      cudaStream_t,                                                                          \
+      bool);
+#define INSTANTIATE_LAPLACIAN_BLEND_REMAPPED_TO_CANVAS_N(T_in, T_compute, N_IMAGES)                          \
+  template cudaError_t cudaBatchedLaplacianBlendRemappedToCanvasN<T_in, T_compute, uchar4, N_IMAGES, float>( \
+      const RemapSources<T_in, N_IMAGES>&,                                                                   \
+      const BaseScalar_t<T_compute>*,                                                                        \
+      const int*,                                                                                            \
+      BaseScalar_t<T_compute>*,                                                                              \
+      const CudaSurface<uchar4>&,                                                                            \
+      CudaBatchLaplacianBlendContextN<BaseScalar_t<T_compute>, N_IMAGES>&,                                   \
+      cudaStream_t,                                                                                          \
+      bool);
+
+#define INSTANTIATE_LAPLACIAN_BLEND_REMAPPED_N_ALL(T_in, T_compute) \
+  INSTANTIATE_LAPLACIAN_BLEND_REMAPPED_N(T_in, T_compute, 2)        \
+  INSTANTIATE_LAPLACIAN_BLEND_REMAPPED_N(T_in, T_compute, 3)        \
+  INSTANTIATE_LAPLACIAN_BLEND_REMAPPED_N(T_in, T_compute, 4)        \
+  INSTANTIATE_LAPLACIAN_BLEND_REMAPPED_N(T_in, T_compute, 5)        \
+  INSTANTIATE_LAPLACIAN_BLEND_REMAPPED_N(T_in, T_compute, 6)        \
+  INSTANTIATE_LAPLACIAN_BLEND_REMAPPED_N(T_in, T_compute, 7)        \
+  INSTANTIATE_LAPLACIAN_BLEND_REMAPPED_N(T_in, T_compute, 8)
+#define INSTANTIATE_LAPLACIAN_BLEND_REMAPPED_TO_CANVAS_N_ALL(T_in, T_compute) \
+  INSTANTIATE_LAPLACIAN_BLEND_REMAPPED_TO_CANVAS_N(T_in, T_compute, 2)        \
+  INSTANTIATE_LAPLACIAN_BLEND_REMAPPED_TO_CANVAS_N(T_in, T_compute, 3)        \
+  INSTANTIATE_LAPLACIAN_BLEND_REMAPPED_TO_CANVAS_N(T_in, T_compute, 4)        \
+  INSTANTIATE_LAPLACIAN_BLEND_REMAPPED_TO_CANVAS_N(T_in, T_compute, 5)        \
+  INSTANTIATE_LAPLACIAN_BLEND_REMAPPED_TO_CANVAS_N(T_in, T_compute, 6)        \
+  INSTANTIATE_LAPLACIAN_BLEND_REMAPPED_TO_CANVAS_N(T_in, T_compute, 7)        \
+  INSTANTIATE_LAPLACIAN_BLEND_REMAPPED_TO_CANVAS_N(T_in, T_compute, 8)
+
+CUPANO_REMAPPED_ALPHA_PAIRS(INSTANTIATE_LAPLACIAN_BLEND_REMAPPED_N_ALL)
+CUPANO_REMAPPED_ALPHA_CANVAS_PAIRS(INSTANTIATE_LAPLACIAN_BLEND_REMAPPED_TO_CANVAS_N_ALL)
+
+#undef INSTANTIATE_LAPLACIAN_BLEND_REMAPPED_TO_CANVAS_N_ALL
+#undef INSTANTIATE_LAPLACIAN_BLEND_REMAPPED_N_ALL
+#undef INSTANTIATE_LAPLACIAN_BLEND_REMAPPED_TO_CANVAS_N
+#undef INSTANTIATE_LAPLACIAN_BLEND_REMAPPED_N
 
 // -----------------------------------------------------------------------------
 // Explicit instantiations for float, N_IMAGES=3, CHANNELS=4 (as example)
@@ -1780,15 +2376,6 @@ INSTANTIATE_BLEND_TO_CANVAS_N_ALL(8)
 // -----------------------------------------------------------------------------
 // The alpha composite over cameras that are remapped as they are read; see remapped_pixel().
 // -----------------------------------------------------------------------------
-template <typename T_in, int N_IMAGES>
-static bool remap_sources_are_valid(const RemapSources<T_in, N_IMAGES>& images) {
-  for (int i = 0; i < N_IMAGES; ++i) {
-    if (!remap_source_is_valid(images.image[i]))
-      return false;
-  }
-  return true;
-}
-
 template <typename T_in, typename T_compute, int N_IMAGES, typename F_T>
 cudaError_t cudaBatchedAlphaBlendRemappedN(
     const RemapSources<T_in, N_IMAGES>& images,

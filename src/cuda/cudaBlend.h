@@ -517,3 +517,61 @@ cudaError_t cudaBatchedAlphaBlendRemappedToCanvas(
     int imageHeight,
     int batchSize,
     cudaStream_t stream = 0);
+
+/**
+ * @brief cudaBatchedLaplacianBlendWithContext() over two cameras that are remapped as they are
+ *        read.
+ *
+ * The result is the one batched_remap_kernel_ex_offset() into two buffers, each clear outside its
+ * camera's remap grid, followed by cudaBatchedLaplacianBlendWithContext() would give - the same
+ * bits - without the remap passes. Level 1 of each Gaussian pyramid is averaged straight from the
+ * camera's frames, through its maps, and the kernel that produces level 0 takes its
+ * full-resolution pixel from the frame the lone-tap table names. Every level above 0 is built
+ * and blended as before.
+ *
+ * A context serves either this or the flat entry points, not both: the first call latches which,
+ * and the other kind then returns cudaErrorInvalidValue. cudaMaterializeLaplacianPyramids() refuses
+ * a context that was used here, because it has no level-0 images to rebuild from.
+ *
+ * Compiled for the pixel types in CUPANO_REMAPPED_ALPHA_PAIRS (cudaUtils.cuh).
+ *
+ * @param image1,image2 The cameras; see RemapSource.
+ * @param d_mask    Weight of image 1 at each canvas pixel, [H x W], not batched. Latched by the
+ *                  first call, as for the flat entry point.
+ * @param d_loneTaps cudaLoneTaps() of cudaLoneCameraMap() of that mask and of these cameras'
+ *                  maps, [H x W], on the device. A table built from another mask or other maps
+ *                  gives another image.
+ * @param d_scratch batch*H*W*channels scalars a compact context (reuseInputs) of more than one
+ *                  level blends level 0 into before it reconstructs, latched by the first call.
+ *                  It may be @p d_output and is none of the cameras' frames. No other context
+ *                  reads it, and it may be null there.
+ * @param d_output  batch*H*W*channels scalars of @p T_compute.
+ */
+template <typename T_in, typename T_compute, typename F_T = float>
+cudaError_t cudaBatchedLaplacianBlendRemapped(
+    const RemapSource<T_in>& image1,
+    const RemapSource<T_in>& image2,
+    const BaseScalar_t<T_compute>* d_mask,
+    const int* d_loneTaps,
+    BaseScalar_t<T_compute>* d_scratch,
+    BaseScalar_t<T_compute>* d_output,
+    CudaBatchLaplacianBlendContext<BaseScalar_t<T_compute>>& context,
+    cudaStream_t stream = 0,
+    bool cacheMaskPyramid = true);
+
+/**
+ * @brief cudaBatchedLaplacianBlendRemapped() with the result written to a canvas of another pixel
+ *        type; see cudaBatchedLaplacianBlendToCanvas(). Compiled for the pixel types in
+ *        CUPANO_REMAPPED_ALPHA_CANVAS_PAIRS.
+ */
+template <typename T_in, typename T_compute, typename T_out, typename F_T = float>
+cudaError_t cudaBatchedLaplacianBlendRemappedToCanvas(
+    const RemapSource<T_in>& image1,
+    const RemapSource<T_in>& image2,
+    const BaseScalar_t<T_compute>* d_mask,
+    const int* d_loneTaps,
+    BaseScalar_t<T_compute>* d_scratch,
+    const CudaSurface<T_out>& canvas,
+    CudaBatchLaplacianBlendContext<BaseScalar_t<T_compute>>& context,
+    cudaStream_t stream = 0,
+    bool cacheMaskPyramid = true);
