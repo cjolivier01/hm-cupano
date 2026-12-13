@@ -1064,7 +1064,7 @@ void BatchedReconstructKernel(
 // `reconstruction` is not __restrict__: it may alias gaussHigh1. Everything is read before
 // anything is written, as in the two kernels this replaces.
 //
-// No SM 12.0 __launch_bounds__, unlike BatchedReconstructKernel below. Doing the Laplacian and
+// No SM 12.0 __launch_bounds__, unlike BatchedReconstructKernel above. Doing the Laplacian and
 // the blend here too costs registers: 49 at <float, float, 4> against that kernel's 38. Asking
 // ptxas for twelve resident 128-thread blocks anyway brings it to 40, but its stack frame goes
 // from 8 bytes to 32 and it spills 16 bytes each way, which BatchedReconstructKernel does not.
