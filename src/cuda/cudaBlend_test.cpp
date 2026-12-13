@@ -1300,9 +1300,14 @@ TEST(CudaBlendSmallTest, RejectsANullOutput) {
     EXPECT_EQ(blend_three(nullptr), cudaErrorInvalidValue);
     EXPECT_EQ(blend_many(nullptr), cudaErrorInvalidValue);
     // Nothing above reached a context, so each is still there for a blend with somewhere to go.
+    // `initialized` is the last thing a blend sets, and would stay false after one that had
+    // allocated its pyramid before it refused.
     EXPECT_FALSE(two.initialized);
     EXPECT_FALSE(three.initialized);
     EXPECT_FALSE(many.initialized);
+    EXPECT_EQ(two.allocation_size, 0u);
+    EXPECT_EQ(three.allocation_size, 0u);
+    EXPECT_EQ(many.allocation_size, 0u);
     EXPECT_EQ(blend_two(d_output), cudaSuccess);
     EXPECT_EQ(blend_three(d_output), cudaSuccess);
     EXPECT_EQ(blend_many(d_output), cudaSuccess);
