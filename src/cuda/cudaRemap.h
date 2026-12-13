@@ -173,8 +173,10 @@ inline bool hard_seam_taps_cover(const CudaSurface<T>* frames, int n_images) {
  * map, then two map entries, then the pixel, each load waiting on the one before.
  *
  * Every destination pixel is written, and with what those kernels write: the frame pixel where a
- * tap names one inside the frame it is handed, and @p deflt everywhere else. A caller that wants
- * the three- and N-camera kernels' black passes a zero @p deflt.
+ * tap names one inside the frame it is handed, and remap_default<T_out>(@p deflt) everywhere
+ * else, which is @p deflt itself where the frames are the canvas's type and transparent zero for
+ * packed frames. A caller that wants the three- and N-camera kernels' black passes a zero
+ * @p deflt.
  *
  * Compiled from the CUDA sources for the pixel types those kernels are.
  *

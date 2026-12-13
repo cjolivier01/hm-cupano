@@ -2323,4 +2323,152 @@ TEST(HardSeamTapsTest, PaddedRowsAreRenderedFromTheTable) {
   check_padded_rows<uchar4, float4, uchar4>();
   check_padded_rows<float4, float4, float4>();
 }
+
+//------------------------------------------------------------------------------
+// The tapped kernel against its table
+//------------------------------------------------------------------------------
+
+// What the canvas holds for a frame pixel: the pixel itself, or for packed frames the half4 the
+// remap kernels unpack one to (perform_cast<half4>(Rgb10A2), cudaUtils.cuh).
+template <typename T_out, typename T>
+T_out on_canvas(const T& pixel) {
+  if constexpr (std::is_same_v<T, Rgb10A2>) {
+    constexpr float scale = 255.0f / 1023.0f;
+    return T_out{
+        __float2half(static_cast<float>(pixel.value & 1023u) * scale),
+        __float2half(static_cast<float>((pixel.value >> 10) & 1023u) * scale),
+        __float2half(static_cast<float>((pixel.value >> 20) & 1023u) * scale),
+        __float2half(255.0f)};
+  } else {
+    return pixel;
+  }
+}
+
+// The comparisons with the other kernels take their tables from upload_hard_seam_taps(), which
+// writes a tap only for a camera the launch has and a map entry a tap can hold, so there the
+// kernel meets nothing else. Here the table is written by hand and the canvas is worked out from
+// it and the frames alone: the pixel a tap names where it names one of the launch's cameras
+// inside that camera's frame, and the default pixel for everything else - no tap, another word
+// with its sign bit set, a camera the launch was not handed, a column or a row past that
+// camera's frame, which another camera's larger frame may well have. Frames are passed for every
+// camera a tap can number, whatever the launch is told it has, so a kernel that looked at one
+// past its count would find a pixel there and show it. Every count from two to the limit is
+// launched, which is every kernel compiled for the pair, and one launched in another's place has
+// a camera too many or too few. The canvas's rows are padded and start out dirty.
+template <typename T, typename T_out = T>
+void check_against_the_table() {
+  EXPECT_TRUE((kHardSeamTaps<T, T_out>));
+  std::vector<Camera> cameras;
+  std::vector<std::vector<T>> host;
+  std::vector<OnDevice<T>> storage;
+  std::vector<CudaSurface<T>> frames;
+  for (int i = 0; i < kLoneTapCameraLimit; ++i) {
+    const Camera c = camera(i);
+    cameras.push_back(c);
+    host.push_back(host_frames<T>(c, i, 0, Fill::kBits));
+    storage.push_back(on_device(host.back()));
+    frames.push_back(
+        CudaSurface<T>{
+            storage.back().get(),
+            static_cast<uint32_t>(c.frame_w),
+            static_cast<uint32_t>(c.frame_h),
+            static_cast<uint32_t>(row_length(c, i) * sizeof(T))});
+  }
+
+  constexpr int kWidth = 67, kHeight = 31, kRow = kWidth + 5;
+  std::vector<int> taps(kWidth * kHeight);
+  for (int k = 0; k < kWidth * kHeight; ++k) {
+    const int i = (5 * k + k / 11) % kLoneTapCameraLimit;
+    const Camera& c = cameras[i];
+    const int x = (37 * k) % c.frame_w, y = (53 * k) % c.frame_h;
+    switch (k % 7) {
+      case 0:
+        taps[k] = kNoLoneTap;
+        break;
+      case 1:
+        taps[k] = lone_tap(i, x, y) | INT_MIN;
+        break;
+      case 5:
+        taps[k] = lone_tap(i, c.frame_w + k % 3, y);
+        break;
+      case 6:
+        taps[k] = lone_tap(i, x, c.frame_h + k % 2);
+        break;
+      default:
+        taps[k] = lone_tap(i, x, y);
+    }
+  }
+  const OnDevice<int> d_taps = on_device(taps);
+
+  T deflt;
+  set_bits(24u, deflt);
+  // remap_default<T_out>(deflt): the default itself, or transparent zero for packed frames.
+  std::vector<unsigned char> blank(sizeof(T_out), 0);
+  if constexpr (std::is_same_v<T, T_out>)
+    std::memcpy(blank.data(), &deflt, sizeof(T));
+
+  for (int n = 2; n <= kLoneTapCameraLimit; ++n) {
+    SCOPED_TRACE(::testing::Message() << n << " cameras");
+    const std::vector<unsigned char> untouched(static_cast<size_t>(kRow) * kHeight * kBatch * sizeof(T_out), 0xA5);
+    const OnDevice<unsigned char> buffer = on_device(untouched);
+    const CudaSurface<T_out> canvas{
+        reinterpret_cast<T_out*>(buffer.get()),
+        static_cast<uint32_t>(kWidth),
+        static_cast<uint32_t>(kHeight),
+        static_cast<uint32_t>(kRow * sizeof(T_out))};
+    ASSERT_EQ(
+        cudaSuccess,
+        (batched_remap_hard_seam_taps<T, T_out>(frames.data(), n, deflt, d_taps.get(), canvas, kBatch, nullptr)));
+    ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+    std::vector<unsigned char> stitched(untouched.size());
+    ASSERT_EQ(cudaSuccess, cudaMemcpy(stitched.data(), buffer.get(), stitched.size(), cudaMemcpyDeviceToHost));
+
+    std::vector<unsigned char> expected = untouched;
+    long from_frames = 0, cameras_not_handed = 0, wrong = 0;
+    for (int image = 0; image < kBatch; ++image)
+      for (int y = 0; y < kHeight; ++y)
+        for (int x = 0; x < kWidth; ++x) {
+          const size_t at = ((static_cast<size_t>(image) * kHeight + y) * kRow + x) * sizeof(T_out);
+          std::memcpy(&expected[at], blank.data(), sizeof(T_out));
+          const int tap = taps[y * kWidth + x];
+          if (tap >= 0) {
+            const int i = lone_tap_camera(tap), sx = lone_tap_x(tap), sy = lone_tap_y(tap);
+            const bool inside = sx < cameras[i].frame_w && sy < cameras[i].frame_h;
+            if (i >= n) {
+              cameras_not_handed += inside;
+            } else if (inside) {
+              const T_out value = on_canvas<T_out>(
+                  host[i][(static_cast<size_t>(image) * cameras[i].frame_h + sy) * row_length(cameras[i], i) + sx]);
+              std::memcpy(&expected[at], &value, sizeof(T_out));
+              ++from_frames;
+            }
+          }
+          if (std::memcmp(&stitched[at], &expected[at], sizeof(T_out)) != 0 && wrong++ == 0)
+            ADD_FAILURE() << "image " << image << ", pixel (" << x << ", " << y << "), tap " << tap;
+        }
+    EXPECT_EQ(0, wrong) << "pixels that are not what the table says";
+    // The padding between the rows as well.
+    EXPECT_TRUE(stitched == expected);
+    // A table of one kind of entry would say little.
+    const long pixels = static_cast<long>(kBatch) * kWidth * kHeight;
+    EXPECT_GT(from_frames, pixels / 16);
+    EXPECT_LT(from_frames, pixels * 3 / 4);
+    if (n < kLoneTapCameraLimit) {
+      EXPECT_GT(cameras_not_handed, pixels / 64);
+    }
+  }
+}
+
+// The nine pixel pairs the kernel is compiled for, at each of the seven camera counts.
+TEST(HardSeamTapsTest, TheTappedKernelWritesWhatItsTableSays) {
+  check_against_the_table<uchar3>();
+  check_against_the_table<uchar4>();
+  check_against_the_table<float3>();
+  check_against_the_table<float4>();
+  check_against_the_table<half4>();
+  check_against_the_table<float1>();
+  check_against_the_table<uchar1>();
+  check_against_the_table<__half>();
+  check_against_the_table<Rgb10A2, half4>();
+}
 } // namespace

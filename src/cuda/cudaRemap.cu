@@ -390,7 +390,8 @@ __global__ void BatchedRemapHardSeamTapsKernel(
 
   const int tap = taps[y * static_cast<int>(dest.width) + x];
   if (tap >= 0) {
-    // No frames unless the tap names one of these cameras, and then nothing is read.
+    // src stays empty when the tap names none of these cameras. Its width and height are then
+    // zero, so nothing is read.
     const int camera = lone_tap_camera(tap);
     CudaSurface<T> src{};
 #pragma unroll
