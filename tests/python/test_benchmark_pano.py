@@ -340,6 +340,19 @@ def test_main_hands_blend_mode_and_borrowed_output_to_the_engines(
     ]
 
 
+def test_binaries_get_the_library_path_the_script_started_with(monkeypatch) -> None:
+    # What importing cv2 can leave behind: its own directory in front of what was there.
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/python/site-packages/cv2/../../lib:/opt/cuda/lib64")
+    monkeypatch.setattr(benchmark, "STARTUP_LD_LIBRARY_PATH", "/opt/cuda/lib64")
+    assert benchmark.binary_environment()["LD_LIBRARY_PATH"] == "/opt/cuda/lib64"
+    monkeypatch.setattr(benchmark, "STARTUP_LD_LIBRARY_PATH", None)
+    assert "LD_LIBRARY_PATH" not in benchmark.binary_environment()
+    # A command is run with that, and with the rest of the environment as it is.
+    monkeypatch.setenv("CUPANO_BENCHMARK_TEST", "kept")
+    show = "import os; print(os.environ.get('LD_LIBRARY_PATH'), os.environ['CUPANO_BENCHMARK_TEST'])"
+    assert benchmark.run_capture([sys.executable, "-c", show]).split() == ["None", "kept"]
+
+
 def test_failed_points_are_listed_with_the_last_line_they_left() -> None:
     def failed(configuration: str, engine: str, note: str, pixel_types: str = "u8-f32"):
         return benchmark.BenchmarkResult(

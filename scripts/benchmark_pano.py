@@ -14,11 +14,17 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable
 
-import cv2
-import numpy as np
-import torch
-import tifffile
-from PIL import Image
+# The library search path this script was started with. OpenCV's Python package puts its own
+# library directory at the front of LD_LIBRARY_PATH when it is imported, and a benchmark binary
+# started with that loads the package's OpenCV where the soname matches, in place of the one it
+# was built against. The binaries get this path instead (binary_environment()).
+STARTUP_LD_LIBRARY_PATH = os.environ.get("LD_LIBRARY_PATH")
+
+import cv2  # noqa: E402
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+import tifffile  # noqa: E402
+from PIL import Image  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -92,6 +98,16 @@ def two_image_config() -> BenchmarkConfig:
     return BenchmarkConfig("2x", 2, "2x", "two", False)
 
 
+def binary_environment() -> dict[str, str]:
+    """This process's environment, with the library search path it was started with."""
+    environment = dict(os.environ)
+    if STARTUP_LD_LIBRARY_PATH is None:
+        environment.pop("LD_LIBRARY_PATH", None)
+    else:
+        environment["LD_LIBRARY_PATH"] = STARTUP_LD_LIBRARY_PATH
+    return environment
+
+
 def run_capture(cmd: list[str], cwd: Path | None = None) -> str:
     print("EXEC:", " ".join(str(part) for part in cmd))
     proc = subprocess.run(
@@ -100,6 +116,7 @@ def run_capture(cmd: list[str], cwd: Path | None = None) -> str:
         check=False,
         text=True,
         capture_output=True,
+        env=binary_environment(),
     )
     output = proc.stdout + proc.stderr
     if proc.returncode != 0:
