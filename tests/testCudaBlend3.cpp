@@ -384,7 +384,7 @@ int main(int argc, char** argv) {
     return 1;
   }
   cv::Mat sample_img_image_1 = cv::imread(sample_img_image_1_path, cv::IMREAD_COLOR);
-  if (sample_img_image_0.empty()) {
+  if (sample_img_image_1.empty()) {
     std::cerr << "Unable to load image: " << sample_img_image_1_path << std::endl;
     return 1;
   }
