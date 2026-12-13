@@ -57,18 +57,34 @@ is first copied, all of it, into every thread's stack frame.
 - The tapped kernel against `batched_remap_hard_seam_kernel_2()` and `..._n()` on the same frames,
   maps and seam map, byte for byte: every compiled pixel pair, N of 2 to 8, labels in any order,
   labels no camera owns, a non-zero default pixel, unmapped entries and entries outside the frame.
+  Every pair launched there has to be one `kHardSeamTaps` names.
 - Each stitcher built twice, with the table taken away from one, over a hard seam and over
   minimized alpha and Laplacian blends, standard and compact workspaces, both three-camera routes.
   The canvases start dirty and must come back the same.
-- A table of no taps must leave a stitcher's canvas black, which shows the stitcher reads it.
+- A hard seam's frames hold bits rather than colours, in the kernel comparisons and in the
+  stitchers: hashed bytes, and one pixel in seven a negative zero, a quiet or a signalling NaN
+  with a payload, an infinity or a denormal, as a float and as a half, and as bytes an alpha that
+  is neither 0 nor 255. Both routes copy a pixel, so each of those has to come out as it went in.
+  A minimized blend's frames stay colours: the blend reads them too, and the Laplacian kernels
+  print a line for every alpha that is neither 0 nor 255.
+- A table of no taps must leave black wherever the hard seam is all there is: the whole canvas, or
+  under a minimized blend everything outside the region the blend writes. That shows the stitcher
+  reads the table, which a comparison of two routes cannot. There is one such test for each
+  stitcher and one for each three-camera route, over four pixel pairs, so a stitcher that stops
+  asking for the table, or a pair `kHardSeamTaps` leaves out, fails the test of every stitcher it
+  sends by the seam map.
 - Frames wider than a tap can address must go by the seam map and give the same bytes.
 - A seam map that stops short of the canvas is stretched over it before the two- and N-camera
   stitchers upload it, and the table has to come from the stretched map.
 - A blend asked to minimize over a rig it cannot minimize over keeps no seam map and no table, and
-  stitches what a blend that was never asked to does.
+  stitches what a blend that was never asked to does. It is refused in two ways, and both are
+  tested: its region is most of the canvas, or the region is small and the hard baseline would
+  leave holes outside it.
+- A hard seam asked to minimize is a hard seam like any other, over a rig a blend minimizes over
+  and over one no blend does: it keeps its table, reads it, and stitches the host's canvas.
 - Each stitcher's hard seam against the canvas worked out on the host, which is the one check here
-  that is not of one route against another: two cameras, three by both routes, and N of 1, 4, 8
-  and 9, of which 1 and 9 have no table.
+  that is not of one route against another: `uchar4`, `float4` and `half4` frames of bits, two
+  cameras, three by both routes, and N of 1, 4, 8 and 9, of which 1 and 9 have no table.
 - `hard_seam_taps_cover()` at its limits, the entry point refusing frames it cannot serve, a null
   frame array and a null table, and a table only for the numbers of cameras the kernel takes.
 - No table and no exception from a seam map or remap maps that are not as a stitcher uploads them,

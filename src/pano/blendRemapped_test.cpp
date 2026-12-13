@@ -4,6 +4,7 @@
 #include <array>
 #include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <functional>
 #include <initializer_list>
@@ -199,7 +200,7 @@ Rig warped_rig(int n) {
 // by the camera that owns it. So the seams are eight columns apart in the middle of a canvas 520
 // wide, the first and last cameras' grids cover everything outside that region, and unmapped
 // entries stay inside it. The cameras between keep grids that stop short of the top and bottom.
-Rig minimized_rig(int n) {
+Rig minimized_rig(int n, cv::Range unmapped_columns = cv::Range(225, 295)) {
   std::vector<Camera> cameras;
   for (int i = 0; i < n; ++i) {
     Camera c = camera(i);
@@ -214,7 +215,13 @@ Rig minimized_rig(int n) {
     }
     cameras.push_back(c);
   }
-  return rig_of(std::move(cameras), 236, 8, cv::Range(225, 295));
+  return rig_of(std::move(cameras), 236, 8, unmapped_columns);
+}
+
+// The same rig with unmapped entries outside that region as well. The hard baseline would leave
+// holes there, so no blend minimizes over it.
+Rig holed_rig(int n) {
+  return minimized_rig(n, cv::Range(0, INT_MAX));
 }
 
 // The first camera's frame is a column wider than a tap can address, and a column of its grid
@@ -281,14 +288,39 @@ void set_pixel(unsigned k, half4& p) {
 void set_pixel(unsigned k, Rgb10A2& p) {
   p.value = k * 2654435761u;
 }
-// Any other type: bytes. Only a hard seam is handed these, and it copies a pixel as it is.
+
+// A frame pixel of any type as bits rather than as a colour. A hard seam copies pixels, so it has
+// to hand back whatever it is given: bytes from a hash, and one pixel in seven a pattern that
+// arithmetic would not leave alone. Read as floats those are a negative zero, a quiet and a
+// signalling NaN with payloads, an infinity and denormals; read as halves, the same kinds; read
+// as bytes, alphas that are neither 0 nor 255.
 template <typename T>
-void set_pixel(unsigned k, T& p) {
+void set_bits(unsigned k, T& p) {
+  static constexpr uint32_t kPatterns[] = {
+      0x80000000u, // A float -0. Halves +0 and -0.
+      0x00008000u, // A float denormal. Halves -0 and +0.
+      0x7FC00001u, // A float quiet NaN. A half denormal and a half quiet NaN.
+      0x7F807D01u, // A float signalling NaN. A half signalling NaN and a half quiet NaN.
+      0xFF800000u, // A float -infinity. A half +0 and a half NaN with its sign set.
+      0xFC007C00u, // Halves +infinity and -infinity.
+      0x00000001u}; // A float denormal. A half denormal and a half +0.
+  const bool pattern = k % 7 == 3;
+  const uint32_t bits = kPatterns[(k / 7) % std::size(kPatterns)];
   unsigned char bytes[sizeof(T)];
   for (size_t j = 0; j < sizeof(T); ++j)
-    bytes[j] = static_cast<unsigned char>((k * 2654435761u + static_cast<unsigned>(j) * 40503u) >> 11);
+    bytes[j] = static_cast<unsigned char>(
+        pattern ? bits >> (8 * (j % 4)) : (k * 2654435761u + static_cast<unsigned>(j) * 40503u) >> 11);
   std::memcpy(&p, bytes, sizeof(T));
 }
+// A type with no colours above is handed to a hard seam only, and gets bits either way.
+template <typename T>
+void set_pixel(unsigned k, T& p) {
+  set_bits(k, p);
+}
+
+// What a test's frames hold: colours for a blend, which does arithmetic on them, and bits for a
+// hard seam.
+enum class Fill { kColours, kBits };
 
 // Camera i's images for one process() call, two of them, in rows longer than the frame is wide
 // by an amount that depends on the camera.
@@ -296,15 +328,19 @@ int row_length(const Camera& c, int i) {
   return c.frame_w + 3 + i;
 }
 template <typename T>
-std::vector<T> host_frames(const Camera& c, int i, int frame) {
+std::vector<T> host_frames(const Camera& c, int i, int frame, Fill fill = Fill::kColours) {
   const int row = row_length(c, i);
   std::vector<T> host(static_cast<size_t>(row) * c.frame_h * kBatch);
   for (int b = 0; b < kBatch; ++b)
     for (int y = 0; y < c.frame_h; ++y)
-      for (int x = 0; x < c.frame_w; ++x)
-        set_pixel(
-            static_cast<unsigned>(((frame * 8 + i) * kBatch + b) * 4099 + y * 131 + x),
-            host[(static_cast<size_t>(b) * c.frame_h + y) * row + x]);
+      for (int x = 0; x < c.frame_w; ++x) {
+        const unsigned k = static_cast<unsigned>(((frame * 8 + i) * kBatch + b) * 4099 + y * 131 + x);
+        T& pixel = host[(static_cast<size_t>(b) * c.frame_h + y) * row + x];
+        if (fill == Fill::kBits)
+          set_bits(k, pixel);
+        else
+          set_pixel(k, pixel);
+      }
   return host;
 }
 
@@ -346,11 +382,11 @@ template <typename T>
 struct Frames {
   std::vector<std::unique_ptr<CudaMat<T>>> storage, views;
   std::vector<const CudaMat<T>*> ptrs;
-  void fill(const std::vector<Camera>& cameras, int frame) {
+  void fill(const std::vector<Camera>& cameras, int frame, Fill fill = Fill::kColours) {
     for (int i = 0; i < static_cast<int>(cameras.size()); ++i) {
       const Camera& c = cameras[i];
       const int row = row_length(c, i);
-      const std::vector<T> host = host_frames<T>(c, i, frame);
+      const std::vector<T> host = host_frames<T>(c, i, frame, fill);
       storage.push_back(std::make_unique<CudaMat<T>>(kBatch, row, c.frame_h));
       ASSERT_EQ(
           cudaSuccess,
@@ -382,26 +418,35 @@ std::unique_ptr<CudaMat<typename Pano::Pipeline>> larger_canvas(const Pano& pano
   return canvas;
 }
 
+// What the frames of a comparison hold. A blend's are colours. A hard seam's are bits, unless its
+// stitchers minimize a blend: the blend reads the same frames, does arithmetic on them, and its
+// Laplacian kernels report every alpha that is neither 0 nor 255.
+template <class Pano>
+Fill frames_for(const Pano& pano, bool hard_seam) {
+  return hard_seam && !pano.minimizes_blend() ? Fill::kBits : Fill::kColours;
+}
+
 // Three frames through each of two stitchers, so the second and third start from whatever the
 // first left in the scratch. `run` is (stitcher, inputs, stream, canvas) -> the stitcher's
-// process(). The stitchers allocate their canvases, or with `own_canvas` are handed dirty ones.
+// process(). A blend's stitchers allocate their canvases, and with `hard_seam` the canvases are
+// handed in dirty.
 template <typename T_input, class Pano, class Run>
 void expect_the_same_bytes(
     Pano& first,
     Pano& second,
     const std::vector<Camera>& cameras,
     Run run,
-    bool own_canvas = false) {
+    bool hard_seam = false) {
   ASSERT_TRUE(first.status().ok()) << first.status().message();
   ASSERT_TRUE(second.status().ok()) << second.status().message();
   cudaStream_t stream;
   ASSERT_EQ(cudaSuccess, cudaStreamCreate(&stream));
   for (int frame = 0; frame < 3; ++frame) {
     Frames<T_input> inputs;
-    inputs.fill(cameras, frame);
+    inputs.fill(cameras, frame, frames_for(first, hard_seam));
     ASSERT_FALSE(::testing::Test::HasFatalFailure());
-    auto new_result = run(first, inputs.ptrs, stream, own_canvas ? dirty_canvas(first) : nullptr);
-    auto old_result = run(second, inputs.ptrs, stream, own_canvas ? dirty_canvas(second) : nullptr);
+    auto new_result = run(first, inputs.ptrs, stream, hard_seam ? dirty_canvas(first) : nullptr);
+    auto old_result = run(second, inputs.ptrs, stream, hard_seam ? dirty_canvas(second) : nullptr);
     ASSERT_TRUE(new_result.ok()) << new_result.status().message();
     ASSERT_TRUE(old_result.ok()) << old_result.status().message();
     ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(stream));
@@ -426,7 +471,7 @@ void expect_the_same_bytes_without(
     Pano& without,
     const std::vector<Camera>& cameras,
     Run run,
-    bool own_canvas = false) {
+    bool hard_seam = false) {
   ASSERT_TRUE(with_table.status().ok()) << with_table.status().message();
   ASSERT_TRUE(without.status().ok()) << without.status().message();
   // Without the table in the first there is nothing to compare, and with it in the second the
@@ -434,12 +479,14 @@ void expect_the_same_bytes_without(
   ASSERT_TRUE((with_table.*table)() != nullptr);
   ASSERT_TRUE((without.*table)() != nullptr);
   if constexpr (std::is_same_v<T_input, float4> || std::is_same_v<T_input, half4>) {
-    // These frames hold negative zeros. A blend makes a lone camera's positive on either route and
-    // a hard seam copies them on either, and the comparison says so only if lone taps land on some.
-    EXPECT_GT(taps_on_negative_zeros<T_input>(*(with_table.*table)(), cameras), 0u);
+    // Frames of colours hold negative zeros. A blend makes a lone camera's positive on either
+    // route and a hard seam copies them on either, and the comparison says so only if lone taps
+    // land on some. Frames of bits hold one, or a pattern as awkward, at one pixel in seven.
+    if (frames_for(with_table, hard_seam) == Fill::kColours)
+      EXPECT_GT(taps_on_negative_zeros<T_input>(*(with_table.*table)(), cameras), 0u);
   }
   (without.*table)().reset();
-  expect_the_same_bytes<T_input>(with_table, without, cameras, run, own_canvas);
+  expect_the_same_bytes<T_input>(with_table, without, cameras, run, hard_seam);
   if (table == &Pano::blend_taps) {
     // A stitcher that has its table and remaps first all the same writes these bytes too. A frame
     // that remaps clears the scratch the first time and says so; one that reads the cameras
@@ -1329,9 +1376,9 @@ struct DeviceRig {
   std::unique_ptr<CudaMat<unsigned char>> labels;
 };
 
-// The tapped kernel against one that reads the seam map and the maps, into canvases that start
-// out as neither's output and have rows longer than the canvas is wide. `map_kernel` is (frames,
-// device rig, canvas) -> that kernel, launched and finished.
+// The tapped kernel against one that reads the seam map and the maps, over frames of bits, into
+// canvases that start out as neither's output and have rows longer than the canvas is wide.
+// `map_kernel` is (frames, device rig, canvas) -> that kernel, launched and finished.
 template <typename T, typename T_out, class MapKernel>
 void expect_the_map_kernels_bytes(
     const Rig& rig,
@@ -1339,6 +1386,9 @@ void expect_the_map_kernels_bytes(
     const std::vector<unsigned char>& camera_labels,
     T deflt,
     MapKernel map_kernel) {
+  // The stitchers take the tapped route for the pairs kHardSeamTaps names. Those have to be the
+  // pairs the kernel is compiled for, which are the ones launched here.
+  EXPECT_TRUE((kHardSeamTaps<T, T_out>));
   const int n = static_cast<int>(rig.cameras.size());
   std::vector<OnDevice<T>> storage;
   std::vector<CudaSurface<T>> frames;
@@ -1346,7 +1396,7 @@ void expect_the_map_kernels_bytes(
   DeviceRig device;
   for (int i = 0; i < n; ++i) {
     const Camera& c = rig.cameras[i];
-    storage.push_back(on_device(host_frames<T>(c, i, 0)));
+    storage.push_back(on_device(host_frames<T>(c, i, 0, Fill::kBits)));
     frames.push_back(
         CudaSurface<T>{
             storage.back().get(),
@@ -1409,8 +1459,9 @@ cv::Mat seam_labels(const Rig& rig, Relabel relabel) {
   return labels;
 }
 
-// Against the two-camera kernel: labels that are not the cameras' numbers, and a default that is
-// not zero. With the same label twice, the first camera owns it.
+// Against the two-camera kernel: labels that are not the cameras' numbers, and a default pixel
+// that is not zero, and is a signalling NaN where the type has floats. With the same label twice,
+// the first camera owns it.
 template <typename T, typename T_out = T>
 void check_against_the_two_camera_kernel(std::array<unsigned char, 2> camera_labels = {7, 3}) {
   const Rig rig = warped_rig(2);
@@ -1418,7 +1469,7 @@ void check_against_the_two_camera_kernel(std::array<unsigned char, 2> camera_lab
     return stray ? static_cast<unsigned char>(9) : camera_labels[camera];
   });
   T deflt;
-  set_pixel(12345u, deflt);
+  set_bits(24u, deflt);
   expect_the_map_kernels_bytes<T, T_out>(
       rig,
       labels,
@@ -1585,7 +1636,9 @@ TEST(HardSeamTapsTest, NoTableFromASeamMapOrMapsThatAreNotAsUploaded) {
 
 // A hard seam, and the blends that leave everything outside the seam region to one. The canvases
 // are handed in dirty: the kernels that go by the maps write every pixel or come after a clear,
-// and the tapped one has to write every pixel.
+// and the tapped one has to write every pixel. A hard seam's frames hold bits: both routes copy
+// a pixel, so a negative zero, a NaN's payload and an alpha of 127 have to come out as they went
+// in. A minimized blend's frames stay colours, because the blend reads them as well.
 struct SeamCase {
   const char* name;
   BlendSettings blend;
@@ -1675,7 +1728,9 @@ TEST(HardSeamTapsTest, NCamerasGetTheSeamMapsBytes) {
 
 // A blend asked to minimize over a rig it cannot minimize over blends the whole canvas, and then
 // nothing renders a hard baseline. Such a stitcher keeps neither the seam map nor its table, and
-// stitches what one that was never asked to minimize does.
+// stitches what one that was never asked to minimize does. A blend is refused in two ways: its
+// region comes out as most of the canvas, or it comes out small and the hard baseline would leave
+// holes outside it.
 template <class Pano, class Run>
 void expect_no_hard_seam_without_a_baseline(Pano& asked, Pano& plain, const std::vector<Camera>& cameras, Run run) {
   ASSERT_TRUE(asked.status().ok()) << asked.status().message();
@@ -1685,42 +1740,52 @@ void expect_no_hard_seam_without_a_baseline(Pano& asked, Pano& plain, const std:
   expect_the_same_bytes<uchar4>(asked, plain, cameras, run);
 }
 TEST(HardSeamTapsTest, ABlendThatDoesNotMinimizeKeepsNoHardSeam) {
-  for (const BlendSettings& blend : {BlendSettings::Alpha(0.2f), BlendSettings(3)}) {
-    SCOPED_TRACE(blend.mode == BlendMode::kAlpha ? "alpha" : "three levels");
-    {
-      SCOPED_TRACE("two cameras");
-      const Rig rig = warped_rig(2);
-      const ControlMasks m = two_camera_masks(rig.masks);
-      Pano2<uchar4, float4> asked(kBatch, blend, m, true, /*minimize_blend=*/true, 0, false),
-          plain(kBatch, blend, m, true, /*minimize_blend=*/false, 0, false);
-      expect_no_hard_seam_without_a_baseline(asked, plain, rig.cameras, run_two);
+  for (bool holed : {false, true})
+    for (const BlendSettings& blend : {BlendSettings::Alpha(0.2f), BlendSettings(3)}) {
+      SCOPED_TRACE(
+          ::testing::Message() << (holed ? "holes outside the region, " : "a region too large, ")
+                               << (blend.mode == BlendMode::kAlpha ? "alpha" : "three levels"));
+      const auto refused_rig = [&](int n) { return holed ? holed_rig(n) : warped_rig(n); };
+      {
+        SCOPED_TRACE("two cameras");
+        const Rig rig = refused_rig(2);
+        const ControlMasks m = two_camera_masks(rig.masks);
+        Pano2<uchar4, float4> asked(kBatch, blend, m, true, /*minimize_blend=*/true, 0, false),
+            plain(kBatch, blend, m, true, /*minimize_blend=*/false, 0, false);
+        expect_no_hard_seam_without_a_baseline(asked, plain, rig.cameras, run_two);
+      }
+      for (bool fused : {false, true}) {
+        SCOPED_TRACE(fused ? "three cameras, fused remap" : "three cameras, reference remap");
+        const Rig rig = refused_rig(3);
+        const ControlMasks3 m = three_camera_masks(rig.masks);
+        Pano3<uchar4, float4> asked(kBatch, blend, m, true, 0, /*minimize_blend=*/true, false),
+            plain(kBatch, blend, m, true, 0, /*minimize_blend=*/false, false);
+        expect_no_hard_seam_without_a_baseline(asked, plain, rig.cameras, run_three(fused));
+      }
+      {
+        SCOPED_TRACE("N cameras");
+        const Rig rig = refused_rig(4);
+        PanoN<uchar4, float4> asked(kBatch, blend, rig.masks, /*minimize_blend=*/true, true, 0, false),
+            plain(kBatch, blend, rig.masks, /*minimize_blend=*/false, true, 0, false);
+        expect_no_hard_seam_without_a_baseline(asked, plain, rig.cameras, run_n);
+      }
     }
-    for (bool fused : {false, true}) {
-      SCOPED_TRACE(fused ? "three cameras, fused remap" : "three cameras, reference remap");
-      const Rig rig = warped_rig(3);
-      const ControlMasks3 m = three_camera_masks(rig.masks);
-      Pano3<uchar4, float4> asked(kBatch, blend, m, true, 0, /*minimize_blend=*/true, false),
-          plain(kBatch, blend, m, true, 0, /*minimize_blend=*/false, false);
-      expect_no_hard_seam_without_a_baseline(asked, plain, rig.cameras, run_three(fused));
-    }
-    {
-      SCOPED_TRACE("N cameras");
-      const Rig rig = warped_rig(4);
-      PanoN<uchar4, float4> asked(kBatch, blend, rig.masks, /*minimize_blend=*/true, true, 0, false),
-          plain(kBatch, blend, rig.masks, /*minimize_blend=*/false, true, 0, false);
-      expect_no_hard_seam_without_a_baseline(asked, plain, rig.cameras, run_n);
-    }
-  }
 }
 
-// None of the comparisons above says anything about a stitcher that never reads its table. One
-// whose table names no camera anywhere has to write a black canvas.
+// None of the comparisons above says anything about a stitcher that never reads its table: two
+// that both go by the seam map agree as well. So a stitcher is handed a table that names no
+// camera anywhere, and has to leave black wherever the hard seam is all there is: the whole
+// canvas, or under a minimized blend everything outside the region the blend writes.
 template <typename T_input, class Pano, class Run>
 void expect_black_from_an_empty_table(Pano& pano, const std::vector<Camera>& cameras, Run run) {
+  using Pixel = typename Pano::Pipeline;
   ASSERT_TRUE(pano.status().ok()) << pano.status().message();
   ASSERT_TRUE(pano.hard_seam_taps() != nullptr);
-  pano.hard_seam_taps() = std::make_unique<CudaMat<int>>(
-      cv::Mat(pano.canvas_height(), pano.canvas_width(), CV_32S, cv::Scalar(kNoLoneTap)));
+  const int width = pano.canvas_width(), height = pano.canvas_height();
+  pano.hard_seam_taps() = std::make_unique<CudaMat<int>>(cv::Mat(height, width, CV_32S, cv::Scalar(kNoLoneTap)));
+  // The blend's region has to leave a good part of the canvas to the hard seam.
+  const cv::Rect blended = pano.minimizes_blend() ? pano.write_roi_canvas() : cv::Rect();
+  ASSERT_LT(blended.area(), width * height * 3 / 4);
   Frames<T_input> inputs;
   inputs.fill(cameras, 0);
   ASSERT_FALSE(::testing::Test::HasFatalFailure());
@@ -1728,38 +1793,84 @@ void expect_black_from_an_empty_table(Pano& pano, const std::vector<Camera>& cam
   ASSERT_TRUE(result.ok()) << result.status().message();
   ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
   const auto canvas = result.ConsumeValueOrDie();
+  ASSERT_EQ(static_cast<size_t>(kBatch) * width * height * sizeof(Pixel), canvas->size());
   std::vector<unsigned char> host(canvas->size());
   ASSERT_EQ(cudaSuccess, cudaMemcpy(host.data(), canvas->data(), host.size(), cudaMemcpyDeviceToHost));
-  EXPECT_EQ(host, std::vector<unsigned char>(host.size(), 0));
+  long lit = 0;
+  for (int image = 0; image < kBatch; ++image)
+    for (int y = 0; y < height; ++y)
+      for (int x = 0; x < width; ++x) {
+        const unsigned char* pixel = &host[((static_cast<size_t>(image) * height + y) * width + x) * sizeof(Pixel)];
+        lit += !blended.contains(cv::Point(x, y)) &&
+            std::any_of(pixel, pixel + sizeof(Pixel), [](unsigned char v) { return v != 0; });
+      }
+  EXPECT_EQ(0, lit);
+}
+
+// A hard seam, and the baseline of a minimized blend: the same render, reached another way.
+const std::vector<SeamCase>& table_cases() {
+  static const std::vector<SeamCase> cases = {
+      {"hard seam", BlendSettings(0), false}, {"minimized alpha", BlendSettings::Alpha(0.2f), true}};
+  return cases;
 }
 
 template <typename P, typename C, typename T_input>
-void check_the_stitchers_read_their_tables() {
-  const BlendSettings hard_seam(0);
-  {
-    SCOPED_TRACE("two cameras");
-    const Rig rig = warped_rig(2);
-    Pano2<P, C> pano(kBatch, hard_seam, two_camera_masks(rig.masks), true, false, 0, false);
+void check_two_cameras_read_their_table() {
+  for (const SeamCase& seam : table_cases()) {
+    SCOPED_TRACE(seam.name);
+    const Rig rig = rig_for(seam, 2);
+    Pano2<P, C> pano(kBatch, seam.blend, two_camera_masks(rig.masks), true, seam.minimize, 0, false);
+    ASSERT_EQ(seam.minimize, pano.minimizes_blend());
     expect_black_from_an_empty_table<T_input>(pano, rig.cameras, run_two);
   }
-  for (bool fused : {false, true}) {
-    SCOPED_TRACE(fused ? "three cameras, fused remap" : "three cameras, reference remap");
-    const Rig rig = warped_rig(3);
-    Pano3<P, C> pano(kBatch, hard_seam, three_camera_masks(rig.masks), true, 0, false, false);
+}
+template <typename P, typename C, typename T_input>
+void check_three_cameras_read_their_table(bool fused) {
+  for (const SeamCase& seam : table_cases()) {
+    SCOPED_TRACE(seam.name);
+    const Rig rig = rig_for(seam, 3);
+    Pano3<P, C> pano(kBatch, seam.blend, three_camera_masks(rig.masks), true, 0, seam.minimize, false);
+    ASSERT_EQ(seam.minimize, pano.minimizes_blend());
     expect_black_from_an_empty_table<T_input>(pano, rig.cameras, run_three(fused));
   }
-  {
-    SCOPED_TRACE("N cameras");
-    const Rig rig = warped_rig(4);
-    PanoN<P, C> pano(kBatch, hard_seam, rig.masks, false, true, 0, false);
+}
+template <typename P, typename C, typename T_input>
+void check_n_cameras_read_their_table() {
+  for (const SeamCase& seam : table_cases()) {
+    SCOPED_TRACE(seam.name);
+    const Rig rig = rig_for(seam, 4);
+    PanoN<P, C> pano(kBatch, seam.blend, rig.masks, seam.minimize, true, 0, false);
+    ASSERT_EQ(seam.minimize, pano.minimizes_blend());
     expect_black_from_an_empty_table<T_input>(pano, rig.cameras, run_n);
   }
 }
-TEST(HardSeamTapsTest, TheStitchersReadTheirTables) {
-  check_the_stitchers_read_their_tables<uchar4, float4, uchar4>();
-  check_the_stitchers_read_their_tables<half4, half4, half4>();
-  check_the_stitchers_read_their_tables<half4, half4, Rgb10A2>();
-  check_the_stitchers_read_their_tables<float4, float4, float4>();
+
+// One test a stitcher, and one for each remap route of the three-camera stitcher, over every
+// pixel pair the tests above put through a stitcher. A pair kHardSeamTaps leaves out, or a
+// stitcher that stops asking, fails the test of each stitcher it sends by the seam map.
+TEST(HardSeamTapsTest, TwoCamerasReadTheirTable) {
+  check_two_cameras_read_their_table<uchar4, float4, uchar4>();
+  check_two_cameras_read_their_table<half4, half4, half4>();
+  check_two_cameras_read_their_table<half4, half4, Rgb10A2>();
+  check_two_cameras_read_their_table<float4, float4, float4>();
+}
+TEST(HardSeamTapsTest, ThreeCamerasReadTheirTableOnTheReferenceRoute) {
+  check_three_cameras_read_their_table<uchar4, float4, uchar4>(false);
+  check_three_cameras_read_their_table<half4, half4, half4>(false);
+  check_three_cameras_read_their_table<half4, half4, Rgb10A2>(false);
+  check_three_cameras_read_their_table<float4, float4, float4>(false);
+}
+TEST(HardSeamTapsTest, ThreeCamerasReadTheirTableOnTheFusedRoute) {
+  check_three_cameras_read_their_table<uchar4, float4, uchar4>(true);
+  check_three_cameras_read_their_table<half4, half4, half4>(true);
+  check_three_cameras_read_their_table<half4, half4, Rgb10A2>(true);
+  check_three_cameras_read_their_table<float4, float4, float4>(true);
+}
+TEST(HardSeamTapsTest, NCamerasReadTheirTable) {
+  check_n_cameras_read_their_table<uchar4, float4, uchar4>();
+  check_n_cameras_read_their_table<half4, half4, half4>();
+  check_n_cameras_read_their_table<half4, half4, Rgb10A2>();
+  check_n_cameras_read_their_table<float4, float4, float4>();
 }
 
 // The stitcher that still has its table has to notice the frame and go by the maps as well: from
@@ -1825,13 +1936,15 @@ TEST(HardSeamTapsTest, ASeamMapShortOfTheCanvasIsStretchedFirst) {
 
 // The comparisons above are of one route with another. This one is with the canvas worked out
 // here: each pixel from the camera its label names, through that camera's maps, and black where
-// that gives no frame pixel. The images of a batch follow one another.
-std::vector<uchar4> host_hard_seam(const Rig& rig, int frame) {
+// that gives no frame pixel. The images of a batch follow one another. The frames are bits, and
+// the canvas has to hold them as the frames did.
+template <typename T>
+std::vector<T> host_hard_seam(const Rig& rig, int frame) {
   const cv::Mat& labels = rig.masks.whole_seam_mask_indexed;
-  std::vector<uchar4> canvas(static_cast<size_t>(kBatch) * labels.total(), uchar4{});
+  std::vector<T> canvas(static_cast<size_t>(kBatch) * labels.total(), T{});
   for (int i = 0; i < static_cast<int>(rig.cameras.size()); ++i) {
     const Camera& c = rig.cameras[i];
-    const std::vector<uchar4> frames = host_frames<uchar4>(c, i, frame);
+    const std::vector<T> frames = host_frames<T>(c, i, frame, Fill::kBits);
     for (int y = 0; y < c.grid_h; ++y)
       for (int x = 0; x < c.grid_w; ++x) {
         if (labels.at<unsigned char>(c.y + y, c.x + x) != i)
@@ -1849,18 +1962,19 @@ std::vector<uchar4> host_hard_seam(const Rig& rig, int frame) {
 
 template <class Pano, class Run>
 void expect_the_hosts_hard_seam(Pano& pano, const Rig& rig, Run run) {
+  using Pixel = typename Pano::Pipeline;
   ASSERT_TRUE(pano.status().ok()) << pano.status().message();
   for (int frame = 0; frame < 2; ++frame) {
-    Frames<uchar4> inputs;
-    inputs.fill(rig.cameras, frame);
+    Frames<Pixel> inputs;
+    inputs.fill(rig.cameras, frame, Fill::kBits);
     ASSERT_FALSE(::testing::Test::HasFatalFailure());
     auto result = run(pano, inputs.ptrs, nullptr, dirty_canvas(pano));
     ASSERT_TRUE(result.ok()) << result.status().message();
     ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
     const auto canvas = result.ConsumeValueOrDie();
-    const std::vector<uchar4> expected = host_hard_seam(rig, frame);
-    ASSERT_EQ(expected.size() * sizeof(uchar4), canvas->size());
-    std::vector<uchar4> stitched(expected.size());
+    const std::vector<Pixel> expected = host_hard_seam<Pixel>(rig, frame);
+    ASSERT_EQ(expected.size() * sizeof(Pixel), canvas->size());
+    std::vector<Pixel> stitched(expected.size());
     ASSERT_EQ(cudaSuccess, cudaMemcpy(stitched.data(), canvas->data(), canvas->size(), cudaMemcpyDeviceToHost));
     EXPECT_EQ(0, std::memcmp(stitched.data(), expected.data(), canvas->size())) << "frame=" << frame;
   }
@@ -1868,26 +1982,70 @@ void expect_the_hosts_hard_seam(Pano& pano, const Rig& rig, Run run) {
 
 // A tap numbers eight cameras and the kernel takes two or more, so an N-camera stitcher of one
 // camera or of nine keeps no table and goes by the seam map.
-TEST(HardSeamTapsTest, TheCanvasIsTheOneWorkedOutOnTheHost) {
+template <typename P, typename C>
+void check_the_hosts_hard_seam() {
   const BlendSettings hard_seam(0);
   {
     SCOPED_TRACE("two cameras");
     const Rig rig = warped_rig(2);
-    Pano2<uchar4, float4> pano(kBatch, hard_seam, two_camera_masks(rig.masks), true, false, 0, false);
+    Pano2<P, C> pano(kBatch, hard_seam, two_camera_masks(rig.masks), true, false, 0, false);
     expect_the_hosts_hard_seam(pano, rig, run_two);
   }
   for (bool fused : {false, true}) {
     SCOPED_TRACE(fused ? "three cameras, fused remap" : "three cameras, reference remap");
     const Rig rig = warped_rig(3);
-    Pano3<uchar4, float4> pano(kBatch, hard_seam, three_camera_masks(rig.masks), true, 0, false, false);
+    Pano3<P, C> pano(kBatch, hard_seam, three_camera_masks(rig.masks), true, 0, false, false);
     expect_the_hosts_hard_seam(pano, rig, run_three(fused));
   }
   for (int n : {1, 4, kLoneTapCameraLimit, kLoneTapCameraLimit + 1}) {
     SCOPED_TRACE(::testing::Message() << n << " cameras");
     const Rig rig = warped_rig(n);
-    PanoN<uchar4, float4> pano(kBatch, hard_seam, rig.masks, false, true, 0, false);
+    PanoN<P, C> pano(kBatch, hard_seam, rig.masks, false, true, 0, false);
     expect_the_hosts_hard_seam(pano, rig, run_n);
     EXPECT_EQ(n >= 2 && n <= kLoneTapCameraLimit, pano.hard_seam_taps() != nullptr);
+  }
+}
+TEST(HardSeamTapsTest, TheCanvasIsTheOneWorkedOutOnTheHost) {
+  check_the_hosts_hard_seam<uchar4, float4>();
+  check_the_hosts_hard_seam<float4, float4>();
+  check_the_hosts_hard_seam<half4, half4>();
+}
+
+// Asking a hard seam to minimize asks for nothing, since there is no blend to keep to a region.
+// Such a stitcher is a hard seam like any other, over a rig a blend minimizes over and over one
+// no blend does: it does not minimize, stitches the host's canvas, and reads its table to do so.
+template <class Pano, class Run>
+void expect_a_hard_seam_like_any_other(Pano& pano, const Rig& rig, Run run) {
+  ASSERT_TRUE(pano.status().ok()) << pano.status().message();
+  EXPECT_FALSE(pano.minimizes_blend());
+  expect_the_hosts_hard_seam(pano, rig, run);
+  expect_black_from_an_empty_table<typename Pano::Pipeline>(pano, rig.cameras, run);
+}
+TEST(HardSeamTapsTest, AHardSeamAskedToMinimizeIsAHardSeam) {
+  const BlendSettings hard_seam(0);
+  for (bool blends_minimize : {true, false}) {
+    SCOPED_TRACE(blends_minimize ? "a rig a blend minimizes over" : "a rig no blend minimizes over");
+    const auto a_rig = [&](int n) { return blends_minimize ? minimized_rig(n) : warped_rig(n); };
+    {
+      SCOPED_TRACE("two cameras");
+      const Rig rig = a_rig(2);
+      const ControlMasks m = two_camera_masks(rig.masks);
+      Pano2<uchar4, float4> pano(kBatch, hard_seam, m, true, /*minimize_blend=*/true, 0, false);
+      expect_a_hard_seam_like_any_other(pano, rig, run_two);
+    }
+    for (bool fused : {false, true}) {
+      SCOPED_TRACE(fused ? "three cameras, fused remap" : "three cameras, reference remap");
+      const Rig rig = a_rig(3);
+      const ControlMasks3 m = three_camera_masks(rig.masks);
+      Pano3<uchar4, float4> pano(kBatch, hard_seam, m, true, 0, /*minimize_blend=*/true, false);
+      expect_a_hard_seam_like_any_other(pano, rig, run_three(fused));
+    }
+    {
+      SCOPED_TRACE("N cameras");
+      const Rig rig = a_rig(4);
+      PanoN<uchar4, float4> pano(kBatch, hard_seam, rig.masks, /*minimize_blend=*/true, true, 0, false);
+      expect_a_hard_seam_like_any_other(pano, rig, run_n);
+    }
   }
 }
 
