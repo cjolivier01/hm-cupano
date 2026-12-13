@@ -1363,6 +1363,11 @@ cudaError_t cudaBatchedLaplacianBlendWithContext3(
 
   // --------------- Initialization: allocate buffers if needed ---------------
   if (!context.initialized) {
+    // A first call that failed further down left its extents latched, and comes back through
+    // here. The levels below are allocated and zeroed afresh, so the latch goes with the old
+    // ones and this call derives its own, as the two- and N-image blenders do.
+    for (std::vector<ImageExtent>& extents : context.levelExtents)
+      extents.clear();
     int maxLevels = context.numLevels;
     // Set up pyramid dimensions
     if (maxLevels < 1) {
