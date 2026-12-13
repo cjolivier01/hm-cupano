@@ -718,6 +718,61 @@ TEST(FeatherMaskTest, EightCamerasStayInRange) {
   }
 }
 
+// Where one camera alone has weight, normalizing divides that weight by itself, and the result has to be exactly one:
+// the blend kernels' shortcuts and the lone-tap table take a pixel for one camera's only at one, and the two-camera
+// kernel can lose an 8-bit canvas a count at a weight one float off it. cv::divide() does not promise one. In OpenCV
+// 4.8 on aarch64 it misses for about a third of the values, so that is where this test can fail; where the library
+// divides exactly it passes without the line that follows the division in build_weights().
+//
+// A round hole in each camera's map, on the side the other camera does not reach, gives the values: the camera tapers
+// toward the hole, so the ring around it holds about 150 different weights, each divided by itself.
+TEST(FeatherMaskTest, ALoneContributorWeighsExactlyOne) {
+  constexpr int W = 240, H = 96, kFootprint = 150, kHoleRadius = 12;
+  Rig rig = make_rig({{kFootprint, H}, {kFootprint, H}}, {{0, 0}, {W - kFootprint, 0}});
+  // The centres, each in its own camera's coordinates: canvas x = 40 and canvas x = 200.
+  const cv::Point holes[2] = {{40, H / 2}, {kFootprint - 40, H / 2}};
+  for (int i = 0; i < 2; ++i) {
+    for (int y = 0; y < H; ++y) {
+      for (int x = 0; x < kFootprint; ++x) {
+        const int dx = x - holes[i].x, dy = y - holes[i].y;
+        if (dx * dx + dy * dy <= kHoleRadius * kHoleRadius) {
+          rig.remap_x[i].at<uint16_t>(y, x) = kUnmapped;
+        }
+      }
+    }
+  }
+  const cv::Mat labels = vertical_seam(W, H, W / 2);
+
+  Params params;
+  params.fraction = 40.0f / static_cast<float>(kFootprint);
+  const Result r = build_weights(labels, rig.remap_x, rig.remap_y, rig.positions, 2, params);
+  ASSERT_TRUE(r.error.empty()) << r.error;
+  ASSERT_FALSE(r.hard);
+
+  // The rig is what the comment says: nothing in a hole, one camera beside it, two at the seam.
+  for (int i = 0; i < 2; ++i) {
+    const int cx = rig.positions[i].x + holes[i].x;
+    EXPECT_EQ(sum_at(r.weights, cx, H / 2), 0.0f) << "camera " << i << ", inside its hole";
+    EXPECT_GT(weight_at(r.weights, cx + kHoleRadius + 3, H / 2, i), 0.0f) << "camera " << i << ", beside its hole";
+    EXPECT_EQ(weight_at(r.weights, cx + kHoleRadius + 3, H / 2, 1 - i), 0.0f) << "camera " << i << ", beside its hole";
+  }
+  EXPECT_GT(weight_at(r.weights, W / 2, H / 2, 0), 0.0f);
+  EXPECT_GT(weight_at(r.weights, W / 2, H / 2, 1), 0.0f);
+
+  int lone = 0, not_one = 0;
+  for (int y = 0; y < H; ++y) {
+    for (int x = 0; x < W; ++x) {
+      const float w0 = weight_at(r.weights, x, y, 0), w1 = weight_at(r.weights, x, y, 1);
+      if ((w0 > 0.0f) != (w1 > 0.0f)) {
+        ++lone;
+        not_one += (w0 + w1 != 1.0f);
+      }
+    }
+  }
+  EXPECT_GT(lone, W * H / 2);
+  EXPECT_EQ(not_one, 0) << "of the " << lone << " pixels that one camera has to itself";
+}
+
 // A label with no pixels saturates one distance transform, at about 1.8e19 with the exact transform, 3.4e38 with the
 // fast one, never infinity, so both forms stay finite. What this pins is that an empty region produces a usable field
 // at all; the half-pixel offset that selecting preserves is pinned by TwoCameraProfileMatchesClosedForm.

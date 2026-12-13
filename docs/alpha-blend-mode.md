@@ -104,6 +104,16 @@ four-channel compute, and the two-image kernel takes a single-channel mask and s
 second weight as `1-m`. Normalizing once on the host makes all three consistent and makes the
 kernels' own normalization a no-op.
 
+A pixel with one contributor has to come out of that division at exactly one. The blend kernels'
+shortcuts and the lone-tap table take a pixel for one camera's only at one, and the three-image
+kernel asserts that no weight is above it. The two-image kernel takes the other weight as `1-m`
+and does not normalize, so at a weight one float off one it can land just under the camera's
+value where the other camera has data too, and the 8-bit store truncates that to a count less.
+`cv::divide` does not promise the one: OpenCV 4.8 on aarch64 returns something else for `x / x`,
+above it or below, for about a third of `x`, and a camera that tapers at its own footprint edge,
+with no other weight there, is such a quotient. `build_weights()` therefore sets those weights to
+one after dividing. An exact divide, numpy's among them, has no need of that.
+
 The field is built once at construction, on the full padded canvas and then cropped. Distance
 transforms are non-local, so building them from a blend-ROI crop would invent a boundary at the
 crop edge.

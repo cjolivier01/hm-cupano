@@ -304,8 +304,15 @@ Result build_weights(
   // nothing covers. Every plane is already zero there, so the result stays zero.
   cv::Mat divisor = total.clone();
   divisor.setTo(1.0f, total == 0.0f);
+  // cv::divide is not correctly rounded in every OpenCV build: 4.8 on aarch64 returns something other than one for
+  // x / x, above it or below, for about a third of x. A pixel with one contributor is such a quotient wherever that
+  // camera tapers at its own footprint edge. The blend kernels' shortcuts and the lone-tap table compare a weight with
+  // one, the three-image kernel asserts that none is above it, and the two-image kernel, which makes the other weight
+  // 1 - m, can lose an 8-bit canvas a count. So a plane that is the whole of the total gets its one after the division.
   for (cv::Mat& plane : planes) {
+    const cv::Mat whole = (plane == divisor);
     cv::divide(plane, divisor, plane);
+    plane.setTo(1.0f, whole);
   }
 
   cv::merge(planes, result.weights);
