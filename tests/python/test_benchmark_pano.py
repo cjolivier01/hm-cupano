@@ -19,6 +19,16 @@ def test_parse_uhd_sizes() -> None:
     assert benchmark.parse_size("7680x4320") == (7680, 4320)
 
 
+def test_default_sizes_end_with_uhd_and_match_the_makefile(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["benchmark_pano.py"])
+    sizes = benchmark.parse_args().sizes
+    assert sizes[-2:] == [(3840, 2160), (7680, 4320)]
+    # `make benchmark` always passes --sizes, so the Makefile's default is the one it runs.
+    makefile = (benchmark.REPO_ROOT / "Makefile").read_text()
+    (line,) = [line for line in makefile.splitlines() if line.startswith("BENCHMARK_SIZES ?=")]
+    assert [benchmark.parse_size(size) for size in line.split("?=")[1].split()] == sizes
+
+
 def test_selected_configurations_cover_specialized_and_generic_paths() -> None:
     configs = benchmark.selected_configurations(["2x", "3x", "nx"], [2, 3, 4])
     assert [config.label for config in configs] == ["2x", "3x", "n2", "n3", "n4"]
@@ -327,6 +337,35 @@ def test_main_hands_blend_mode_and_borrowed_output_to_the_engines(
     assert [(line[borrow - 1], line[borrow]) for line in table if line[:1] == ["256x32"]] == [
         ("u8-f32", "no"),
         ("rgb10-f16", "yes"),
+    ]
+
+
+def test_failed_points_are_listed_with_the_last_line_they_left() -> None:
+    def failed(configuration: str, engine: str, note: str, pixel_types: str = "u8-f32"):
+        return benchmark.BenchmarkResult(
+            7680, 4320, 6, configuration, engine, None, None, False, note, pixel_types=pixel_types
+        )
+
+    out_of_memory = "Command failed (1): test_cuda_blend_n --perf\nloading\nCUDA error: out of memory\n\n"
+    results = [
+        benchmark.BenchmarkResult(7680, 4320, 6, "2x", "cpp", 100.0, 10.0, True),
+        failed("n4", "cpp", out_of_memory),
+        failed("n4", "cpp", out_of_memory, pixel_types="f16-f16"),
+        failed("n4", "python", "Triton not installed"),
+        failed("n3", "cpp", ""),
+    ]
+    assert benchmark.failure_lines(results) == [
+        "cpp failed at 2 points (CUDA error: out of memory): "
+        "7680x4320 n4 levels=6 u8-f32, 7680x4320 n4 levels=6 f16-f16",
+        "python failed at 1 point (Triton not installed): 7680x4320 n4 levels=6",
+        "cpp failed at 1 point (no output): 7680x4320 n3 levels=6 u8-f32",
+    ]
+    assert benchmark.failure_lines(results[:1]) == []
+    # A machine without Triton fails every Python point the same way; the line stays short.
+    everywhere = [failed(f"n{count}", "python", "Triton not installed") for count in range(2, 7)]
+    assert benchmark.failure_lines(everywhere) == [
+        "python failed at 5 points (Triton not installed): "
+        "7680x4320 n2 levels=6, 7680x4320 n3 levels=6, 7680x4320 n4 levels=6 and 2 more"
     ]
 
 

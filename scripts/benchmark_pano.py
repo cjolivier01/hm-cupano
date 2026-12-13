@@ -73,6 +73,9 @@ LENDING_PIXEL_TYPES = ("f16-f16", "rgb10-f16")
 # float32, so only this one has a Python counterpart to compare against.
 PYTHON_PIXEL_TYPES = "u8-f32"
 
+# The input sizes of a sweep that is not given any: three small ones, then 4K and 8K frames.
+DEFAULT_SIZES = ((512, 256), (1024, 512), (2048, 1024), (3840, 2160), (7680, 4320))
+
 # What --blend-mode asks both engines for. "auto" is their reading of a bare level count: 0 is a
 # hard seam and anything else a Laplacian pyramid of that depth.
 BLEND_MODES = ("auto", "hard", "laplacian", "alpha")
@@ -642,6 +645,30 @@ def print_table(rows: list[dict[str, object]]) -> None:
         )
 
 
+def failure_lines(results: Iterable[BenchmarkResult]) -> list[str]:
+    """Why each point the table shows a dash for has no number: the last line its run left.
+
+    The larger sizes are where this happens, when a device has no room for a canvas. Points that
+    failed the same way share a line, which names the first three.
+    """
+    failed: dict[tuple[str, str], list[str]] = {}
+    for result in results:
+        if result.ok:
+            continue
+        lines = [line.strip() for line in result.note.splitlines() if line.strip()]
+        reason = lines[-1][:200] if lines else "no output"
+        point = f"{result.width}x{result.height} {result.configuration} levels={result.levels}"
+        if result.engine == "cpp":
+            point += f" {result.pixel_types}"
+        failed.setdefault((result.engine, reason), []).append(point)
+    return [
+        f"{engine} failed at {len(points)} point{'s' if len(points) > 1 else ''} ({reason}): "
+        + ", ".join(points[:3])
+        + (f" and {len(points) - 3} more" if len(points) > 3 else "")
+        for (engine, reason), points in failed.items()
+    ]
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Benchmark 2x, 3x, and Nx C++ pano binaries against the Python Triton backends"
@@ -650,7 +677,7 @@ def parse_args() -> argparse.Namespace:
         "--sizes",
         nargs="+",
         type=parse_size,
-        default=[(512, 256), (1024, 512), (2048, 1024)],
+        default=list(DEFAULT_SIZES),
         help="Input image sizes as WIDTHxHEIGHT",
     )
     parser.add_argument(
@@ -850,6 +877,8 @@ def main() -> int:
 
     rows = summarize_rows(results)
     print_table(rows)
+    for line in failure_lines(results):
+        print(line)
 
     if args.output_json:
         output_path = Path(args.output_json).resolve()

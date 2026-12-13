@@ -290,7 +290,7 @@ Synthetic performance benchmarks:
 make benchmark
 ```
 
-The standard input sizes are 512x256, 1024x512, and 2048x1024. The target builds the optimized two-, three-, and N-image C++ benchmark binaries when needed. Results are labelled `2x`, `3x`, `n2`, `n3`, and `n4`, with C++ and Python FPS reported for each configuration.
+The standard input sizes are 512x256, 1024x512, 2048x1024, 3840x2160 (4K), and 7680x4320 (8K). The target builds the optimized two-, three-, and N-image C++ benchmark binaries when needed. Results are labelled `2x`, `3x`, `n2`, `n3`, and `n4`, with C++ and Python FPS reported for each configuration.
 
 Override `BENCHMARK_SIZES`, `BENCHMARK_LEVELS`, `BENCHMARK_CONFIGS`, `BENCHMARK_N_IMAGES`, `BENCHMARK_ITERATIONS`, or `BENCHMARK_WARMUP` to customize a sweep, and set `BENCHMARK_OUTPUT_JSON` to save its results:
 
@@ -298,8 +298,7 @@ Override `BENCHMARK_SIZES`, `BENCHMARK_LEVELS`, `BENCHMARK_CONFIGS`, `BENCHMARK_
 make benchmark BENCHMARK_CONFIGS=2x
 make benchmark BENCHMARK_CONFIGS=3x
 make benchmark BENCHMARK_CONFIGS=nx BENCHMARK_N_IMAGES="2 3 4"
-make benchmark BENCHMARK_SIZES=3840x2160
-make benchmark BENCHMARK_SIZES=7680x4320
+make benchmark BENCHMARK_SIZES="512x256 1024x512 2048x1024"
 
 make benchmark \
   BENCHMARK_SIZES="768x384 1024x512 1536x768" \
@@ -308,6 +307,8 @@ make benchmark \
   BENCHMARK_N_IMAGES="2 3 4" \
   BENCHMARK_OUTPUT_JSON=/tmp/cupano_bench.json
 ```
+
+The 4K and 8K sizes are most of a sweep's time and nearly all of its memory. Four 8K cameras stitch onto a 19200x4320 canvas, which takes about 12 GB of device memory for a six-level Laplacian over `float4`, and the Python stitcher runs that point at about a frame a second on an Orin. Set `BENCHMARK_SIZES` as above to leave them out. A point that fails, on a device without the room for it say, shows a dash in the table and is listed under it with the last line its run printed; the sweep carries on.
 
 The script generates synthetic images, identity mappings, and the appropriate grayscale or indexed seam masks, sharing common input files between configurations. Pass `BENCHMARK_ARGS=--disable-cuda-graphs` to benchmark the eager Python path instead of the CUDA-graph replay path.
 
