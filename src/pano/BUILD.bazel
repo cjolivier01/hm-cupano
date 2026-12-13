@@ -358,5 +358,7 @@ cc_test(
 cc_test(
     name = "blendRemapped_test",
     srcs = ["blendRemapped_test.cpp"],
+    # dlsym(), for the device requests the test watches.
+    linkopts = ["-ldl"],
     deps = [":cuda_pano", ":cuda_pano_n", "@googletest//:gtest_main"],
 )

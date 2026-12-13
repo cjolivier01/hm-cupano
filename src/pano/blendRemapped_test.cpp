@@ -26,6 +26,120 @@
 #include "cupano/pano/cudaPano3.h"
 #include "cupano/pano/cudaPanoN.h"
 
+#if GPU_BACKEND_CUDA
+#include <dlfcn.h>
+
+#include <limits>
+#include <unordered_map>
+
+// The requests for device memory that are made while a stitcher is built, in order, and a device
+// that has only so much to give them. cudaMalloc(), cudaMallocAsync() and the two frees are
+// defined in this executable, where every lookup finds them ahead of the runtime's, and hand each
+// call on to the runtime. Nothing is recorded and nothing refused but while a test has a Watch,
+// so the other tests get the runtime's calls as they are.
+namespace device_requests {
+struct Request {
+  void* pointer; // What the device gave, or null where it was refused.
+  size_t bytes;
+  size_t held; // What the requests watched held before this one.
+  bool ordered; // Ordered on a stream: a level of a blend context, where a stitcher's own buffers are not.
+};
+struct State {
+  std::mutex mutex;
+  bool watching = false;
+  size_t limit = 0, held = 0;
+  std::vector<Request> journal;
+  std::unordered_map<void*, size_t> given;
+};
+inline State& state() {
+  static State s;
+  return s;
+}
+template <typename F>
+F runtimes(const char* name) {
+  return reinterpret_cast<F>(dlsym(RTLD_NEXT, name));
+}
+// A request the limit turns down goes to the runtime with a size no device has. The refusal is
+// then the runtime's own, and is recorded as the thread's last error as a full device's is.
+template <typename Call>
+cudaError_t request(void** pointer, size_t bytes, bool ordered, const Call& call) {
+  State& s = state();
+  bool refuse = false;
+  {
+    std::lock_guard<std::mutex> lock(s.mutex);
+    refuse = s.watching && (bytes > s.limit || s.held > s.limit - bytes);
+  }
+  const cudaError_t status = call(refuse ? size_t{1} << 60 : bytes);
+  std::lock_guard<std::mutex> lock(s.mutex);
+  if (s.watching) {
+    const bool given = status == cudaSuccess && pointer && *pointer;
+    s.journal.push_back(Request{given ? *pointer : nullptr, bytes, s.held, ordered});
+    if (given) {
+      s.given[*pointer] = bytes;
+      s.held += bytes;
+    }
+  }
+  return status;
+}
+inline void released(void* pointer) {
+  State& s = state();
+  std::lock_guard<std::mutex> lock(s.mutex);
+  const auto it = s.given.find(pointer);
+  if (it != s.given.end()) {
+    s.held -= it->second;
+    s.given.erase(it);
+  }
+}
+// Records the requests made while it lives, and lets them hold no more than `limit` bytes at a
+// time.
+class Watch {
+ public:
+  explicit Watch(size_t limit = std::numeric_limits<size_t>::max()) {
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.journal.clear();
+    s.given.clear();
+    s.held = 0;
+    s.limit = limit;
+    s.watching = true;
+  }
+  ~Watch() {
+    std::lock_guard<std::mutex> lock(state().mutex);
+    state().watching = false;
+  }
+  std::vector<Request> journal() const {
+    std::lock_guard<std::mutex> lock(state().mutex);
+    return state().journal;
+  }
+  size_t held() const {
+    std::lock_guard<std::mutex> lock(state().mutex);
+    return state().held;
+  }
+};
+} // namespace device_requests
+
+extern "C" {
+__attribute__((visibility("default"))) cudaError_t cudaMalloc(void** devPtr, size_t size) {
+  static const auto real = device_requests::runtimes<cudaError_t (*)(void**, size_t)>("cudaMalloc");
+  return device_requests::request(devPtr, size, false, [&](size_t bytes) { return real(devPtr, bytes); });
+}
+__attribute__((visibility("default"))) cudaError_t cudaMallocAsync(void** devPtr, size_t size, cudaStream_t hStream) {
+  static const auto real = device_requests::runtimes<cudaError_t (*)(void**, size_t, cudaStream_t)>("cudaMallocAsync");
+  return device_requests::request(devPtr, size, true, [&](size_t bytes) { return real(devPtr, bytes, hStream); });
+}
+__attribute__((visibility("default"))) cudaError_t cudaFree(void* devPtr) {
+  static const auto real = device_requests::runtimes<cudaError_t (*)(void*)>("cudaFree");
+  device_requests::released(devPtr);
+  return real(devPtr);
+}
+__attribute__((visibility("default"))) cudaError_t cudaFreeAsync(void* devPtr, cudaStream_t hStream) {
+  static const auto real = device_requests::runtimes<cudaError_t (*)(void*, cudaStream_t)>("cudaFreeAsync");
+  device_requests::released(devPtr);
+  return real(devPtr, hStream);
+}
+}
+#endif
+
 // A lone-tap table stands in for the remap maps on two routes. A soft blend of the whole canvas -
 // alpha, or a Laplacian of any depth - reads each camera through it, and a hard seam, alone or as
 // the baseline under a minimized blend, reads nothing else. These tests take the table away from
@@ -1528,6 +1642,230 @@ TEST(BlendRemappedTest, ARefusedLevelIsLeftToTheFirstFrame) {
     });
   }
   EXPECT_EQ(cudaSuccess, cudaFree(d_small));
+}
+#endif
+
+#if GPU_BACKEND_CUDA
+// The order a constructor asks the device in, and what the order is for. With a device that gives
+// everything, the tap table is the last request and every level of the pyramid comes before it:
+// a blend context orders its requests on a stream and a stitcher's own buffers are not, which
+// tells the two apart. Then the same stitcher is built on a device half a table short of all
+// that. It is refused the table and nothing else, says so, has its whole pyramid and stitches
+// the bytes of the first, by the route that needs no table. Asked for the other way round, the
+// table would be given and a level refused. `make` is (quiet) -> a stitcher, `table_of` its
+// table, and `line` what it prints when it goes without.
+template <class Make, class TableOf, class Run>
+void expect_a_device_short_of_the_table_keeps_the_pyramid(
+    const Make& make,
+    const TableOf& table_of,
+    const std::string& line,
+    const std::vector<Camera>& cameras,
+    Run run) {
+  using Request = device_requests::Request;
+  std::vector<Request> asked;
+  size_t held = 0;
+  decltype(make(true)) whole, short_of;
+  {
+    device_requests::Watch watch;
+    whole = make(/*quiet=*/true);
+    asked = watch.journal();
+    held = watch.held();
+  }
+  ASSERT_TRUE(whole->status().ok()) << whole->status().message();
+  ASSERT_TRUE(table_of(*whole) != nullptr);
+  const void* const table = table_of(*whole)->data();
+  ASSERT_FALSE(asked.empty());
+  EXPECT_EQ(asked.back().pointer, table) << "the table is not the last thing the constructor asked for";
+  const auto at = std::find_if(asked.begin(), asked.end(), [&](const Request& r) { return r.pointer == table; });
+  ASSERT_TRUE(at != asked.end());
+  const auto is_a_level = [](const Request& r) { return r.ordered; };
+  EXPECT_GT(std::count_if(asked.begin(), at, is_a_level), 0);
+  EXPECT_EQ(std::count_if(at, asked.end(), is_a_level), 0) << "a level was asked for after the table";
+  const auto pyramid = whole->pyramid();
+  EXPECT_GT(std::get<0>(pyramid), 0u);
+
+  std::string printed;
+  {
+    device_requests::Watch watch(held - at->bytes / 2);
+    testing::internal::CaptureStdout();
+    short_of = make(/*quiet=*/false);
+    printed = testing::internal::GetCapturedStdout();
+    asked = watch.journal();
+  }
+  ASSERT_TRUE(short_of->status().ok()) << short_of->status().message();
+  EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+  EXPECT_TRUE(table_of(*short_of) == nullptr) << "the device gave the table";
+  EXPECT_EQ(short_of->pyramid(), pyramid) << "the device refused a level";
+  EXPECT_EQ(std::count_if(asked.begin(), asked.end(), [](const Request& r) { return r.pointer == nullptr; }), 1);
+  EXPECT_NE(printed.find(line), std::string::npos) << "\"" << line << "\" in what was printed: \"" << printed << "\"";
+  expect_the_same_bytes<uchar4>(*short_of, *whole, cameras, run);
+}
+
+// A device that refuses a level while a stitcher is built. The constructor does not report it,
+// prints nothing and leaves no error behind, and the first frame asks again. On a device that
+// has room by then the stitcher gets the rest of its pyramid and blends the bytes of one that
+// never went short. On the same device it is refused again and returns that. What comes after
+// such a frame is the stitcher's own and older than the levels. The two- and three-camera
+// stitchers keep the first error a frame returns and return it for every frame from then on.
+// The N-camera stitcher keeps none: each frame asks again. `make` is () -> a stitcher, built
+// quiet.
+template <class Make, class Run>
+void expect_a_refused_level_fails_the_first_frame(
+    const Make& make,
+    const std::vector<Camera>& cameras,
+    Run run,
+    bool keeps_the_error) {
+  using Request = device_requests::Request;
+  std::vector<Request> asked;
+  decltype(make()) whole, relieved, refused;
+  {
+    device_requests::Watch watch;
+    whole = make();
+    asked = watch.journal();
+  }
+  ASSERT_TRUE(whole->status().ok()) << whole->status().message();
+  const auto level = std::find_if(asked.begin(), asked.end(), [](const Request& r) { return r.ordered; });
+  ASSERT_TRUE(level != asked.end());
+  // Room for everything up to the first level, and for half of that.
+  const size_t short_of_a_level = level->held + level->bytes / 2;
+  {
+    device_requests::Watch watch(short_of_a_level);
+    relieved = make();
+  }
+  ASSERT_TRUE(relieved->status().ok()) << relieved->status().message();
+  EXPECT_LT(std::get<0>(relieved->pyramid()), std::get<0>(whole->pyramid()));
+  expect_the_same_bytes<uchar4>(*relieved, *whole, cameras, run);
+  EXPECT_EQ(std::get<0>(relieved->pyramid()), std::get<0>(whole->pyramid())) << "the frames did not ask for the rest";
+  ASSERT_FALSE(::testing::Test::HasFatalFailure());
+  // The frames and the canvas are the caller's, and are there before the device goes short.
+  Frames<uchar4> inputs;
+  inputs.fill(cameras, 0);
+  ASSERT_FALSE(::testing::Test::HasFatalFailure());
+  auto canvas = dirty_canvas(*whole);
+  {
+    device_requests::Watch watch(short_of_a_level);
+    testing::internal::CaptureStdout();
+    testing::internal::CaptureStderr();
+    refused = make();
+    const std::string printed = testing::internal::GetCapturedStdout() + testing::internal::GetCapturedStderr();
+    ASSERT_TRUE(refused->status().ok()) << refused->status().message();
+    EXPECT_EQ(printed, "");
+    EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+    EXPECT_LT(std::get<0>(refused->pyramid()), std::get<0>(whole->pyramid()));
+    EXPECT_FALSE(std::get<2>(refused->pyramid()));
+    // The blend reports the refusal on stderr, which is kept out of this test's log: "out of
+    // memory" reads there as a device that was full.
+    testing::internal::CaptureStderr();
+    auto result = run(*refused, inputs.ptrs, nullptr, std::move(canvas));
+    testing::internal::GetCapturedStderr();
+    ASSERT_FALSE(result.ok());
+    EXPECT_EQ(result.status().code(), cudaErrorMemoryAllocation);
+    EXPECT_FALSE(std::get<2>(refused->pyramid()));
+  }
+  // The error is the caller's to clear, as after any call that failed.
+  (void)cudaGetLastError();
+  if (keeps_the_error) {
+    EXPECT_EQ(refused->status().code(), cudaErrorMemoryAllocation);
+    auto result = run(*refused, inputs.ptrs, nullptr, dirty_canvas(*whole));
+    ASSERT_FALSE(result.ok());
+    EXPECT_EQ(result.status().code(), cudaErrorMemoryAllocation);
+    EXPECT_FALSE(std::get<2>(refused->pyramid())) << "the frame was blended";
+    return;
+  }
+  EXPECT_TRUE(refused->status().ok()) << refused->status().message();
+  expect_the_same_bytes<uchar4>(*refused, *whole, cameras, run);
+}
+
+TEST(BlendRemappedTest, ADeviceShortOfATableKeepsThePyramid) {
+  using P = uchar4;
+  using C = float4;
+  for (int levels : {2, 4})
+    for (bool compact : {false, true})
+      // A blend of the whole canvas has the lone-tap table. One that minimizes has the hard
+      // seam's, for the baseline it lays under its region.
+      for (bool minimize : {false, true}) {
+        SCOPED_TRACE(
+            ::testing::Message() << levels << " levels" << (compact ? ", compact" : ", standard")
+                                 << (minimize ? ", minimized" : ""));
+        const BlendSettings blend(levels);
+        const auto a_rig = [&](int n) { return minimize ? minimized_rig(n) : warped_rig(n); };
+        const auto table_of = [&](auto& pano) { return (minimize ? pano.hard_seam_taps() : pano.blend_taps()).get(); };
+        const std::string table = minimize ? ": no hard-seam tap table" : ": no lone-tap table";
+        {
+          SCOPED_TRACE("two cameras");
+          const Rig rig = a_rig(2);
+          const ControlMasks m = two_camera_masks(rig.masks);
+          expect_a_device_short_of_the_table_keeps_the_pyramid(
+              [&](bool quiet) { return std::make_unique<Pano2<P, C>>(kBatch, blend, m, quiet, minimize, 0, compact); },
+              table_of,
+              "CudaStitchPano" + table,
+              rig.cameras,
+              run_two);
+        }
+        {
+          SCOPED_TRACE("three cameras");
+          const Rig rig = a_rig(3);
+          const ControlMasks3 m = three_camera_masks(rig.masks);
+          expect_a_device_short_of_the_table_keeps_the_pyramid(
+              [&](bool quiet) { return std::make_unique<Pano3<P, C>>(kBatch, blend, m, quiet, 0, minimize, compact); },
+              table_of,
+              "CudaStitchPano3" + table,
+              rig.cameras,
+              run_three(false));
+        }
+        {
+          SCOPED_TRACE("four cameras");
+          const Rig rig = a_rig(4);
+          expect_a_device_short_of_the_table_keeps_the_pyramid(
+              [&](bool quiet) {
+                return std::make_unique<PanoN<P, C>>(kBatch, blend, rig.masks, minimize, quiet, 0, compact);
+              },
+              table_of,
+              "CudaStitchPanoN" + table,
+              rig.cameras,
+              run_n);
+        }
+      }
+}
+
+TEST(BlendRemappedTest, AStitcherRefusedALevelFailsItsFirstFrame) {
+  using P = uchar4;
+  using C = float4;
+  const BlendSettings blend(4);
+  for (bool compact : {false, true})
+    for (bool minimize : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << (compact ? "compact" : "standard") << (minimize ? ", minimized" : ""));
+      const auto a_rig = [&](int n) { return minimize ? minimized_rig(n) : warped_rig(n); };
+      {
+        SCOPED_TRACE("two cameras");
+        const Rig rig = a_rig(2);
+        const ControlMasks m = two_camera_masks(rig.masks);
+        expect_a_refused_level_fails_the_first_frame(
+            [&]() { return std::make_unique<Pano2<P, C>>(kBatch, blend, m, true, minimize, 0, compact); },
+            rig.cameras,
+            run_two,
+            /*keeps_the_error=*/true);
+      }
+      for (bool fused : {false, true}) {
+        SCOPED_TRACE(fused ? "three cameras, fused remap" : "three cameras, reference remap");
+        const Rig rig = a_rig(3);
+        const ControlMasks3 m = three_camera_masks(rig.masks);
+        expect_a_refused_level_fails_the_first_frame(
+            [&]() { return std::make_unique<Pano3<P, C>>(kBatch, blend, m, true, 0, minimize, compact); },
+            rig.cameras,
+            run_three(fused),
+            /*keeps_the_error=*/true);
+      }
+      {
+        SCOPED_TRACE("four cameras");
+        const Rig rig = a_rig(4);
+        expect_a_refused_level_fails_the_first_frame(
+            [&]() { return std::make_unique<PanoN<P, C>>(kBatch, blend, rig.masks, minimize, true, 0, compact); },
+            rig.cameras,
+            run_n,
+            /*keeps_the_error=*/false);
+      }
+    }
 }
 #endif
 
