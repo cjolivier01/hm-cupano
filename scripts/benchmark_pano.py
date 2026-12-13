@@ -4,11 +4,14 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import multiprocessing
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -114,7 +117,8 @@ class RunFailed(RuntimeError):
     """A run that left no result.
 
     `reason` says how it ended and gives the last line it left: of what it wrote to stderr, or of
-    its output if it wrote nothing there. The message is the whole text.
+    its output if it wrote nothing there. The message is the whole text. A Python point's
+    process that ended without an answer left `no result`.
     """
 
     def __init__(self, ending: str, output: str, message: str) -> None:
@@ -160,6 +164,77 @@ def run_capture(cmd: list[str], cwd: Path | None = None) -> str:
             f"Command failed ({status}): {' '.join(cmd)}\n{output}",
         )
     return output
+
+
+# What the server a Python point is forked from imports first: this script's own imports, in
+# its order. A point's process runs the script again whatever the server holds, and with these
+# in place that costs it a fork and not the imports. A name the server cannot import is left
+# to the process: cupano on an interpreter whose fork server does not take this process's
+# module path (Python 3.12.3 does not), unless the script was started from the checkout's
+# root, as `make benchmark` starts it.
+PRELOADED = ("cv2", "numpy", "torch", "tifffile", "PIL.Image", "cupano", "cupano.triton_ops")
+
+
+def leave_with_parent() -> None:
+    """Ends this process once the one that started it has ended."""
+    multiprocessing.parent_process().join()
+    os._exit(1)
+
+
+def answer_apart(sender, function: Callable[..., object], args: tuple, kwargs: dict) -> None:
+    """What run_apart() starts: sends what function(*args, **kwargs) returns or raises."""
+    # An interrupt is the script's to act on. The keyboard's reaches this process as well, and
+    # the script kills it on its way out.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    # A script that is killed runs nothing on its way out, and a process it left behind would
+    # finish its frames and then keep its share of the device.
+    threading.Thread(target=leave_with_parent, daemon=True).start()
+    try:
+        answer = (function(*args, **kwargs), None)
+    except Exception as exc:
+        answer = (None, exc)
+    sender.send(answer)
+
+
+def run_apart(function: Callable[..., object], *args: object, **kwargs: object) -> object:
+    """What function(*args, **kwargs) returns or raises, from a process of its own.
+
+    The process is forked from a server that has imported PRELOADED. The server starts with
+    the library path binary_environment() gives: started with the one cv2 leaves behind, it
+    loaded that directory's libgomp on one machine where this process has the system's.
+
+    The process outlives neither the call nor the script. It is killed on every way out of
+    here but its answer, an interrupt included, and ends by itself when this process is
+    killed. Raises RunFailed if it ended without an answer, with how it ended.
+    """
+    context = multiprocessing.get_context("forkserver")
+    context.set_forkserver_preload(list(PRELOADED))
+    if STARTUP_LD_LIBRARY_PATH is None:
+        os.environ.pop("LD_LIBRARY_PATH", None)
+    else:
+        os.environ["LD_LIBRARY_PATH"] = STARTUP_LD_LIBRARY_PATH
+    receiver, sender = context.Pipe(duplex=False)
+    process = context.Process(target=answer_apart, args=(sender, function, args, kwargs))
+    process.start()
+    try:
+        sender.close()
+        try:
+            result, raised = receiver.recv()
+        except EOFError:
+            process.join()
+            status = process.exitcode
+            ending = f"signal {-status}" if status < 0 else f"exit {status}"
+            name = getattr(function, "__name__", "work")
+            message = f"The process running {name}() ended without a result ({ending})"
+            raise RunFailed(ending, "no result", message) from None
+    finally:
+        if process.is_alive():
+            process.kill()
+        process.join()
+        receiver.close()
+    if raised is not None:
+        raise raised
+    return result
 
 
 def ensure_binary(binary: Path, target: str, build_if_needed: bool) -> Path:
@@ -530,6 +605,55 @@ def benchmark_python(
         gc.collect()
         if device.type == "cuda":
             torch.cuda.empty_cache()
+
+
+def python_point(
+    directory: Path,
+    size: tuple[int, int],
+    levels: int,
+    device: torch.device,
+    iterations: int,
+    warmup: int,
+    *,
+    enable_cuda_graphs: bool,
+    config: BenchmarkConfig,
+    blend_mode: str,
+) -> BenchmarkResult:
+    """benchmark_python() with these arguments, in a process of its own.
+
+    What a point takes from the device then goes back with its process, whatever torch keeps
+    cached: on one machine empty_cache() returned nothing and the points after a few 4K ones
+    ran out of memory. This process never puts a context on the device, so the binaries have
+    all of it. And a point the system kills, an 8K one on a board without the memory for it,
+    costs the sweep that point and not its table: it is a failed point, with how its process
+    ended for a reason.
+    """
+    try:
+        return run_apart(
+            benchmark_python,
+            directory,
+            size,
+            levels,
+            device,
+            iterations,
+            warmup,
+            enable_cuda_graphs=enable_cuda_graphs,
+            config=config,
+            blend_mode=blend_mode,
+        )
+    except Exception as exc:  # the process did not come back with a result
+        return BenchmarkResult(
+            *size,
+            levels,
+            config.label,
+            "python",
+            None,
+            None,
+            False,
+            str(exc),
+            blend_mode=blend_mode,
+            reason=failure_reason(exc),
+        )
 
 
 def lends_output(pixel_types: str, blend_mode: str, levels: int) -> bool:
@@ -965,7 +1089,7 @@ def main() -> int:
                     # equivalent knob, so the extra runs would be the same measurement relabelled.
                     if PYTHON_PIXEL_TYPES in args.pixel_types:
                         results.append(
-                            benchmark_python(
+                            python_point(
                                 directory,
                                 (width, height),
                                 levels,

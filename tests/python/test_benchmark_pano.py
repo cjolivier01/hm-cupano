@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
 import os
+import signal
+import subprocess
 import sys
+import textwrap
+import time
 import warnings
 from contextlib import nullcontext
 from pathlib import Path
@@ -397,7 +402,7 @@ def test_main_hands_blend_mode_and_borrowed_output_to_the_engines(
         )
 
     monkeypatch.setattr(benchmark, "benchmark_cpp", cpp)
-    monkeypatch.setattr(benchmark, "benchmark_python", python)
+    monkeypatch.setattr(benchmark, "python_point", python)
     assert benchmark.main() == 0
 
     # Alpha has no pyramid, so the three default level counts are one run for each pixel type.
@@ -513,6 +518,249 @@ def test_a_python_point_without_its_inputs_is_a_failed_point(monkeypatch, tmp_pa
     )
     assert (result.ok, result.width, result.height) == (False, 16, 8)
     assert result.reason == f"FileNotFoundError: {tmp_path / 'left.png'}"
+
+
+@pytest.fixture
+def fork_server_environment(monkeypatch) -> None:
+    """What importing cv2 leaves: a directory in front of the path this process started with.
+
+    run_apart() takes it off again for the server it starts; monkeypatch puts back what was
+    there when the test is over.
+    """
+    started_with = benchmark.STARTUP_LD_LIBRARY_PATH or ""
+    monkeypatch.setenv("LD_LIBRARY_PATH", f"/python/site-packages/cv2/../../lib:{started_with}")
+
+
+def running(pid: int) -> bool:
+    """Whether a process is there, and is more than an exit status nobody has collected yet."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+
+
+def begin_and_stay(parent: int) -> None:
+    """Work for run_apart() that tells `parent` it is under way and never comes to an end."""
+    os.kill(parent, signal.SIGUSR1)
+    time.sleep(120)
+
+
+def test_work_runs_in_a_process_of_its_own(fork_server_environment) -> None:
+    environment = benchmark.binary_environment()
+    assert benchmark.run_apart(os.getpid) != os.getpid()
+    # The process is forked from a server. It is not a fork of this process, which cannot use
+    # CUDA once this process has asked torch for a device count, and not a new interpreter
+    # started by it, which pays the script's imports again.
+    assert benchmark.run_apart(os.getppid) != os.getpid()
+    # Only the library path of this process changes, to the one the script started with, and
+    # the server was started with that one: not with the directory cv2 put in front of it.
+    assert dict(os.environ) == environment
+    started = benchmark.run_apart(Path("/proc/self/environ").read_bytes).split(b"\0")
+    started_with = [entry[16:] for entry in started if entry.startswith(b"LD_LIBRARY_PATH=")]
+    startup = benchmark.STARTUP_LD_LIBRARY_PATH
+    assert started_with == ([] if startup is None else [os.fsencode(startup)])
+    # An interrupt is this process's to act on. The keyboard's reaches the other one as well,
+    # which leaves it alone and is killed by this one on its way out.
+    assert benchmark.run_apart(signal.getsignal, signal.SIGINT) == signal.SIG_IGN
+    # What the work raises comes back as itself.
+    with pytest.raises(ValueError, match="invalid literal for int.*'seven'"):
+        benchmark.run_apart(int, "seven")
+    # A process that ends without an answer says how it ended, as the run of a binary does.
+    with pytest.raises(benchmark.RunFailed) as killed:
+        benchmark.run_apart(signal.raise_signal, signal.SIGKILL)
+    assert killed.value.reason == "signal 9: no result"
+    message = "The process running raise_signal() ended without a result (signal 9)"
+    assert str(killed.value) == message
+    with pytest.raises(benchmark.RunFailed) as left:
+        benchmark.run_apart(sys.exit, 3)
+    assert left.value.reason == "exit 3: no result"
+
+
+def test_an_interrupt_ends_the_work_in_flight(fork_server_environment) -> None:
+    children = []
+    interrupted = []
+
+    def interrupt(signum, frame):
+        # What Ctrl-C does to the script while a Python point is under way in its process.
+        children.extend(child.pid for child in multiprocessing.active_children())
+        interrupted.append(time.monotonic())
+        raise KeyboardInterrupt
+
+    before = signal.signal(signal.SIGUSR1, interrupt)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            benchmark.run_apart(begin_and_stay, os.getpid())
+    finally:
+        signal.signal(signal.SIGUSR1, before)
+    # The interrupt is out at once, with the table to follow, and the process is gone by then:
+    # it was killed, not waited for, and it would have kept the device.
+    assert time.monotonic() - interrupted[0] < 30
+    (child,) = children
+    assert not running(child)
+
+
+def test_a_script_has_its_work_done_by_a_loaded_server_and_takes_it_along(tmp_path: Path) -> None:
+    # A script started by its path from the checkout's root, as `make benchmark` starts the
+    # sweep. Its work and what the work returns are named after the main module, which is
+    # another module in the process that does the work.
+    script = tmp_path / "sweep.py"
+    script.write_text(
+        textwrap.dedent(
+            r"""
+            from __future__ import annotations
+
+            import json
+            import os
+            import sys
+            import time
+            from dataclasses import dataclass
+            from pathlib import Path
+
+            # In a process forked from the server, this is what the server had imported.
+            BORN_WITH = sorted(set(sys.modules) & {"cv2", "torch", "cupano"})
+            sys.path.insert(0, sys.argv[1])
+            import benchmark_pano as benchmark
+
+
+            @dataclass
+            class Seen:
+                born_with: list[str]
+                parent: int
+                started_with: list[str]
+
+
+            def look() -> Seen:
+                started = Path("/proc/self/environ").read_text().split("\0")
+                path = [entry[16:] for entry in started if entry.startswith("LD_LIBRARY_PATH=")]
+                return Seen(BORN_WITH, os.getppid(), path)
+
+
+            def stay(told: str) -> None:
+                Path(told).write_text(str(os.getpid()))
+                time.sleep(120)
+
+
+            if __name__ == "__main__":
+                # What importing cv2 does to this variable on some installations.
+                path = os.environ.get("LD_LIBRARY_PATH", "")
+                os.environ["LD_LIBRARY_PATH"] = "/python/site-packages/cv2/../../lib:" + path
+                seen = benchmark.run_apart(look)
+                said = dict(
+                    own_class=type(seen) is Seen,
+                    born_with=seen.born_with,
+                    here=BORN_WITH,
+                    forked_from_this=seen.parent == os.getpid(),
+                    started_with=seen.started_with,
+                )
+                print(json.dumps(said), flush=True)
+                benchmark.run_apart(stay, sys.argv[2])
+            """
+        )
+    )
+    told = tmp_path / "child"
+    environment = {**benchmark.binary_environment(), "LD_LIBRARY_PATH": "/started/with"}
+    sweep = subprocess.Popen(
+        [sys.executable, str(script), str(benchmark.REPO_ROOT / "scripts"), str(told)],
+        cwd=benchmark.REPO_ROOT,
+        env=environment,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        said = json.loads(sweep.stdout.readline())
+        # The result is of the script's own class. The process that made it was forked from a
+        # server that had the script's imports already, and that was started with the library
+        # path the script was started with.
+        assert said == dict(
+            own_class=True,
+            born_with=["cupano", "cv2", "torch"],
+            here=[],
+            forked_from_this=False,
+            started_with=["/started/with"],
+        )
+        # Now the script is killed while its work is under way. Nothing of it runs after that,
+        # so the work has to end by itself: left alone it would finish its frames and then
+        # keep the device's memory.
+        deadline = time.monotonic() + 120
+        while not (told.exists() and told.read_text()) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        child = int(told.read_text())
+        assert running(child)
+        sweep.kill()
+        sweep.wait()
+        deadline = time.monotonic() + 10
+        while running(child) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not running(child)
+    finally:
+        sweep.kill()
+        sweep.wait()
+        sweep.stdout.close()
+
+
+def test_a_python_point_that_is_killed_is_a_failed_point(
+    monkeypatch, tmp_path: Path, fork_server_environment
+) -> None:
+    config = benchmark.BenchmarkConfig("n4", 4, "nx", "n", True)
+    where = (tmp_path, (7680, 4320), 6, "cuda", 100, 10)
+    how = dict(enable_cuda_graphs=True, config=config, blend_mode="alpha")
+    run_apart = benchmark.run_apart
+    calls = []
+
+    def apart(function, *args, **kwargs):
+        calls.append((function, args, kwargs))
+        return "what the process returned"
+
+    monkeypatch.setattr(benchmark, "run_apart", apart)
+    assert benchmark.python_point(*where, **how) == "what the process returned"
+    assert calls == [(benchmark.benchmark_python, where, how)]
+
+    # Now a process that is killed where benchmark_python() would have run, as the system does
+    # to one that takes more memory than the board has.
+    monkeypatch.setattr(
+        benchmark,
+        "run_apart",
+        lambda function, *args, **kwargs: run_apart(signal.raise_signal, signal.SIGKILL),
+    )
+    result = benchmark.python_point(*where, **how)
+    assert (result.ok, result.fps, result.engine) == (False, None, "python")
+    assert (result.width, result.height, result.levels) == (7680, 4320, 6)
+    assert (result.configuration, result.blend_mode) == ("n4", "alpha")
+    # How the process ended is the reason, as for a binary: a kill is not a crash.
+    assert result.reason == "signal 9: no result"
+    assert result.note == "The process running raise_signal() ended without a result (signal 9)"
+    assert benchmark.failure_lines([result]) == [
+        "python failed at 1 point (signal 9: no result): 7680x4320 n4 levels=6"
+    ]
+
+    # An interrupt is not a failed point. It ends the sweep, which prints its table on the way.
+    def interrupted(function, *args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(benchmark, "run_apart", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        benchmark.python_point(*where, **how)
+
+
+def test_a_python_point_comes_back_from_its_process(
+    tmp_path: Path, fork_server_environment
+) -> None:
+    # The real function in a real process, on the CPU: with no inputs to load it gets as far as
+    # a reason, and that comes back as a result of this process's own class.
+    result = benchmark.python_point(
+        tmp_path,
+        (16, 8),
+        1,
+        benchmark.torch.device("cpu"),
+        2,
+        1,
+        enable_cuda_graphs=False,
+        config=benchmark.two_image_config(),
+        blend_mode="auto",
+    )
+    assert type(result) is benchmark.BenchmarkResult
+    assert (result.ok, result.width, result.height, result.engine) == (False, 16, 8, "python")
+    assert result.reason in (f"FileNotFoundError: {tmp_path / 'left.png'}", "Triton not installed")
 
 
 def test_binaries_get_the_library_path_the_script_started_with(monkeypatch) -> None:
