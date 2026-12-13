@@ -46,6 +46,7 @@ struct Options {
   int compact_workspace = 0;
   int iterations = 100;
   int borrow_output = 0;
+  int fused = 1;
   bool canvas_hash = false;
   hm::pano::BlendSettings blend_settings{0};
 };
@@ -81,7 +82,7 @@ int run(
       options.borrow_output != 0, pano.batch_size(), pano.canvas_width(), pano.canvas_height());
 
   auto blendedCanvasResult =
-      pano.process(inputImage0, inputImage1, inputImage2, stream, canvas.take(), /*fused=*/true, canvas.borrow());
+      pano.process(inputImage0, inputImage1, inputImage2, stream, canvas.take(), options.fused != 0, canvas.borrow());
   if (!blendedCanvasResult.ok()) {
     std::cerr << blendedCanvasResult.status().message() << std::endl;
     return blendedCanvasResult.status().code();
@@ -110,7 +111,8 @@ int run(
     size_t frame_count = options.iterations > 0 ? static_cast<size_t>(options.iterations) : 100;
     for (size_t i = 0; i < frame_count; ++i) {
       canvas.put(
-          pano.process(inputImage0, inputImage1, inputImage2, stream, canvas.take(), /*fused=*/true, canvas.borrow())
+          pano.process(
+                  inputImage0, inputImage1, inputImage2, stream, canvas.take(), options.fused != 0, canvas.borrow())
               .ConsumeValueOrDie());
       cudaStreamSynchronize(stream);
     }
@@ -174,6 +176,8 @@ int main(int argc, char** argv) {
   int compact_workspace = 0;
   int iterations = 100;
   int borrow_output = 0;
+  // CudaStitchPano3::process's `fused`: 0 takes the reference remap route instead of the fused one.
+  int fused = 1;
   bool canvas_hash = false;
   std::string pixel_types_name = "u8-f32";
 
@@ -196,6 +200,7 @@ int main(int argc, char** argv) {
       {"pixel-types", required_argument, 0, 'T'}, // --pixel-types <name>
       {"borrow-output", required_argument, 0, 'B'}, // --borrow-output 0|1
       {"canvas-hash", no_argument, 0, 'H'}, // --canvas-hash (flag)
+      {"fused", required_argument, 0, 'F'}, // --fused 0|1
       {0, 0, 0, 0} // End-of-array marker
   };
 
@@ -203,7 +208,7 @@ int main(int argc, char** argv) {
   // 's' for --show (no argument),
   // 'g:' means option 'g' requires an argument,
   // 'd:' means option 'd' requires an argument.
-  const char* short_opts = "spg:d:o:c:l:b:m:f:M:C:i:T:B:H";
+  const char* short_opts = "spg:d:o:c:l:b:m:f:M:C:i:T:B:HF:";
 
   int option_index = 0;
   int opt;
@@ -237,6 +242,9 @@ int main(int argc, char** argv) {
       case 'H': // --canvas-hash
         canvas_hash = true;
         break;
+      case 'F': // --fused
+        fused = std::atoi(optarg);
+        break;
       case 'b':
         batch_size = std::atoi(optarg);
         break;
@@ -264,7 +272,8 @@ int main(int argc, char** argv) {
                      " [--output <value>] [--levels <value>] [--batch-size <value>]"
                      " [--blend-mode hard|laplacian|alpha|auto] [--feather <fraction>] [--minimize 0|1]"
                      " [--compact 0|1] [--iterations <value>] [--pixel-types "
-                  << hm::bench::pixel_types_usage() << "] [--borrow-output 0|1] [--canvas-hash]" << std::endl;
+                  << hm::bench::pixel_types_usage() << "] [--borrow-output 0|1] [--canvas-hash] [--fused 0|1]"
+                  << std::endl;
         exit(EXIT_FAILURE);
       default:
         break;
@@ -348,6 +357,7 @@ int main(int argc, char** argv) {
   options.compact_workspace = compact_workspace;
   options.iterations = iterations;
   options.borrow_output = borrow_output;
+  options.fused = fused;
   options.canvas_hash = canvas_hash;
   options.blend_settings = blend_settings;
 
