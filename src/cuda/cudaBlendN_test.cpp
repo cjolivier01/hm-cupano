@@ -453,6 +453,34 @@ std::vector<float> run_blend_n(
   return out;
 }
 
+// The same blend through cudaBatchedLaplacianBlendN(), the entry point that takes host pointers
+// and owns every buffer. It builds its Laplacians with BatchedComputeLaplacianKernelN, which
+// nothing else launches.
+template <typename T, int N, int C>
+std::vector<float> run_blend_n_contextless(
+    const std::vector<std::vector<float>>& imgs,
+    const std::vector<float>& mask,
+    int w,
+    int h,
+    int levels,
+    int batch) {
+  std::vector<std::vector<T>> host(N);
+  std::vector<const T*> h_imgs(N, nullptr);
+  for (int i = 0; i < N; ++i) {
+    host[i] = narrow<T>(imgs[i]);
+    h_imgs[i] = host[i].data();
+  }
+  const std::vector<T> host_mask = narrow<T>(mask);
+  std::vector<T> raw(static_cast<size_t>(w) * h * C * batch);
+  EXPECT_EQ(
+      (cudaBatchedLaplacianBlendN<T, float, N, C>(h_imgs, host_mask.data(), raw.data(), w, h, levels, batch, 0)),
+      cudaSuccess);
+  std::vector<float> out(raw.size());
+  for (size_t i = 0; i < raw.size(); ++i)
+    out[i] = widen(raw[i]);
+  return out;
+}
+
 } // namespace
 
 // Every pyramid kernel indexes its buffers by blockIdx.z, and nothing else in this suite runs with
@@ -704,10 +732,18 @@ void check_unweighted_image_has_no_say_n() {
 // The holes stay 32 pixels or more from the cells the seams fall in at the coarsest level: a
 // transparent image that has part of the weight leaves the others' weights to be renormalized,
 // and that quotient need not be exact.
-template <typename T>
-void check_constant_colour_survives_holes_n() {
-  constexpr int n = 4, w = 432, h = 52, channels = 4;
-  constexpr std::array<int, n + 1> edges = {0, 83, 213, 339, w};
+//
+// `contextless` takes cudaBatchedLaplacianBlendN() instead of a context. With three images the
+// last one has the weight of the fourth as well, and the holes that are only in the fourth are
+// not there.
+template <typename T, int n>
+void check_constant_colour_survives_holes_n(bool contextless) {
+  constexpr int w = 432, h = 52, channels = 4;
+  static_assert(n == 3 || n == 4, "the holes below are placed for three or four images");
+  constexpr std::array<int, 4> kEdges = {0, 83, 213, 339};
+  std::array<int, n + 1> edges;
+  std::copy_n(kEdges.begin(), n, edges.begin());
+  edges[n] = w;
   constexpr float kColour[3] = {40.0f, 80.0f, 120.0f};
   struct Hole {
     int x0, y0, x1, y1;
@@ -747,26 +783,33 @@ void check_constant_colour_survives_holes_n() {
     }
   }
 
-  for (int levels : {1, 2, 4}) {
-    for (bool reuse_inputs : {false, true}) {
-      SCOPED_TRACE("levels=" + std::to_string(levels) + " reuse_inputs=" + std::to_string(reuse_inputs));
-      const std::vector<float> out = run_blend_n<T, n, channels>(images, mask, w, h, levels, 1, reuse_inputs);
-      ASSERT_EQ(out.size(), images[0].size());
-      for (int y = 0; y < h; ++y) {
-        for (int x = 0; x < w; ++x) {
-          bool covered = false;
-          for (int image = 0; image < n; ++image)
-            covered = covered || !in_hole(image, x, y);
-          if (!covered)
-            continue;
-          for (int c = 0; c < channels; ++c) {
-            const float want = c == 3 ? 255.0f : kColour[c];
-            const float got = out[(static_cast<size_t>(y) * w + x) * channels + c];
-            ASSERT_TRUE(same_bits(got, want))
-                << "pixel (" << x << "," << y << ") channel " << c << ": got " << got << ", want " << want;
-          }
+  const auto expect_colour = [&](const std::vector<float>& out) {
+    ASSERT_EQ(out.size(), images[0].size());
+    for (int y = 0; y < h; ++y) {
+      for (int x = 0; x < w; ++x) {
+        bool covered = false;
+        for (int image = 0; image < n; ++image)
+          covered = covered || !in_hole(image, x, y);
+        if (!covered)
+          continue;
+        for (int c = 0; c < channels; ++c) {
+          const float want = c == 3 ? 255.0f : kColour[c];
+          const float got = out[(static_cast<size_t>(y) * w + x) * channels + c];
+          ASSERT_TRUE(same_bits(got, want))
+              << "pixel (" << x << "," << y << ") channel " << c << ": got " << got << ", want " << want;
         }
       }
+    }
+  };
+  for (int levels : {1, 2, 4}) {
+    if (contextless) {
+      SCOPED_TRACE("contextless levels=" + std::to_string(levels));
+      expect_colour(run_blend_n_contextless<T, n, channels>(images, mask, w, h, levels, 1));
+      continue;
+    }
+    for (bool reuse_inputs : {false, true}) {
+      SCOPED_TRACE("levels=" + std::to_string(levels) + " reuse_inputs=" + std::to_string(reuse_inputs));
+      expect_colour(run_blend_n<T, n, channels>(images, mask, w, h, levels, 1, reuse_inputs));
     }
   }
 }
@@ -796,9 +839,17 @@ TEST(CudaBlendNWeightTest, UnweightedImageHasNoSayHalf) {
   check_unweighted_image_has_no_say_n<__half, 4>();
 }
 TEST(CudaBlendNAlphaTest, ConstantColourSurvivesHolesAtEveryLevel) {
-  check_constant_colour_survives_holes_n<float>();
+  check_constant_colour_survives_holes_n<float, 4>(/*contextless=*/false);
 }
 TEST(CudaBlendNAlphaTest, ConstantColourSurvivesHolesAtEveryLevelHalf) {
-  check_constant_colour_survives_holes_n<__half>();
+  check_constant_colour_survives_holes_n<__half, 4>(/*contextless=*/false);
+}
+// In float the contextless entry point is instantiated for three images only.
+TEST(CudaBlendNAlphaTest, ContextlessConstantColourSurvivesHolesAtEveryLevel) {
+  check_constant_colour_survives_holes_n<float, 3>(/*contextless=*/true);
+}
+TEST(CudaBlendNAlphaTest, ContextlessConstantColourSurvivesHolesAtEveryLevelHalf) {
+  check_constant_colour_survives_holes_n<__half, 3>(/*contextless=*/true);
+  check_constant_colour_survives_holes_n<__half, 4>(/*contextless=*/true);
 }
 #endif

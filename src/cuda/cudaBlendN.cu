@@ -1137,6 +1137,11 @@ cudaError_t cudaBatchedLaplacianBlendN(
     cudaFreeAsync(d_low, stream);
     cudaFreeAsync(d_lapArr, stream);
   }
+  // The coarsest level has nothing below it to take away: its Laplacian is its Gaussian.
+  const int last = numLevels - 1;
+  const size_t lastBytes = size_t(widths[last]) * heights[last] * CHANNELS * batchSize * sizeof(T);
+  for (int i = 0; i < N_IMAGES; ++i)
+    CUDA_CHECK(cudaMemcpyAsync(d_lap[i][last], d_gauss[i][last], lastBytes, cudaMemcpyDeviceToDevice, stream));
 
   // 9) Blend pyramids
   for (int lvl = 0; lvl < numLevels; ++lvl) {
@@ -1158,8 +1163,6 @@ cudaError_t cudaBatchedLaplacianBlendN(
 
   // 10) Reconstruct bottom-up into a device buffer at level 0.
   // Seed reconstruction from the smallest level (already blended).
-  const int last = numLevels - 1;
-  const size_t lastBytes = size_t(widths[last]) * heights[last] * CHANNELS * batchSize * sizeof(T);
   CUDA_CHECK(cudaMemcpyAsync(d_reconstruct[last], d_blend[last], lastBytes, cudaMemcpyDeviceToDevice, stream));
 
   for (int lvl = last - 1; lvl >= 0; --lvl) {
