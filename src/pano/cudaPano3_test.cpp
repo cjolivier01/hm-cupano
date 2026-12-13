@@ -1341,8 +1341,8 @@ TEST(CudaPano3AlphaTest, CompactManagedOutputWorks) {
 // transparent black.
 // cudaFull1/cudaFull2 are cleared outside their footprints on the first frame only, which is only
 // sound if each route overwrites everything inside them that the other one wrote. Alternate the
-// routes on one stitcher and require each frame to match a stitcher that only ever used that
-// route. The out-of-range samples are what make the two routes differ at all.
+// routes on one stitcher and require each frame to be the one its route owes on its own. The
+// out-of-range samples are what make the two routes differ at all.
 TEST(CudaStitchPano3_Workspace, AlternatingRemapRoutesMatchDedicatedStitchers) {
   constexpr int W = 256;
   constexpr int H = 128;
@@ -1371,13 +1371,40 @@ TEST(CudaStitchPano3_Workspace, AlternatingRemapRoutesMatchDedicatedStitchers) {
   masks.img0_row(out_of_range0).setTo(static_cast<uint16_t>(H + 1000));
   masks.img2_col(out_of_range2).setTo(static_cast<uint16_t>(W + 1000));
   masks.img2_row(out_of_range2).setTo(static_cast<uint16_t>(H + 1000));
+  // What the fused route owes cannot come from a stitcher that runs it: a remap that skipped a
+  // store would skip it there too, and the two would agree on whatever the allocator handed back.
+  // With the three blocks unmapped rather than out of range, the reference route fills the three
+  // buffers with what the fused one has to write, transparent black, and the kernel under test is
+  // not in the expectation.
+  ControlMasks3 unmapped_masks = masks;
+  for (cv::Mat* map :
+       {&unmapped_masks.img0_col,
+        &unmapped_masks.img0_row,
+        &unmapped_masks.img1_col,
+        &unmapped_masks.img1_row,
+        &unmapped_masks.img2_col,
+        &unmapped_masks.img2_row}) {
+    *map = map->clone();
+  }
+  unmapped_masks.img0_col(out_of_range0).setTo(UNMAPPED);
+  unmapped_masks.img0_row(out_of_range0).setTo(UNMAPPED);
+  unmapped_masks.img1_col(out_of_range).setTo(UNMAPPED);
+  unmapped_masks.img1_row(out_of_range).setTo(UNMAPPED);
+  unmapped_masks.img2_col(out_of_range2).setTo(UNMAPPED);
+  unmapped_masks.img2_row(out_of_range2).setTo(UNMAPPED);
 
   const std::array<cv::Mat, 3> host_inputs = {
       make_pattern_image(W, H, 0), make_pattern_image(W, H, 1), make_pattern_image(W, H, 2)};
   const cv::Mat only_legacy = run_pano3(masks, host_inputs, LEVELS, /*minimize_blend=*/false, /*fused=*/false);
-  const cv::Mat only_fused = run_pano3(masks, host_inputs, LEVELS, /*minimize_blend=*/false, /*fused=*/true);
+  const cv::Mat fused_expected =
+      run_pano3(unmapped_masks, host_inputs, LEVELS, /*minimize_blend=*/false, /*fused=*/false);
   ASSERT_FALSE(only_legacy.empty());
-  ASSERT_FALSE(only_fused.empty());
+  ASSERT_FALSE(fused_expected.empty());
+  // The premise. Inside each block the two routes owe different pixels, so a fused frame that
+  // kept what the reference frame before it stored there matches neither expectation.
+  for (const cv::Rect& block : {out_of_range0, out_of_range, out_of_range2}) {
+    EXPECT_GT(cv::norm(only_legacy(block), fused_expected(block), cv::NORM_INF), 1.0) << block;
+  }
 
   std::array<std::unique_ptr<hm::CudaMat<float4>>, 3> inputs = {
       std::make_unique<hm::CudaMat<float4>>(host_inputs[0]),
@@ -1394,7 +1421,7 @@ TEST(CudaStitchPano3_Workspace, AlternatingRemapRoutesMatchDedicatedStitchers) {
     auto result = pano.process(*inputs[0], *inputs[1], *inputs[2], /*stream=*/0, std::move(canvas), fused);
     ASSERT_TRUE(result.ok()) << result.status().message();
     CUDA_CHECK(cudaDeviceSynchronize());
-    expect_mats_near(fused ? only_fused : only_legacy, result.ConsumeValueOrDie()->download());
+    expect_mats_near(fused ? fused_expected : only_legacy, result.ConsumeValueOrDie()->download());
   }
 }
 
