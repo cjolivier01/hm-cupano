@@ -34,6 +34,10 @@ def test_default_sizes_end_with_uhd_and_match_the_makefile(monkeypatch) -> None:
     makefile = (benchmark.REPO_ROOT / "Makefile").read_text()
     (line,) = [line for line in makefile.splitlines() if line.startswith("BENCHMARK_SIZES ?=")]
     assert [benchmark.parse_size(size) for size in line.split("?=")[1].split()] == sizes
+    # The help text of `make print_targets` repeats the list, and the recipe passes the variable.
+    listed = " ".join(f"{width}x{height}" for width, height in sizes)
+    assert f"'BENCHMARK_SIZES Override benchmark input sizes (default: {listed}).'" in makefile
+    assert "@$(call run_pano_benchmark,$(BENCHMARK_SIZES))" in makefile
 
 
 def test_selected_configurations_cover_specialized_and_generic_paths() -> None:
