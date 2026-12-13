@@ -1405,9 +1405,9 @@ void expect_the_pyramid_is_there_before_the_first_frame(
   bool asked, blended;
   std::tie(bytes, asked, blended) = pano.pyramid();
   EXPECT_FALSE(blended);
-  // One level is blended straight into the output: its context keeps nothing, and is asked for
-  // nothing until a frame blends in it.
-  EXPECT_EQ(levels > 1, asked);
+  // Every context is asked. One level is blended straight into the output, and its context keeps
+  // no level: the N-camera one has its table of level pointers, which is not counted here.
+  EXPECT_TRUE(asked);
   EXPECT_EQ(levels > 1, bytes > 0);
   for (int frame = 0; frame < 2; ++frame) {
     Frames<typename Pano::Pipeline> inputs;
@@ -1416,7 +1416,7 @@ void expect_the_pyramid_is_there_before_the_first_frame(
     auto result = run(pano, inputs.ptrs, nullptr, std::unique_ptr<CudaMat<typename Pano::Pipeline>>());
     ASSERT_TRUE(result.ok()) << result.status().message();
     ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
-    EXPECT_EQ(pano.pyramid(), std::make_tuple(bytes, asked || in_context, in_context)) << "frame=" << frame;
+    EXPECT_EQ(pano.pyramid(), std::make_tuple(bytes, true, in_context)) << "frame=" << frame;
   }
 }
 

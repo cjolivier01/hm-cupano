@@ -87,20 +87,17 @@ the two- and three-camera stitchers; the N-camera one's mask and device arrays a
 allocations, which it does check, failing with a status; and a pyramid level the device refuses
 is left to the first frame, which asks again and returns the error. A device with room for
 everything the constructor asks for but the table then refuses the table, which a stitcher can
-go without, and not a buffer it cannot. That is as far as the order reaches. On the frame route
-two requests come after the constructor: the canvas `process()` allocates, on every call, for a
-caller that hands it none (a hard seam and a minimized blend never borrow one from the
-workspace), and, in the N-camera stitcher, the blend context's table of level pointers at the
-first Laplacian blend of one level, eight bytes a camera (`d_levelPtrs`, `cudaBlendN.h`); a
-blend of more than one level asks for it with its levels. The two-camera stitcher's
-`dump_soft_blend_pyramid()`, a diagnostic and not a frame, allocates after the constructor as
-well. A device that has room for the table and then not for one of those has given the table
-its four bytes a pixel and fails the frame with an error, where the same stitcher without a
-table would have stitched. Measured with the device capped at everything a stitcher asks for
-through its first frame less half a table, for a hard seam and a minimized three-level blend,
-with two cameras, three on either route, and N of two and four. Handed a canvas, every one of
-them loses its table and nothing else. Handed none, every one of them keeps its table and fails
-its first frame, the canvas refused.
+go without, and not a buffer it cannot. That is as far as the order reaches. On the frame route one
+request comes after the constructor: the canvas `process()` allocates, on every call, for a caller
+that hands it none (a hard seam and a minimized blend never borrow one from the workspace). The
+two-camera stitcher's `dump_soft_blend_pyramid()`, a diagnostic and not a frame, allocates after the
+constructor as well. A device that has room for the table and then not for that canvas has given the
+table its four bytes a pixel and fails the frame with an error, where the same stitcher without a
+table would have stitched. Measured with the device capped at everything a stitcher asks for through
+its first frame less half a table, for a hard seam and a minimized three-level blend, with two
+cameras, three on either route, and N of two and four. Handed a canvas, every one of them loses its
+table and nothing else. Handed none, every one of them keeps its table and fails its first frame,
+the canvas refused.
 
 The table costs four bytes a canvas pixel on the device, in a stitcher built with a hard seam or
 with a minimized blend that engages, in a compact workspace as in a standard one. A blend asked to
