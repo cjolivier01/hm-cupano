@@ -567,7 +567,8 @@ cudaError_t cudaBatchedAlphaBlendRemappedToCanvas3(
  * full-resolution pixel from the frame the lone-tap table names.
  *
  * A context serves either this or the flat entry points, not both: the first call latches which,
- * and the other kind then returns cudaErrorInvalidValue.
+ * and the other kind then returns cudaErrorInvalidValue. cudaBatchedLaplacianBlendOptimized3() is
+ * of the other kind.
  *
  * Compiled for the pixel types in CUPANO_REMAPPED_ALPHA_PAIRS (cudaUtils.cuh).
  *

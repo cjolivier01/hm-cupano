@@ -453,6 +453,15 @@ cudaError_t cudaBatchedLaplacianBlendOptimized3(
   // The block below does not look for them and would allocate its own over them.
   if (!context.initialized && context.allocatedChannels)
     return cudaErrorInvalidValue;
+  // The reference blender's levels are sized for its channel count, and this one reads them.
+  if (context.allocatedChannels && context.allocatedChannels != channels)
+    return cudaErrorInvalidValue;
+  // A context that blends cameras through their remap maps has no level-0 images, which is how
+  // the reference blender tells it from one that blends buffers. Binding these to it below would
+  // make it the other kind for good: cudaBatchedLaplacianBlendRemapped3() would be turned away
+  // from then on, and the flat entry point taken for the context's own.
+  if (context.initialized && context.d_gauss2[0] == nullptr)
+    return cudaErrorInvalidValue;
   // This blender takes no notice of imageExtents: it writes every pixel of every level, so what
   // the reference blender latched no longer says where the levels are zero. Without them its
   // next call builds whole levels again, as it does on a context this blender initialized.

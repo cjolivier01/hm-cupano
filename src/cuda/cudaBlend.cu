@@ -1854,8 +1854,14 @@ static cudaError_t laplacian_blend_with_context(
   constexpr bool kGathers = !IsFlatInput<IN>::value;
   if (channels < 1 || channels > 4)
     return cudaErrorInvalidValue;
-  // The buffer a compact workspace blends level 0 into, when the cameras bring none.
-  T* const level0Scratch = kGathers && context.reuseInputs ? d_scratch : nullptr;
+  // The levels are sized for the channel count they were asked for with, ahead of the first blend
+  // or by it. A blend at another count would write past the end of every one of them, or read the
+  // wrong scalars out of them.
+  if (context.allocatedChannels && context.allocatedChannels != channels)
+    return cudaErrorInvalidValue;
+  // The buffer a compact workspace blends level 0 into, when the cameras bring none. One level is
+  // a single pass that blends into the output: it reads no scratch, and latches none.
+  T* const level0Scratch = kGathers && context.reuseInputs && context.numLevels > 1 ? d_scratch : nullptr;
   if constexpr (kGathers) {
     if (channels != GATHER_CHANNELS || !remap_source_is_valid(image1) || !remap_source_is_valid(image2) || !d_loneTaps)
       return cudaErrorInvalidValue;

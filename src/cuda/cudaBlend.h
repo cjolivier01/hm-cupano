@@ -361,9 +361,9 @@ cudaError_t cudaBatchedLaplacianBlend(
  * @p d_mask changes. Note the assert only catches a changed *pointer* - changed buffer *contents*
  * are not detected.
  *
- * @p channels is effectively latched too, though nothing checks it: every buffer in @p context is
- * sized from the initializing call's value. Passing a larger value later overruns those buffers
- * and a smaller one silently produces wrong results.
+ * @p channels is latched too: every buffer in @p context is sized from the value the levels were
+ * asked for with, by allocateLevels() or by the initializing call, and a call with another value
+ * returns cudaErrorInvalidValue.
  *
  * By default, the mask is additionally treated as constant: its Gaussian pyramid is built exactly
  * once, on the initializing call, instead of on every call. Level 0 is still the caller's own buffer

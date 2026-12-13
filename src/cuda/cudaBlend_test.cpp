@@ -808,6 +808,11 @@ void check_levels_asked_for_ahead(bool compact) {
           EXPECT_EQ(lazy.allocation_size, expected) << "frame=" << frame;
           EXPECT_EQ(ahead.allocation_size, expected) << "frame=" << frame;
         }
+        // The count holds for as long as the context does, whether a request settled it or the
+        // first blend did.
+        EXPECT_EQ(Blend::run(pointers, d_mask, d_asked_ahead, lazy, other, stream), cudaErrorInvalidValue);
+        EXPECT_EQ(Blend::run(pointers, d_mask, d_asked_ahead, ahead, other, stream), cudaErrorInvalidValue);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
       }
       for (T* p : device)
         CUDA_CHECK(cudaFree(p));
@@ -861,6 +866,10 @@ TEST(CudaBlendSmallTest, OptimizedBlendRefusesLevelsAskedForAhead) {
             d_image, d_image, d_image, d_mask, d_output, context, channels, 0)),
         cudaSuccess);
     EXPECT_EQ(context.allocation_size, asked);
+    // The levels it reads from here on are the reference blender's, of that blender's channels.
+    EXPECT_EQ(
+        (cudaBatchedLaplacianBlendOptimized3<float, float>(d_image, d_image, d_image, d_mask, d_output, context, 3, 0)),
+        cudaErrorInvalidValue);
     EXPECT_EQ(optimized(), cudaSuccess);
     CUDA_CHECK(cudaDeviceSynchronize());
   }
@@ -2566,6 +2575,15 @@ void check_remapped_pyramid_is_the_pyramid_of_the_remapped(int outside_alpha) {
         }
         EXPECT_FALSE(same_bytes(expected, d_moved)) << "the pyramid of the cameras ignores its lone taps";
         EXPECT_TRUE(same_bytes(expected, second)) << "the pyramid of the cameras differs the second time";
+        // One level reads no scratch in either workspace, and the context has latched none: the
+        // next call can bring another buffer, or none. A build with assertions aborts otherwise.
+        if (levels == 1) {
+          const OnDevice<T> d_other(values);
+          ASSERT_EQ(scene.blend(gathered, scene.taps->get(), nullptr, d_other.get(), stream), cudaSuccess);
+          ASSERT_EQ(scene.blend(gathered, scene.taps->get(), d_other.get(), d_other.get(), stream), cudaSuccess);
+          CUDA_CHECK(cudaStreamSynchronize(stream));
+          EXPECT_TRUE(same_bytes(expected, d_other)) << "the single pass differs with another scratch";
+        }
 
         if constexpr (std::is_same_v<T_in, uchar4>) {
           constexpr std::uint32_t pitch = w * sizeof(uchar4) + 12;
@@ -2739,7 +2757,10 @@ void check_gathered_extents_bound_the_pyramid(bool compact) {
   CUDA_CHECK(cudaStreamDestroy(stream));
 }
 
-// What the entry points turn away, and that they do before the context is anyone's.
+// What the entry points turn away, and that they do before the context is anyone's. Then what a
+// context that is someone's turns away: the same cameras at another channel count, which the
+// entry points take from the compute type and one context of floats would serve, and with three
+// cameras the optimized blender.
 template <int N, Family family>
 void check_remapped_pyramids_reject_what_they_cannot_blend() {
   using Scene = RemappedScene<uchar4, float4, N, family>;
@@ -2747,6 +2768,8 @@ void check_remapped_pyramids_reject_what_they_cannot_blend() {
   SCOPED_TRACE("cameras=" + std::to_string(N));
   Scene scene;
   ASSERT_NO_FATAL_FAILURE(scene.build(255, pyramid_alphas(family)));
+  RemappedScene<uchar4, float3, N, family> narrow;
+  ASSERT_NO_FATAL_FAILURE(narrow.build(255, pyramid_alphas(family)));
   const OnDevice<float> d_output(Scene::values);
   const OnDevice<unsigned char> d_canvas(static_cast<size_t>(w + 1) * h * batch * sizeof(uchar4));
   const auto canvas = [&](int width) {
@@ -2780,6 +2803,27 @@ void check_remapped_pyramids_reject_what_they_cannot_blend() {
       EXPECT_EQ(scene.blend_to_canvas(context, scene.taps->get(), d_output.get(), canvas(w), 0), cudaSuccess);
       EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
       EXPECT_TRUE(context.initialized);
+      // Its levels are sized for four channels now.
+      EXPECT_EQ(narrow.blend(context, narrow.taps->get(), d_output.get(), d_output.get(), 0), cudaErrorInvalidValue);
+      EXPECT_EQ(
+          narrow.blend_to_canvas(context, narrow.taps->get(), d_output.get(), canvas(w), 0), cudaErrorInvalidValue);
+      if constexpr (family == Family::Three) {
+        // cudaBatchedLaplacianBlendOptimized3() binds level-0 images of its own, and would leave
+        // a context that passes for one that blends buffers.
+        EXPECT_EQ(
+            (cudaBatchedLaplacianBlendOptimized3<float, float>(
+                scene.pointers[0],
+                scene.pointers[1],
+                scene.pointers[2],
+                scene.mask->get(),
+                d_output.get(),
+                context,
+                4,
+                0)),
+            cudaErrorInvalidValue);
+      }
+      EXPECT_EQ(scene.blend(context, scene.taps->get(), d_output.get(), d_output.get(), 0), cudaSuccess);
+      EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     }
   }
 }

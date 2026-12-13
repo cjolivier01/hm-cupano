@@ -1829,6 +1829,11 @@ static cudaError_t laplacian_blend_with_context_n(
   }
   if (context.numLevels < 1)
     return cudaErrorInvalidValue;
+  // The levels are sized for the channel count they were asked for with, ahead of the first blend
+  // or by it, and one context serves every count of its scalar. A blend at another count would
+  // write past the end of every level, or read the wrong scalars out of them.
+  if (context.allocatedChannels && context.allocatedChannels != CHANNELS)
+    return cudaErrorInvalidValue;
   // An extent that has grown since it was latched would be blended against levels that are still
   // zero outside the old one. Refused here, ahead of everything that records this call's
   // pointers: bound first, the mask's would pass for the one the levels below were built from, and
@@ -1847,9 +1852,9 @@ static cudaError_t laplacian_blend_with_context_n(
   context.d_maskPyr[0] = const_cast<T*>(d_mask);
   for (int i = 0; i < N_IMAGES; ++i) {
     if constexpr (kGathers) {
-      // No level-0 images. A compact workspace blends level 0 into the first one's place all the
-      // same.
-      context.d_gauss[i][0] = i == 0 && context.reuseInputs ? d_scratch : nullptr;
+      // No level-0 images. A compact workspace of more than one level blends level 0 into the
+      // first one's place all the same. One level is a single pass that reads no scratch.
+      context.d_gauss[i][0] = i == 0 && context.reuseInputs && context.numLevels > 1 ? d_scratch : nullptr;
     } else {
       context.d_gauss[i][0] = const_cast<T*>(images[i]);
     }
