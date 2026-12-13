@@ -716,9 +716,10 @@ TEST(CudaPanoAlphaTest, MinimizeBlendBailsWhenTheHardBaselineHasNoDataOutsideThe
 
   const BlendSettings blend = BlendSettings::Alpha(0.05f);
   // The blend it falls back on covers the whole canvas, and reads the cameras the way a blend
-  // that was never asked to minimize does.
-  {
-    hm::pano::cuda::CudaStitchPano<float4, float4> probe(1, blend, masks, true, /*minimize_blend=*/true);
+  // that was never asked to minimize does. So does a pyramid in its place, whose first level
+  // then comes from the frames as well.
+  for (const BlendSettings& probed : {blend, BlendSettings(3)}) {
+    hm::pano::cuda::CudaStitchPano<float4, float4> probe(1, probed, masks, true, /*minimize_blend=*/true);
     ASSERT_TRUE(probe.status().ok()) << probe.status().message();
     ASSERT_FALSE(probe.minimizes_blend()) << "the hole was meant to trip the guard";
     EXPECT_EQ(has_lone_taps(probe), (hm::kStitcherAlphaBlendRemaps<float4, float4>));
@@ -778,9 +779,10 @@ TEST(CudaPanoAlphaTest, MinimizeBlendGuardReadsTheLabelsTheHardBaselineWasBuiltF
 
   const BlendSettings blend = BlendSettings::Alpha(0.05f);
   // The blend it falls back on covers the whole canvas, and reads the cameras the way a blend
-  // that was never asked to minimize does.
-  {
-    hm::pano::cuda::CudaStitchPano<float4, float4> probe(1, blend, masks, true, /*minimize_blend=*/true);
+  // that was never asked to minimize does. So does a pyramid in its place, whose first level
+  // then comes from the frames as well.
+  for (const BlendSettings& probed : {blend, BlendSettings(3)}) {
+    hm::pano::cuda::CudaStitchPano<float4, float4> probe(1, probed, masks, true, /*minimize_blend=*/true);
     ASSERT_TRUE(probe.status().ok()) << probe.status().message();
     ASSERT_FALSE(probe.minimizes_blend()) << "the hole was meant to trip the guard";
     EXPECT_EQ(has_lone_taps(probe), (hm::kStitcherAlphaBlendRemaps<float4, float4>));
@@ -1694,6 +1696,11 @@ class TapProbe : public hm::pano::cuda::CudaStitchPano<T_pipeline, T_compute> {
   std::unique_ptr<hm::CudaMat<int>>& blend_taps() {
     return this->stitch_context_->cudaBlendLoneTaps;
   }
+  // Whether a frame has gone through the remaps. The first that does finds their buffers never
+  // cleared and clears them; one that reads the cameras through their maps leaves that undone.
+  bool remapped_a_frame() const {
+    return !this->stitch_context_->scratch_needs_clear;
+  }
 };
 
 // Whichever route a frame takes, and whichever the frame before it took, the pixels are the same.
@@ -1815,6 +1822,9 @@ void check_output_routes_agree_2(bool compact_workspace, int batch = 1) {
             run(stitcher, earlier, earlier_frame, &ignored);
             run(stitcher, later, 0, &result);
             ASSERT_FALSE(::testing::Test::HasFatalFailure());
+            // The bytes do not say which way a stitcher went: one with a table that remaps first
+            // all the same writes its twin's.
+            EXPECT_EQ(stitcher.remapped_a_frame(), !tapped);
             results.push_back(result);
             labels.push_back(
                 std::string(route_name(later)) + " after frame " + std::to_string(earlier_frame) + " " +
@@ -2162,6 +2172,9 @@ void check_converted_routes_agree_2(bool compact_workspace, int batch = 1) {
               run(stitcher, later, 0, &result);
               note_route(stitcher, later, earlier == ConvertedRoute::kLarger);
               ASSERT_FALSE(::testing::Test::HasFatalFailure());
+              // The bytes do not say which way a stitcher went: one with a table that remaps first
+              // all the same writes its twin's.
+              EXPECT_EQ(stitcher.remapped_a_frame(), !tapped);
               results.push_back(result);
               labels.push_back(
                   std::string(route_name(later)) + " after frame " + std::to_string(earlier_frame) + " " +

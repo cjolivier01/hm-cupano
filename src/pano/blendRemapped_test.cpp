@@ -1448,7 +1448,7 @@ void expect_a_table_unless_the_blend_minimizes(int n, Make make, Run run) {
 }
 TEST(BlendRemappedTest, OnlyABlendOfTheWholeCanvasHasATable) {
   const std::vector<std::pair<const char*, BlendSettings>> blends = {
-      {"alpha 0.2", BlendSettings::Alpha(0.2f)}, {"one level", BlendSettings(1)}};
+      {"alpha 0.2", BlendSettings::Alpha(0.2f)}, {"one level", BlendSettings(1)}, {"three levels", BlendSettings(3)}};
   for (const auto& named : blends) {
     SCOPED_TRACE(named.first);
     const BlendSettings blend = named.second;
