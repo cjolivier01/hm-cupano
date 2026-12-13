@@ -51,17 +51,25 @@ TEST(CudaMatBasic, ExplicitStreamsAndHostCopies) {
 // clear_outside() stands in for a whole-buffer clear ahead of a write that covers `keep`, so it
 // owes zero to every pixel outside the rectangle and must not touch one inside it - on each image
 // of a batch, for a rectangle that hangs over an edge, and for one that misses the image, where
-// there is nothing to keep.
-TEST(CudaMatBasic, ClearOutsideZeroesEverythingButTheKeptRectangle) {
+// there is nothing to keep. The rectangle is handed to the fill in bytes, so a pixel whose size is
+// not a power of two is tried as well.
+template <typename T>
+void check_clear_outside(int channels, int depth) {
   constexpr int W = 37;
   constexpr int H = 23;
   const cv::Rect image(0, 0, W, H);
-  cv::Mat fill(H, W, CV_32FC4);
+  cv::Mat pattern(H, W, CV_32FC(channels));
   for (int y = 0; y < H; ++y) {
     for (int x = 0; x < W; ++x) {
-      fill.at<cv::Vec4f>(y, x) = cv::Vec4f(1.0f + x, 1.0f + y, 1.0f + x + y, 255.0f);
+      float* pixel = pattern.ptr<float>(y, x);
+      for (int c = 0; c < channels; ++c) {
+        pixel[c] = 1.0f + x + (c + 1) * y;
+      }
     }
   }
+  // Small integers, so the narrower depth holds every value exactly.
+  cv::Mat fill;
+  pattern.convertTo(fill, CV_MAKETYPE(depth, channels));
   const std::vector<cv::Rect> keeps = {
       cv::Rect(5, 4, 11, 7), // interior: all four strips
       image, // nothing to clear
@@ -75,19 +83,31 @@ TEST(CudaMatBasic, ClearOutsideZeroesEverythingButTheKeptRectangle) {
   };
   for (const cv::Rect& keep : keeps) {
     SCOPED_TRACE(testing::Message() << "keep " << keep);
-    CudaMat<float4> gpu(std::vector<cv::Mat>{fill, fill}, /*copy=*/true);
+    CudaMat<T> gpu(std::vector<cv::Mat>{fill, fill}, /*copy=*/true);
     ASSERT_EQ(cudaSuccess, gpu.clear_outside(keep, cudaStream_t{}));
     ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
 
-    cv::Mat expected(H, W, CV_32FC4, cv::Scalar::all(0));
+    cv::Mat expected(H, W, pattern.type(), cv::Scalar::all(0));
+#if !GPU_BACKEND_HIP
+    // On ROCm the kept rectangle goes with the rest; see clear_outside().
     const cv::Rect kept = keep & image;
     if (!kept.empty()) {
-      fill(kept).copyTo(expected(kept));
+      pattern(kept).copyTo(expected(kept));
     }
+#endif
     for (int b = 0; b < gpu.batch_size(); ++b) {
-      EXPECT_EQ(cv::norm(expected, gpu.download(b), cv::NORM_INF), 0) << "batch item " << b;
+      cv::Mat got;
+      gpu.download(b).convertTo(got, CV_32F);
+      EXPECT_EQ(cv::norm(expected, got, cv::NORM_INF), 0) << "batch item " << b;
     }
   }
+}
+
+TEST(CudaMatBasic, ClearOutsideZeroesEverythingButTheKeptRectangle) {
+  check_clear_outside<float4>(4, CV_32F);
+}
+TEST(CudaMatBasic, ClearOutsideZeroesEverythingButTheKeptRectangleSixBytePixels) {
+  check_clear_outside<half3>(3, CV_16F);
 }
 
 #if GPU_BACKEND_CUDA

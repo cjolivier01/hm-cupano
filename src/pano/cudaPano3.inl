@@ -422,8 +422,10 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano3<T_pipeline, T
     }
   } else {
     for (size_t i = 0; i < inputs.size(); ++i) {
+      // The rectangle remap_to_surface_for_blending() launches over: the x map's width and the y
+      // map's height.
       const cv::Rect footprint(
-          canvas_manager.canvas_positions()[i], cv::Size(remap_x[i]->width(), remap_x[i]->height()));
+          canvas_manager.canvas_positions()[i], cv::Size(remap_x[i]->width(), remap_y[i]->height()));
       CUDA_RETURN_IF_ERROR(clear_stale(i, footprint));
       CUDA_RETURN_IF_ERROR(remap_to_surface_for_blending(
           *inputs[i],

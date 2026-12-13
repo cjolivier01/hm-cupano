@@ -452,7 +452,8 @@ class CudaMat {
    * For scratch whose `keep` rectangle is about to be overwritten end to end: the buffer ends up
    * as a whole-buffer clear followed by that write would leave it, without first clearing what
    * the write covers. `keep` is in image coordinates and is clipped to the image; a rectangle
-   * that misses the image altogether clears all of it.
+   * that misses the image altogether clears all of it. On ROCm the kept rectangle is cleared with
+   * the rest, in one fill, until the rectangle fills have been timed there.
    */
   cudaError_t clear_outside(const cv::Rect& keep, cudaStream_t stream);
 

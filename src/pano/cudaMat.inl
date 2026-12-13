@@ -369,7 +369,15 @@ cudaError_t CudaMat<T>::upload(const cv::Mat& cpu_mat, int batch_item, cudaStrea
 template <typename T>
 cudaError_t CudaMat<T>::clear_outside(const cv::Rect& keep, cudaStream_t stream) {
   const cv::Rect kept = keep & cv::Rect(0, 0, width(), height());
-  if (kept.empty()) {
+#if GPU_BACKEND_HIP
+  // What this replaced was one fill of the whole buffer, and ROCm's 2D fill has not been timed on
+  // rectangles narrower than the pitch, so that backend keeps the one fill. The caller overwrites
+  // `keep` either way.
+  const bool everything = true;
+#else
+  const bool everything = kept.empty();
+#endif
+  if (everything) {
     return cudaMemsetAsync(d_data_, 0, size(), stream);
   }
   const size_t row_bytes = static_cast<size_t>(pitch());

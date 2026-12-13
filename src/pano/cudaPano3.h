@@ -55,8 +55,9 @@ struct StitchingContext3 {
   // Per-frame clearing of the remap scratch is only needed for buffers something else writes.
   // The remap covers each camera's projected footprint, which the control maps fix for the life
   // of the stitcher, so pixels outside it keep whatever the first clear left there. The blend
-  // destination is the exception - it is overwritten end to end every frame - and a compact
-  // workspace aliases the pyramid scratch onto all of them, so there nothing can be hoisted.
+  // destination is the exception - it is overwritten end to end every frame. A compact workspace
+  // goes on clearing all of them every frame, which is more than it has to: its blend runs in
+  // place over the first buffer and only reads the others.
   //
   // `fused` is a per-call argument, but both soft-seam remap routes store to every pixel of a
   // camera's remap grid and to nothing outside it, so switching between them leaves nothing

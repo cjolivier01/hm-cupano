@@ -692,7 +692,8 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPanoN<T_pipeline, T
     int dx = canvas_manager_->canvas_positions()[i].x;
     int dy = canvas_manager_->canvas_positions()[i].y;
     if (stitch_context_->scratch_needs_clear) {
-      auto cuerr = stitch_context_->cudaFull[i]->clear_outside(cv::Rect(dx, dy, mx.width(), mx.height()), stream);
+      // The rectangle remap_soft() launches over: the x map's width and the y map's height.
+      auto cuerr = stitch_context_->cudaFull[i]->clear_outside(cv::Rect(dx, dy, mx.width(), my.height()), stream);
       if (cuerr != cudaSuccess)
         return CudaStatus(cuerr);
     }
