@@ -723,6 +723,28 @@ def test_a_script_has_its_work_done_by_a_loaded_server_and_takes_it_along(tmp_pa
         sweep.stdout.close()
 
 
+def test_importing_the_script_leaves_forked_children_able_to_use_cuda() -> None:
+    # The Python points are forked from a server that has imported what the script imports,
+    # and each runs the script again. torch will not initialize CUDA in a child of a process
+    # that has asked it for the device count, which torch.cuda.is_available() does. Nothing
+    # the script imports, and nothing it does while it is imported, may ask.
+    code = (
+        "import os, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import benchmark_pano, torch\n"
+        "child = os.fork()\n"
+        "if child == 0:\n"
+        "    print('bad fork:', torch.cuda._is_in_bad_fork(), flush=True)\n"
+        "    os._exit(0)\n"
+        "os.waitpid(child, 0)\n"
+    )
+    scripts = str(benchmark.REPO_ROOT / "scripts")
+    ran = subprocess.run(
+        [sys.executable, "-c", code, scripts], capture_output=True, text=True, check=True
+    )
+    assert ran.stdout.splitlines()[-1] == "bad fork: False"
+
+
 def test_a_python_point_that_is_killed_is_a_failed_point(
     monkeypatch, tmp_path: Path, fork_server_environment
 ) -> None:
