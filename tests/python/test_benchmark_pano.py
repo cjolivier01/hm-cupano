@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import multiprocessing
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -38,6 +39,10 @@ def test_default_sizes_end_with_uhd_and_match_the_makefile(monkeypatch) -> None:
     listed = " ".join(f"{width}x{height}" for width, height in sizes)
     assert f"'BENCHMARK_SIZES Override benchmark input sizes (default: {listed}).'" in makefile
     assert "@$(call run_pano_benchmark,$(BENCHMARK_SIZES))" in makefile
+    # So does the README.
+    readme = (benchmark.REPO_ROOT / "README.md").read_text()
+    (said,) = [line for line in readme.splitlines() if line.startswith("The standard input sizes")]
+    assert re.findall(r"\d+x\d+", said.split(". ")[0]) == listed.split()
 
 
 def test_selected_configurations_cover_specialized_and_generic_paths() -> None:
