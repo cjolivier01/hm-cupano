@@ -158,6 +158,29 @@ Rig warped_rig(int n) {
   return rig_of(std::move(cameras), 45, 30, cv::Range(0, INT_MAX));
 }
 
+// A rig a minimized blend takes. Such a blend writes the seams and 128 columns either side of
+// them, wants that to be under nine tenths of the canvas, and wants every pixel outside it mapped
+// by the camera that owns it. So the seams are eight columns apart in the middle of a canvas 520
+// wide, the first and last cameras' grids cover everything outside that region, and unmapped
+// entries stay inside it. The cameras between keep grids that stop short of the top and bottom.
+Rig minimized_rig(int n) {
+  std::vector<Camera> cameras;
+  for (int i = 0; i < n; ++i) {
+    Camera c = camera(i);
+    if (i == 0 || i == n - 1) {
+      c.grid_w = 300;
+      c.grid_h = 48;
+      c.x = i == 0 ? 0 : 220;
+      c.y = 0;
+    } else {
+      c.grid_w = 110;
+      c.x = 200 + 4 * i;
+    }
+    cameras.push_back(c);
+  }
+  return rig_of(std::move(cameras), 236, 8, cv::Range(225, 295));
+}
+
 ControlMasks two_camera_masks(const ControlMasksN& mn) {
   ControlMasks m;
   m.img1_col = mn.img_col[0];
@@ -746,5 +769,64 @@ TEST(BlendRemappedTest, ATableReadsMapsThatAreViews) {
   EXPECT_EQ(expected, actual);
   // A table without a tap in it would agree with any other.
   EXPECT_GT(std::count_if(expected.begin(), expected.end(), [](int tap) { return tap != kNoLoneTap; }), 0);
+}
+
+//------------------------------------------------------------------------------
+// Which stitchers have a table
+//------------------------------------------------------------------------------
+
+// A blend that minimizes remaps each camera's part of the seam region into buffers the size of
+// that region, and nothing there reads a camera through its maps: such a stitcher builds no
+// table. One asked to minimize over a rig it cannot minimize over blends the whole canvas, and
+// has to read the cameras the way a stitcher that was never asked does. `make` is (rig, minimize)
+// -> a stitcher of `n` cameras.
+template <class Make, class Run>
+void expect_a_table_unless_the_blend_minimizes(int n, Make make, Run run) {
+  {
+    const Rig rig = minimized_rig(n);
+    const auto minimized = make(rig, true), whole = make(rig, false);
+    ASSERT_TRUE(minimized->status().ok()) << minimized->status().message();
+    ASSERT_TRUE(whole->status().ok()) << whole->status().message();
+    ASSERT_TRUE(minimized->minimizes_blend()) << "this rig was meant to be one a blend minimizes over";
+    EXPECT_TRUE(minimized->blend_taps() == nullptr);
+    EXPECT_TRUE(whole->blend_taps() != nullptr);
+  }
+  const Rig rig = warped_rig(n);
+  const auto asked = make(rig, true), remap_first = make(rig, true);
+  ASSERT_TRUE(asked->status().ok()) << asked->status().message();
+  ASSERT_FALSE(asked->minimizes_blend()) << "this rig was meant to be one no blend minimizes over";
+  using Pano = typename decltype(asked)::element_type;
+  expect_the_same_bytes_without<uchar4>(&Pano::blend_taps, *asked, *remap_first, rig.cameras, run);
+}
+TEST(BlendRemappedTest, OnlyABlendOfTheWholeCanvasHasATable) {
+  const std::vector<std::pair<const char*, BlendSettings>> blends = {
+      {"alpha 0.2", BlendSettings::Alpha(0.2f)}, {"one level", BlendSettings(1)}};
+  for (const auto& named : blends) {
+    SCOPED_TRACE(named.first);
+    const BlendSettings blend = named.second;
+    {
+      SCOPED_TRACE("two cameras");
+      const auto make = [blend](const Rig& rig, bool minimize) {
+        return std::make_unique<Pano2<uchar4, float4>>(
+            kBatch, blend, two_camera_masks(rig.masks), true, minimize, 0, false);
+      };
+      expect_a_table_unless_the_blend_minimizes(2, make, run_two);
+    }
+    for (bool fused : {false, true}) {
+      SCOPED_TRACE(fused ? "three cameras, fused remap" : "three cameras, reference remap");
+      const auto make = [blend](const Rig& rig, bool minimize) {
+        return std::make_unique<Pano3<uchar4, float4>>(
+            kBatch, blend, three_camera_masks(rig.masks), true, 0, minimize, false);
+      };
+      expect_a_table_unless_the_blend_minimizes(3, make, run_three(fused));
+    }
+    {
+      SCOPED_TRACE("four cameras");
+      const auto make = [blend](const Rig& rig, bool minimize) {
+        return std::make_unique<PanoN<uchar4, float4>>(kBatch, blend, rig.masks, minimize, true, 0, false);
+      };
+      expect_a_table_unless_the_blend_minimizes(4, make, run_n);
+    }
+  }
 }
 } // namespace

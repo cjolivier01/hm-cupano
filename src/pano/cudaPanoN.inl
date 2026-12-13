@@ -225,7 +225,9 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
       status_ = CudaStatus(cuerr);
       return;
     }
-    if (blend.is_single_pass() && !minimize_blend_) {
+    // A blend that was asked to minimize and found no region to (minimizes_blend()) runs over the
+    // whole canvas like any other, and reads the cameras the same way.
+    if (blend.is_single_pass() && !minimizes_blend()) {
       stitch_context_->cudaBlendLoneTaps = upload_lone_taps(
           seam_color_f,
           [n](const float* weights, size_t pixels) { return cudaLoneCameraMapN(weights, pixels, n); },
