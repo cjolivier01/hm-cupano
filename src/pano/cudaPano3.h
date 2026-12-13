@@ -70,6 +70,10 @@ struct StitchingContext3 {
   // Soft-seam: 3-channel mask; or if hard seam, single-channel:
   std::unique_ptr<CudaMat<T_compute>> cudaBlendSoftSeam;
   std::unique_ptr<CudaMat<unsigned char>> cudaBlendHardSeam;
+  // The soft-seam mask's lone-tap table (kNoLoneTap, cudaTypes.h). Built when the blend is a
+  // single pass over the whole canvas, which is the blend that can read the cameras through
+  // their remap maps, and null otherwise.
+  std::unique_ptr<CudaMat<int>> cudaBlendLoneTaps;
 
   // 3-image Laplacian-blend context (for soft-seam case):
   std::unique_ptr<CudaBatchLaplacianBlendContext3<BaseScalar_t<T_compute>>> laplacian_blend_context;

@@ -53,6 +53,10 @@ struct StitchingContextN {
   std::unique_ptr<CudaMat<T_compute>> cudaBlendOut;
   // Soft seam mask: [H x W x N] base scalars (not batched)
   std::unique_ptr<BaseScalar_t<T_compute>, CudaFreeDeleter<BaseScalar_t<T_compute>>> cudaBlendSoftSeam;
+  // That mask's lone-tap table (kNoLoneTap, cudaTypes.h). Built when the blend is a single pass
+  // over the whole canvas, which is the blend that can read the cameras through their remap
+  // maps, and null otherwise.
+  std::unique_ptr<CudaMat<int>> cudaBlendLoneTaps;
 
   using BlendContextVariant = std::variant<
       std::monostate,
@@ -177,6 +181,16 @@ class CudaStitchPanoN {
       const cv::Point& blend_origin,
       BaseScalar_t<T_compute>* out,
       CudaMat<T_pipeline>* canvas = nullptr);
+
+  // The alpha blend over the whole canvas with each camera read through its remap maps instead
+  // of remapped first: one kernel, and no remap buffer written or read. cudaBlendOut serves only
+  // as the result's staging buffer when the canvas cannot take it directly. For the pixel types
+  // kAlphaBlendRemaps names, and N cameras exactly.
+  template <typename T_input, int N>
+  CudaStatus blend_alpha_remapped(
+      const std::vector<const CudaMat<T_input>*>& inputs,
+      CudaMat<T_pipeline>& canvas,
+      cudaStream_t stream);
 
  protected:
   // Protected as in CudaStitchPano, so that a test can read the workspace's state through a

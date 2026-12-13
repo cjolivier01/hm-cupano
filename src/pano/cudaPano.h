@@ -45,6 +45,10 @@ struct StitchingContext {
 
   std::unique_ptr<CudaMat<T_compute>> cudaBlendSoftSeam;
   std::unique_ptr<CudaMat<unsigned char>> cudaBlendHardSeam;
+  // The soft-seam mask's lone-tap table (kNoLoneTap, cudaTypes.h). Built when the blend is a
+  // single pass over the whole canvas, which is the blend that can read the cameras through
+  // their remap maps, and null otherwise.
+  std::unique_ptr<CudaMat<int>> cudaBlendLoneTaps;
 
   // Scratch buffers
   std::unique_ptr<CudaMat<T_compute>> cudaFull1;
@@ -163,13 +167,33 @@ class CudaStitchPano {
       std::unique_ptr<CudaMat<T_pipeline>>&& canvas,
       bool borrow_workspace_output = false);
 
-  /// Writes every pyramid level of the soft blend to @p directory.
+  /// Writes every pyramid level of the soft blend to @p directory, from what the last frame left
+  /// in the workspace.
   ///
   /// `const` in the sense that it does not change what the next frame produces, not in the sense
   /// that it leaves the workspace alone: the per-frame path never materializes the Laplacian
   /// pyramids, so this rebuilds them into the context's own buffers (allocating them on first
   /// use) before dumping. Serialize it against processing, like the rest of the debug hooks.
+  ///
+  /// A blend that reads the cameras through their remap maps leaves no remapped frames behind,
+  /// so there is no full-resolution level to build the rest from, and this returns an error
+  /// that says so. The overload that takes the frames works on either kind of stitcher.
   CudaStatus dump_soft_blend_pyramid(const std::string& directory, cudaStream_t stream) const;
+
+  /// Writes every pyramid level of the soft blend of these frames to @p directory.
+  ///
+  /// Works on any Laplacian stitcher with a standard workspace. The frames are remapped into the
+  /// scratch buffers and blended from there, as a stitcher without a lone-tap table blends every
+  /// frame, in a blend context made for the dump and freed before this returns. The stitcher's
+  /// own context is not touched: the dump leaves the workspace the size it was, and the next
+  /// frame comes out as it would have. A failure does not change status(). Serialize it against
+  /// processing, like the rest of the debug hooks.
+  template <typename T_input = T_pipeline>
+  CudaStatus dump_soft_blend_pyramid(
+      const CudaMat<T_input>& inputImage1,
+      const CudaMat<T_input>& inputImage2,
+      const std::string& directory,
+      cudaStream_t stream);
 
  protected:
   template <typename T_input>

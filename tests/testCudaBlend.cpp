@@ -96,7 +96,7 @@ int stitch_and_time(
   }
 
   if (!options.dump_pyramid_dir.empty()) {
-    auto dump_status = pano.dump_soft_blend_pyramid(options.dump_pyramid_dir, stream);
+    auto dump_status = pano.dump_soft_blend_pyramid(inputImage1, inputImage2, options.dump_pyramid_dir, stream);
     if (!dump_status.ok()) {
       std::cerr << dump_status.message() << std::endl;
       return dump_status.code();

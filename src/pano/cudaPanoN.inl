@@ -225,6 +225,14 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
       status_ = CudaStatus(cuerr);
       return;
     }
+    if (blend.is_single_pass() && !minimize_blend_) {
+      stitch_context_->cudaBlendLoneTaps = upload_lone_taps(
+          seam_color_f,
+          [n](const float* weights, size_t pixels) { return cudaLoneCameraMapN(weights, pixels, n); },
+          masks.img_col,
+          masks.img_row,
+          canvas_manager_->canvas_positions());
+    }
 
     stitch_context_->cudaFull.resize(n);
     stitch_context_->cudaFull_raw.resize(n);
@@ -547,6 +555,80 @@ CudaStatus CudaStitchPanoN<T_pipeline, T_compute>::blend_soft_dispatch(
 }
 
 template <typename T_pipeline, typename T_compute>
+template <typename T_input, int N>
+CudaStatus CudaStitchPanoN<T_pipeline, T_compute>::blend_alpha_remapped(
+    const std::vector<const CudaMat<T_input>*>& inputs,
+    CudaMat<T_pipeline>& canvas,
+    cudaStream_t stream) {
+  if constexpr (kAlphaBlendRemaps<T_input, T_compute>) {
+    RemapSources<T_input, N> sources{};
+    for (int i = 0; i < N; ++i) {
+      const auto& mx = *stitch_context_->remap_x[i];
+      const auto& my = *stitch_context_->remap_y[i];
+      sources.image[i].src = inputs[i]->surface();
+      sources.image[i].mapX = mx.data();
+      sources.image[i].mapY = my.data();
+      sources.image[i].offsetX = canvas_manager_->canvas_positions()[i].x;
+      sources.image[i].offsetY = canvas_manager_->canvas_positions()[i].y;
+      sources.image[i].remapW = mx.width();
+      sources.image[i].remapH = mx.height();
+      sources.image[i].outsideAlpha = 255;
+    }
+    CudaMat<T_compute>& blended = *stitch_context_->cudaBlendOut;
+    if (blend_converts_to(canvas, blended)) {
+      if constexpr (kBlendConvertsTo<T_pipeline, T_compute>) {
+        return CudaStatus(
+            cudaBatchedAlphaBlendRemappedToCanvasN<T_input, T_compute, T_pipeline, N>(
+                sources,
+                stitch_context_->cudaBlendSoftSeam.get(),
+                stitch_context_->cudaBlendLoneTaps->data(),
+                canvas.surface(),
+                blended.width(),
+                blended.height(),
+                stitch_context_->batch_size(),
+                stream));
+      }
+    }
+    BaseScalar_t<T_compute>* blend_out = blended.data_raw();
+    bool canvas_is_output = false;
+    if constexpr (std::is_same_v<T_pipeline, T_compute>) {
+      if (is_flat_like(canvas, blended)) {
+        blend_out = canvas.data_raw();
+        canvas_is_output = true;
+      }
+    }
+    // cudaBlendOut is cudaFull[0] in a compact workspace, and then a buffer the blend wrote.
+    if (blend_out == stitch_context_->cudaFull[0]->data_raw())
+      stitch_context_->blend_wrote_scratch = true;
+    const cudaError_t blend_error = cudaBatchedAlphaBlendRemappedN<T_input, T_compute, N>(
+        sources,
+        stitch_context_->cudaBlendSoftSeam.get(),
+        stitch_context_->cudaBlendLoneTaps->data(),
+        blend_out,
+        blended.width(),
+        blended.height(),
+        stitch_context_->batch_size(),
+        stream);
+    if (blend_error != cudaSuccess || canvas_is_output)
+      return CudaStatus(blend_error);
+    return CudaStatus(
+        copy_roi_batched<T_compute, T_pipeline>(
+            blended.surface(),
+            blended.width(),
+            blended.height(),
+            0,
+            0,
+            canvas.surface(),
+            0,
+            0,
+            stitch_context_->batch_size(),
+            stream));
+  } else {
+    return CudaStatus(cudaErrorNotSupported, "This alpha blend does not remap these pixel types");
+  }
+}
+
+template <typename T_pipeline, typename T_compute>
 template <typename T_input>
 CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPanoN<T_pipeline, T_compute>::process(
     const std::vector<const CudaMat<T_input>*>& inputs,
@@ -721,6 +803,41 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPanoN<T_pipeline, T
     }
 
     return std::move(canvas);
+  }
+
+  if constexpr (kAlphaBlendRemaps<T_input, T_compute>) {
+    if (stitch_context_->cudaBlendLoneTaps) {
+      CudaStatus s;
+      switch (stitch_context_->n_images) {
+        case 2:
+          s = blend_alpha_remapped<T_input, 2>(inputs, *canvas, stream);
+          break;
+        case 3:
+          s = blend_alpha_remapped<T_input, 3>(inputs, *canvas, stream);
+          break;
+        case 4:
+          s = blend_alpha_remapped<T_input, 4>(inputs, *canvas, stream);
+          break;
+        case 5:
+          s = blend_alpha_remapped<T_input, 5>(inputs, *canvas, stream);
+          break;
+        case 6:
+          s = blend_alpha_remapped<T_input, 6>(inputs, *canvas, stream);
+          break;
+        case 7:
+          s = blend_alpha_remapped<T_input, 7>(inputs, *canvas, stream);
+          break;
+        case 8:
+          s = blend_alpha_remapped<T_input, 8>(inputs, *canvas, stream);
+          break;
+        default:
+          s = CudaStatus(cudaErrorInvalidValue, "Unsupported N for blend: supported 2..8");
+          break;
+      }
+      if (!s.ok())
+        return s;
+      return std::move(canvas);
+    }
   }
 
   // Soft seam: remap each input into its own full canvas buffer, then N-way blend.

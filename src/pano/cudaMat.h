@@ -577,6 +577,72 @@ inline constexpr bool kBlendConvertsTo =
 #endif
 
 /**
+ * @brief Whether an alpha blend can read `T_input` cameras through their remap maps, and so do
+ *        without remapping them into `T_workspace` buffers first: the `...Remapped` alpha entry
+ *        points.
+ *
+ * Those are compiled from the CUDA sources for the pairs in CUPANO_REMAPPED_ALPHA_PAIRS
+ * (cudaUtils.cuh), which this has to match. Any other pair, and any other backend, remaps into
+ * the workspace and blends that.
+ */
+template <typename T_input, typename T_workspace>
+inline constexpr bool kAlphaBlendRemaps =
+#if GPU_BACKEND_CUDA || GPU_BACKEND_HIP
+    (std::is_same_v<T_input, uchar4> &&
+     (std::is_same_v<T_workspace, float3> || std::is_same_v<T_workspace, float4> ||
+      std::is_same_v<T_workspace, half3>)) ||
+    (std::is_same_v<T_input, float4> && std::is_same_v<T_workspace, float4>) ||
+    (std::is_same_v<T_input, half4> && std::is_same_v<T_workspace, half4>) ||
+    (std::is_same_v<T_input, Rgb10A2> && std::is_same_v<T_workspace, half4>);
+#else
+    false;
+#endif
+
+/**
+ * @brief Uploads the lone-tap table (kNoLoneTap, cudaTypes.h) of a soft-seam mask over cameras
+ *        with these remap maps.
+ *
+ * @param device_mask  The mask as it is uploaded, in the scalar depth the blend kernels read.
+ * @param lone_cameras One of cudaLoneCameraMap(), ...3() and ...N(), as (weights, pixels).
+ * @param remap_x,remap_y Each camera's maps as they are uploaded (CV_16U), in the order the blend
+ *                     takes the cameras.
+ * @param positions    Where each camera's remap grid sits on the canvas the mask covers.
+ */
+template <typename LoneCameras>
+inline std::unique_ptr<CudaMat<int>> upload_lone_taps(
+    const cv::Mat& device_mask,
+    LoneCameras&& lone_cameras,
+    const std::vector<cv::Mat>& remap_x,
+    const std::vector<cv::Mat>& remap_y,
+    const std::vector<cv::Point>& positions) {
+  CV_Assert(remap_x.size() == remap_y.size() && remap_x.size() == positions.size());
+  // Widening is exact, so these are the values a kernel sees when it casts a weight to float.
+  cv::Mat weights;
+  device_mask.convertTo(weights, CV_32F);
+  const std::vector<unsigned char> lone = lone_cameras(weights.ptr<float>(), weights.total());
+  // cudaLoneTaps() indexes each map as one run of rows; a map that is a view of a wider one is
+  // copied into that shape first.
+  std::vector<cv::Mat> rows_x, rows_y;
+  std::vector<HostRemapMaps> cameras;
+  for (size_t i = 0; i < remap_x.size(); ++i) {
+    CV_Assert(remap_x[i].type() == CV_16U && remap_y[i].type() == CV_16U && remap_x[i].size() == remap_y[i].size());
+    rows_x.push_back(remap_x[i].isContinuous() ? remap_x[i] : remap_x[i].clone());
+    rows_y.push_back(remap_y[i].isContinuous() ? remap_y[i] : remap_y[i].clone());
+    cameras.push_back(
+        HostRemapMaps{
+            rows_x.back().ptr<unsigned short>(),
+            rows_y.back().ptr<unsigned short>(),
+            positions[i].x,
+            positions[i].y,
+            rows_x.back().cols,
+            rows_x.back().rows});
+  }
+  std::vector<int> taps =
+      cudaLoneTaps(lone.data(), weights.cols, weights.rows, cameras.data(), static_cast<int>(cameras.size()));
+  return std::make_unique<CudaMat<int>>(cv::Mat(weights.rows, weights.cols, CV_32S, taps.data()));
+}
+
+/**
  * @brief Whether such a blend over `workspace` can write `canvas`: a pixel type it converts to,
  *        and the same width, height and batch size.
  *

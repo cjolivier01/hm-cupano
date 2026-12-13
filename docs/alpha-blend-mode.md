@@ -193,6 +193,40 @@ sides are not comparable there; leave it off when they have to agree. `cupano/pa
 same choice as `blend_mode="alpha"` plus
 `feather_fraction`.
 
+## Reading the cameras through their maps
+
+Without a pyramid nothing needs a remapped image twice, so a full-canvas alpha blend does not
+remap first. `cudaBatchedAlphaBlendRemapped`, `...Remapped3` and `...RemappedN` take each camera
+as a `RemapSource` - its frames, its two maps, and where its remap grid sits on the canvas - and
+the blend kernel fetches each pixel it needs through the maps. The per-camera remap buffers are
+neither written nor read, and a frame is one kernel launch. The kernel is the same
+`BatchedBlendKernel{,3,N}`, instantiated with `RemapSource` inputs where the other route passes
+pointers. `remapped_pixel()` in `cudaUtils.cuh` follows `BatchedRemapKernelExOffset` branch for
+branch, so the blend computes the same bits from the same pixels.
+
+Outside the seam band one camera has all the weight. Which camera, and which frame position its
+maps give for the pixel, never change from frame to frame, so `cudaLoneTaps()` looks both up once
+at construction into a table of one `int` per canvas pixel (`kNoLoneTap`, `cudaTypes.h`). The
+kernel reads the tap and then the frame pixel it names: two reads, where it would otherwise read
+the weights to find the camera, the camera's two map entries to find the position, and the pixel
+last, each waiting on the one before. A pixel has no tap where no camera has all its weight,
+where that camera's grid does not reach, where the map entry is the unmapped marker, and where a
+coordinate does not fit the tap's 14 bits. A tap that points outside the frame the kernel is
+handed, or at a transparent pixel, is not taken. All of those pixels go by the mask and the maps,
+as the kernel does without a table, so the table changes no pixel. It costs four bytes a canvas
+pixel on the device.
+
+The stitchers take this route when the blend covers the whole canvas and the pixel types are a
+pair the entry points are compiled for (`kAlphaBlendRemaps`, `cudaMat.h`): `uchar4` input over
+`float3`, `float4` or `half3`; `float4` over `float4`; `half4` over `half4`; packed `Rgb10A2`
+over `half4`. Those come from the CUDA sources, which the HIP build shares. Other pairs, the
+Vulkan backend and a minimized blend remap first. In the three-camera stitcher the route stands
+in for either remap and gives a map entry outside the frame the alpha that remap would have:
+opaque for the reference remap, transparent for the fused one.
+
+A Laplacian of one level has no pyramid either. It is `BatchedBlendKernel{,3,N}` over the hard
+mask, so it takes the same route, and with no seam band every pixel its camera maps has a tap.
+
 ## Tests
 
 - `//src/pano:featherMask_test` and `tests/python/test_feather.py` check the weight field on the
@@ -209,3 +243,13 @@ same choice as `blend_mode="alpha"` plus
 - `CudaPano{,3,N}AlphaTest` cover the stitchers end to end: zero feather reproduces the hard seam
   byte for byte, a constant input is preserved exactly, the crossfade is confined to the seam band,
   minimized and full-canvas blends agree, and compact and reference workspaces agree.
+- `//src/pano:blendRemapped_test` builds each stitcher twice and takes the lone-tap table away
+  from one, which sends it down the remap-first route. The two must return the same bytes over
+  three frames, for 2, 3 and N cameras (N of 2, 3, 5 and 8), both three-camera remap routes,
+  both workspaces, alpha and a one-level Laplacian, and every pixel pair above. The maps are
+  nothing like the identity, with unmapped entries and entries outside the frame, and the frames
+  have padded rows and transparent pixels.
+- `CudaBlendRemappedTest` in `cudaBlend_test` does the same below the stitchers, against
+  `batched_remap_kernel_ex_offset()` followed by the flat blend, and then with a table of no
+  taps, a table whose taps name a camera the blend does not have, and a table whose taps point
+  somewhere else. The first two must not change a byte and the third must.

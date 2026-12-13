@@ -1421,6 +1421,11 @@ struct ScratchWitness : hm::pano::cuda::CudaStitchPanoN<uchar4, Compute> {
   bool blend_wrote_scratch() const {
     return this->stitch_context_->blend_wrote_scratch;
   }
+  // A single-pass blend with a lone-tap table reads the cameras through their remap maps. It
+  // remaps nothing, so it clears nothing either.
+  bool reads_through_maps() const {
+    return this->stitch_context_->cudaBlendLoneTaps != nullptr;
+  }
 };
 
 // As check_output_routes_agree_n(), for a pipeline whose canvas is not the compute type: the
@@ -1542,8 +1547,12 @@ void check_converted_routes_agree_n(bool compact_workspace, int batch = 1, int n
       // pyramid of more than one level runs over the scratch wherever its result goes.
       const bool in_place = blend.mode == hm::pano::BlendMode::kLaplacian && blend.num_levels > 1;
       std::set<std::string> off_route;
-      const auto note_route = [&](const Stitcher& stitcher, ConvertedRoute route) {
-        if (stitcher.blend_wrote_scratch() != (compact_workspace && (route == ConvertedRoute::kLarger || in_place)))
+      // A frame that remaps clears what the frame before it left in the scratch, so the flag is
+      // that frame's own. One that reads the cameras through their maps clears nothing, and the flag
+      // stays set once a frame has blended there.
+      const auto note_route = [&](const Stitcher& stitcher, ConvertedRoute route, bool wrote_before) {
+        const bool wrote = route == ConvertedRoute::kLarger || (wrote_before && stitcher.reads_through_maps());
+        if (stitcher.blend_wrote_scratch() != (compact_workspace && (wrote || in_place)))
           off_route.insert(route_name(route));
       };
       // Every stitcher stays alive until the comparison, so none inherits another's scratch.
@@ -1557,9 +1566,9 @@ void check_converted_routes_agree_n(bool compact_workspace, int batch = 1, int n
             ASSERT_TRUE(stitcher.status().ok()) << stitcher.status().message();
             cv::Mat ignored, result;
             run(stitcher, earlier, earlier_frame, &ignored);
-            note_route(stitcher, earlier);
+            note_route(stitcher, earlier, false);
             run(stitcher, later, 0, &result);
-            note_route(stitcher, later);
+            note_route(stitcher, later, earlier == ConvertedRoute::kLarger);
             ASSERT_FALSE(::testing::Test::HasFatalFailure());
             results.push_back(result);
             labels.push_back(

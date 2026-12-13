@@ -1963,6 +1963,11 @@ struct ScratchWitness : hm::pano::cuda::CudaStitchPano3<uchar4, Compute> {
   bool blend_wrote_scratch() const {
     return this->stitch_context_->blend_wrote_scratch;
   }
+  // A single-pass blend with a lone-tap table reads the cameras through their remap maps. It
+  // remaps nothing, so it clears nothing either.
+  bool reads_through_maps() const {
+    return this->stitch_context_->cudaBlendLoneTaps != nullptr;
+  }
 };
 
 // As check_output_routes_agree_3(), for a pipeline whose canvas is not the compute type: the
@@ -2081,10 +2086,15 @@ void check_converted_routes_agree_3(bool compact_workspace, int batch = 1) {
         const bool in_place =
             compact_workspace && blend.mode == hm::pano::BlendMode::kLaplacian && blend.num_levels > 1;
         std::set<std::string> off_route;
-        const auto note_route = [&](const Stitcher& stitcher, ConvertedRoute route, bool fused_remap) {
-          if (stitcher.blend_wrote_scratch() != (route == ConvertedRoute::kLarger || in_place))
-            off_route.insert(std::string(route_name(route)) + (fused_remap ? ", fused" : ", reference"));
-        };
+        // A frame that remaps clears what the frame before it left in the scratch, so the flag is
+        // that frame's own. One that reads the cameras through their maps clears nothing, and the flag
+        // stays set once a frame has blended there.
+        const auto note_route =
+            [&](const Stitcher& stitcher, ConvertedRoute route, bool fused_remap, bool wrote_before) {
+              const bool wrote = route == ConvertedRoute::kLarger || (wrote_before && stitcher.reads_through_maps());
+              if (stitcher.blend_wrote_scratch() != (wrote || in_place))
+                off_route.insert(std::string(route_name(route)) + (fused_remap ? ", fused" : ", reference"));
+            };
         // Every stitcher stays alive until the comparison, so none inherits another's scratch.
         std::vector<std::unique_ptr<Stitcher>> stitchers;
         for (const ConvertedRoute earlier : routes) {
@@ -2098,9 +2108,9 @@ void check_converted_routes_agree_3(bool compact_workspace, int batch = 1) {
               cv::Mat ignored, result;
               // The earlier frame goes down this remap route after frame 1 and the other after 2.
               run(stitcher, earlier, (earlier_frame == 1) == fused, earlier_frame, &ignored);
-              note_route(stitcher, earlier, (earlier_frame == 1) == fused);
+              note_route(stitcher, earlier, (earlier_frame == 1) == fused, false);
               run(stitcher, later, fused, 0, &result);
-              note_route(stitcher, later, fused);
+              note_route(stitcher, later, fused, earlier == ConvertedRoute::kLarger);
               ASSERT_FALSE(::testing::Test::HasFatalFailure());
               results.push_back(result);
               labels.push_back(
