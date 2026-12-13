@@ -903,10 +903,10 @@ TEST(CudaPanoNHardSeamTest, UnmappedSamplesComeOutBlackWithoutACanvasClear) {
 // A compact workspace aliases the blend output onto cudaFull[0], so that buffer's clear cannot be
 // hoisted to the first frame the way every other buffer's is, in either workspace: on the next
 // frame everything outside camera 0's remap footprint would arrive holding the last frame's
-// panorama instead of zero. Nothing else here notices, because every other fixture keeps each label region well inside
-// its owner's footprint and no pyramid level reaches past it. Put label 0's edge one pixel inside
-// camera 0's, feed the same frame repeatedly, and require every frame to match a standard
-// workspace, which does not alias and so is right to hoist.
+// panorama instead of zero. The workspace and output-route tests further down catch that between
+// two stitchers of one kind that were fed different frames. This one puts label 0's edge one
+// pixel inside camera 0's, feeds the same frame repeatedly, and requires every frame to match a
+// standard workspace, which does not alias and so is right to hoist.
 TEST(CudaPanoNCompactTest, ScratchIsClearedEveryFrame) {
   constexpr int w = 97, h = 35, n = 4, stride = 24, levels = 4;
   constexpr int canvas_width = w + stride * (n - 1);
