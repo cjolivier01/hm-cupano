@@ -1618,6 +1618,61 @@ void frame_pixel(std::mt19937& rng, Rgb10A2& p) {
   p.value = rng();
 }
 
+// What the frames of a scene hold for alpha. The level 0 kernels of two and of three cameras
+// print a line for every pixel they blend to an alpha that is neither 0 nor 255, and the float
+// downsamples one for every such block (PRINT_STRANGE_ALPHAS in cudaBlend.cu and cudaBlend3.cu).
+// Frames as frame_pixel() draws them make that tens of megabytes over the pyramids below, and
+// bazel does not show the log of a failed test that is over one. The N-camera kernels and the
+// single pass of one level print nothing.
+enum class FrameAlphas {
+  // As drawn: about one pixel in ten holds an alpha that is neither 0 nor 255.
+  kAsDrawn,
+  // 0, 255, and the -1 a floating-point frame draws. Three cameras take an alpha at or below zero
+  // for no pixel of theirs: they blend it to 0 or to another camera's 255, and print nothing.
+  kNoneBetween,
+  // 0 and 255 only. Two cameras hand an alpha below zero on as it is, and print it.
+  kWhole,
+};
+constexpr FrameAlphas pyramid_alphas(Family family) {
+  return family == Family::Two ? FrameAlphas::kWhole
+                               : (family == Family::Three ? FrameAlphas::kNoneBetween : FrameAlphas::kAsDrawn);
+}
+
+// Makes a drawn alpha one that `alphas` allows, with no draw of its own: the frames are the same
+// ones otherwise, and so are the maps and the mask that are drawn after them.
+float settled_alpha(float alpha, FrameAlphas alphas) {
+  if (alphas == FrameAlphas::kAsDrawn || alpha == 0.0f || alpha == 255.0f)
+    return alpha;
+  if (alpha > 0.0f)
+    return 255.0f;
+  return alphas == FrameAlphas::kWhole ? 0.0f : alpha;
+}
+void settle_alpha(uchar4& p, FrameAlphas alphas) {
+  if (alphas != FrameAlphas::kAsDrawn)
+    p.w = p.w < 128 ? 0 : 255;
+}
+void settle_alpha(float4& p, FrameAlphas alphas) {
+  p.w = settled_alpha(p.w, alphas);
+}
+void settle_alpha(half4& p, FrameAlphas alphas) {
+  p.w = __float2half(settled_alpha(__half2float(p.w), alphas));
+}
+// A packed pixel has no alpha a kernel reads: it is opaque wherever a map reaches it.
+void settle_alpha(Rgb10A2&, FrameAlphas) {}
+
+float frame_alpha_of(const float4& p) {
+  return p.w;
+}
+float frame_alpha_of(const half4& p) {
+  return __half2float(p.w);
+}
+void set_frame_alpha(float4& p, float alpha) {
+  p.w = alpha;
+}
+void set_frame_alpha(half4& p, float alpha) {
+  p.w = __float2half(alpha);
+}
+
 // Whether a kernel that takes this pixel as it stands has a negative zero to make positive: an
 // opaque pixel with such a colour. Only the floating-point inputs can hold one.
 bool is_negative_zero(float v) {
@@ -1643,6 +1698,8 @@ struct RemappedCamera {
   int frameW = 0, frameH = 0, remapW = 0, remapH = 0, offsetX = 0, offsetY = 0;
   std::uint32_t pitch = 0;
   std::unique_ptr<OnDevice<unsigned char>> frames;
+  // The frames on the host, for a scene that changes a pixel and uploads them again.
+  std::vector<unsigned char> hostFrames;
   // The maps as given, and with every entry that leaves the frame made the unmapped marker.
   std::unique_ptr<OnDevice<unsigned short>> mapX, mapY, markedX, markedY;
   // The maps as given, on the host: what a lone-tap table is built from.
@@ -1658,6 +1715,18 @@ struct RemappedCamera {
   RemapSource<T_in> source(int outside_alpha) const {
     return RemapSource<T_in>{surface(), mapX->get(), mapY->get(), offsetX, offsetY, remapW, remapH, outside_alpha};
   }
+  // The pixel of the batch's first frame a canvas position reads, in hostFrames, or nullptr where
+  // this camera has none for it.
+  unsigned char* first_frame_pixel(int x, int y) {
+    const int gx = x - offsetX, gy = y - offsetY;
+    if (gx < 0 || gy < 0 || gx >= remapW || gy >= remapH)
+      return nullptr;
+    const size_t entry = static_cast<size_t>(gy) * remapW + gx;
+    const int fx = hostMapX[entry], fy = hostMapY[entry];
+    if (fx >= frameW || fy >= frameH)
+      return nullptr;
+    return hostFrames.data() + static_cast<size_t>(fy) * pitch + fx * sizeof(T_in);
+  }
   HostRemapMaps host_maps() const {
     return HostRemapMaps{hostMapX.data(), hostMapY.data(), offsetX, offsetY, remapW, remapH};
   }
@@ -1670,7 +1739,11 @@ constexpr int kRemappedW = 83, kRemappedH = 45, kRemappedBatch = 2;
 // position, the unmapped marker, or one that leaves the frame by a column, by a row, or by a
 // marker in one coordinate only.
 template <typename T_in>
-RemappedCamera<T_in> make_remapped_camera(int index, int cameras, std::mt19937& rng) {
+RemappedCamera<T_in> make_remapped_camera(
+    int index,
+    int cameras,
+    std::mt19937& rng,
+    FrameAlphas alphas = FrameAlphas::kAsDrawn) {
   RemappedCamera<T_in> camera;
   camera.frameW = 40 + 3 * index;
   camera.frameH = 31 + 2 * index;
@@ -1696,11 +1769,13 @@ RemappedCamera<T_in> make_remapped_camera(int index, int cameras, std::mt19937& 
       for (int x = 0; x < camera.frameW; ++x) {
         T_in pixel;
         frame_pixel(rng, pixel);
+        settle_alpha(pixel, alphas);
         std::memcpy(row + x * sizeof(T_in), &pixel, sizeof(T_in));
       }
     }
   }
   camera.frames = std::make_unique<OnDevice<unsigned char>>(frames);
+  camera.hostFrames = std::move(frames);
 
   const size_t entries = static_cast<size_t>(camera.remapW) * camera.remapH;
   std::vector<unsigned short> mapX(entries), mapY(entries);
@@ -2194,14 +2269,16 @@ struct RemappedScene {
   // The table, one with no taps, one whose taps name a camera no blend here has, and one whose
   // taps point at other pixels of the right camera.
   std::unique_ptr<OnDevice<int>> taps, no_taps, stray_taps, moved_taps;
+  // The table on the host.
+  std::vector<int> host_taps;
   std::vector<std::unique_ptr<OnDevice<T>>> remapped;
   std::vector<const T*> pointers;
 
-  void build(int alpha_outside_the_frame) {
+  void build(int alpha_outside_the_frame, FrameAlphas alphas = FrameAlphas::kAsDrawn) {
     outside_alpha = alpha_outside_the_frame;
     std::mt19937 rng(20250307u + 89u * N + 5u * channels + static_cast<unsigned>(sizeof(T_in) + sizeof(T)));
     for (int i = 0; i < N; ++i)
-      cameras.push_back(make_remapped_camera<T_in>(i, N, rng));
+      cameras.push_back(make_remapped_camera<T_in>(i, N, rng, alphas));
     const std::vector<float> weights = make_remapped_mask(N, family, rng);
     std::vector<unsigned char> lone;
     if (family == Family::Two) {
@@ -2238,6 +2315,7 @@ struct RemappedScene {
     ASSERT_GT(untapped, 0u);
     mask = std::make_unique<OnDevice<T>>(as_scalars<T>(weights));
     taps = std::make_unique<OnDevice<int>>(table);
+    host_taps = table;
     no_taps = std::make_unique<OnDevice<int>>(std::vector<int>(pixels, kNoLoneTap));
     stray_taps = std::make_unique<OnDevice<int>>(stray);
     moved_taps = std::make_unique<OnDevice<int>>(moved);
@@ -2245,6 +2323,67 @@ struct RemappedScene {
       remapped.push_back(std::make_unique<OnDevice<T>>(values));
       pointers.push_back(remapped.back()->get());
     }
+  }
+
+  // The canvas pixels at which a tap reads an alpha below zero in the batch's first frame while
+  // every other camera reads 255 there: where a kernel that took such an alpha for no pixel would
+  // blend another camera in.
+  size_t taps_on_an_alpha_below_zero() {
+    const auto alpha_at = [](const unsigned char* bytes) {
+      T_in pixel;
+      std::memcpy(&pixel, bytes, sizeof(T_in));
+      return frame_alpha_of(pixel);
+    };
+    size_t found = 0;
+    for (size_t i = 0; i < pixels; ++i) {
+      if (host_taps[i] == kNoLoneTap)
+        continue;
+      const int tapped = lone_tap_camera(host_taps[i]);
+      const int x = static_cast<int>(i % w), y = static_cast<int>(i / w);
+      bool is_one = true;
+      for (int c = 0; c < N && is_one; ++c) {
+        const unsigned char* bytes = cameras[c].first_frame_pixel(x, y);
+        is_one = bytes != nullptr && (c == tapped ? alpha_at(bytes) < 0.0f : alpha_at(bytes) == 255.0f);
+      }
+      found += is_one;
+    }
+    return found;
+  }
+
+  // Gives an alpha of -1 to one frame pixel of each camera, in the batch's first frame: an opaque
+  // one that a tap reads at a canvas pixel where every other camera is opaque too. A scene of
+  // FrameAlphas::kWhole then has a handful of pixels a two-camera pyramid prints, and no more.
+  // Frames of floating point only: no other holds such an alpha.
+  void put_an_alpha_below_zero_under_a_tap() {
+    std::vector<bool> placed(N, false);
+    for (size_t i = 0; i < pixels; ++i) {
+      if (host_taps[i] == kNoLoneTap || placed[lone_tap_camera(host_taps[i])])
+        continue;
+      const int tapped = lone_tap_camera(host_taps[i]);
+      const int x = static_cast<int>(i % w), y = static_cast<int>(i / w);
+      bool opaque = true;
+      for (int c = 0; c < N && opaque; ++c) {
+        const unsigned char* bytes = cameras[c].first_frame_pixel(x, y);
+        T_in pixel{};
+        if (bytes != nullptr)
+          std::memcpy(&pixel, bytes, sizeof(T_in));
+        opaque = bytes != nullptr && frame_alpha_of(pixel) == 255.0f;
+      }
+      if (!opaque)
+        continue;
+      unsigned char* bytes = cameras[tapped].first_frame_pixel(x, y);
+      T_in pixel;
+      std::memcpy(&pixel, bytes, sizeof(T_in));
+      set_frame_alpha(pixel, -1.0f);
+      std::memcpy(bytes, &pixel, sizeof(T_in));
+      placed[tapped] = true;
+    }
+    for (int c = 0; c < N; ++c) {
+      ASSERT_TRUE(placed[c]) << "camera " << c << " has no tap over opaque pixels";
+      cameras[c].frames = std::make_unique<OnDevice<unsigned char>>(cameras[c].hostFrames);
+    }
+    // One camera's pixel can be what another's tap was chosen against.
+    ASSERT_GE(taps_on_an_alpha_below_zero(), static_cast<size_t>(N));
   }
 
   RemapSource<T_in> source(int i) const {
@@ -2367,12 +2506,20 @@ void check_remapped_pyramid_is_the_pyramid_of_the_remapped(int outside_alpha) {
       "cameras=" + std::to_string(N) + " channels=" + std::to_string(Scene::channels) +
       " outside_alpha=" + std::to_string(outside_alpha) + " input bytes=" + std::to_string(sizeof(T_in)) +
       " scalar bytes=" + std::to_string(sizeof(T)));
-  Scene scene;
-  ASSERT_NO_FATAL_FAILURE(scene.build(outside_alpha));
+  // One level is a single pass, which prints nothing whatever the alpha: it keeps the frames as
+  // they are drawn. A pyramid gets the ones its kernels take without a line for each pixel.
+  Scene as_drawn;
+  ASSERT_NO_FATAL_FAILURE(as_drawn.build(outside_alpha));
+  std::unique_ptr<Scene> quiet;
+  if (pyramid_alphas(family) != FrameAlphas::kAsDrawn) {
+    quiet = std::make_unique<Scene>();
+    ASSERT_NO_FATAL_FAILURE(quiet->build(outside_alpha, pyramid_alphas(family)));
+  }
   cudaStream_t stream = nullptr;
   CUDA_CHECK(cudaStreamCreate(&stream));
 
   for (int levels : {1, 2, 3, 6}) {
+    const Scene& scene = levels > 1 && quiet ? *quiet : as_drawn;
     for (bool compact : {false, true}) {
       for (bool extents : {false, true}) {
         SCOPED_TRACE(
@@ -2469,6 +2616,47 @@ void check_remapped_pyramid_is_the_pyramid_of_the_remapped(int outside_alpha) {
   CUDA_CHECK(cudaStreamDestroy(stream));
 }
 
+// The pyramids above leave two cameras without an alpha below zero, which their level 0 hands on
+// as it does one of 255: is_zero() is the test, on a tapped pixel as on any other. This is that
+// alpha under one tap of each camera, in a pyramid of two levels and in either workspace, and it
+// costs a few printed lines where the frames as drawn cost thousands.
+template <typename T_in, typename T_compute>
+void check_two_camera_pyramid_hands_on_an_alpha_below_zero() {
+  using Scene = RemappedScene<T_in, T_compute, 2, Family::Two>;
+  using T = typename Scene::T;
+  constexpr int w = Scene::w, h = Scene::h, batch = Scene::batch, channels = Scene::channels;
+  constexpr size_t values = Scene::values;
+  static_assert(channels == 4, "an alpha takes four channels");
+  SCOPED_TRACE("input bytes=" + std::to_string(sizeof(T_in)) + " scalar bytes=" + std::to_string(sizeof(T)));
+  Scene scene;
+  ASSERT_NO_FATAL_FAILURE(scene.build(255, FrameAlphas::kWhole));
+  ASSERT_NO_FATAL_FAILURE(scene.put_an_alpha_below_zero_under_a_tap());
+  cudaStream_t stream = nullptr;
+  CUDA_CHECK(cudaStreamCreate(&stream));
+  for (bool compact : {false, true}) {
+    SCOPED_TRACE(compact ? "compact" : "standard");
+    typename Scene::Context flat(w, h, 2, batch, compact), gathered(w, h, 2, batch, compact);
+    const OnDevice<T> d_expected(values), d_scratch(values), d_tapped(values);
+    CUDA_CHECK(scene.remap(stream));
+    ASSERT_EQ(scene.blend_remapped(flat, d_expected.get(), stream), cudaSuccess);
+    ASSERT_EQ(
+        scene.blend(gathered, scene.taps->get(), compact ? d_scratch.get() : nullptr, d_tapped.get(), stream),
+        cudaSuccess);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const std::vector<T> expected = d_expected.download();
+    ASSERT_EQ(expected.size(), values);
+    // The blend of the buffers handed the alpha on, or there is nothing here to agree on.
+    const std::vector<T> below_zero = as_scalars<T>(std::vector<float>(1, -1.0f));
+    size_t handed_on = 0;
+    for (size_t i = channels - 1; i < values; i += channels)
+      handed_on += std::memcmp(&expected[i], below_zero.data(), sizeof(T)) == 0;
+    EXPECT_GE(handed_on, 2u);
+    EXPECT_TRUE(same_bytes(expected, d_tapped))
+        << "the pyramid of the cameras differs from the pyramid of the remapped";
+  }
+  CUDA_CHECK(cudaStreamDestroy(stream));
+}
+
 // Every pixel type pair the entry points are compiled for; see CUPANO_REMAPPED_ALPHA_PAIRS.
 template <int N, Family family>
 void check_remapped_pyramids(int outside_alpha) {
@@ -2492,7 +2680,7 @@ void check_gathered_extents_bound_the_pyramid(bool compact) {
   constexpr int channels = Scene::channels, w = Scene::w, h = Scene::h, batch = Scene::batch, levels = 3;
   SCOPED_TRACE("cameras=" + std::to_string(N) + " channels=" + std::to_string(channels) + (compact ? " compact" : ""));
   Scene scene;
-  ASSERT_NO_FATAL_FAILURE(scene.build(255));
+  ASSERT_NO_FATAL_FAILURE(scene.build(255, pyramid_alphas(family)));
   cudaStream_t stream = nullptr;
   CUDA_CHECK(cudaStreamCreate(&stream));
   {
@@ -2558,7 +2746,7 @@ void check_remapped_pyramids_reject_what_they_cannot_blend() {
   constexpr int w = Scene::w, h = Scene::h, batch = Scene::batch;
   SCOPED_TRACE("cameras=" + std::to_string(N));
   Scene scene;
-  ASSERT_NO_FATAL_FAILURE(scene.build(255));
+  ASSERT_NO_FATAL_FAILURE(scene.build(255, pyramid_alphas(family)));
   const OnDevice<float> d_output(Scene::values);
   const OnDevice<unsigned char> d_canvas(static_cast<size_t>(w + 1) * h * batch * sizeof(uchar4));
   const auto canvas = [&](int width) {
@@ -2625,6 +2813,10 @@ TEST(CudaBlendRemappedTest, EntryPointsRefuseWhatTheyCannotBlend) {
 TEST(CudaBlendRemappedTest, TwoCameraPyramidsBlendAsTheRemappedDo) {
   check_remapped_pyramids<2, Family::Two>(255);
   check_remapped_pyramids<2, Family::Two>(0);
+}
+TEST(CudaBlendRemappedTest, TwoCameraPyramidsHandOnAnAlphaBelowZero) {
+  check_two_camera_pyramid_hands_on_an_alpha_below_zero<float4, float4>();
+  check_two_camera_pyramid_hands_on_an_alpha_below_zero<half4, half4>();
 }
 TEST(CudaBlendRemappedTest, ThreeCameraPyramidsBlendAsTheRemappedDo) {
   check_remapped_pyramids<3, Family::Three>(255);
