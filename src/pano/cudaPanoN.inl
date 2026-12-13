@@ -445,14 +445,17 @@ CudaStatus CudaStitchPanoN<T_pipeline, T_compute>::blend_soft_dispatch(
   const int blend_height = stitch_context_->cudaBlendOut->height();
 
   // A remap writes only inside its camera's grid and the rest of the buffer is kept clear, so the
-  // pyramid has nothing to build out there; see imageExtents.
+  // pyramid has nothing to build out there; see imageExtents. The grid is the rectangle
+  // remap_soft() launches over and the clear before it leaves alone: the x map's width and the y
+  // map's height. A minimized blend's remap takes both from the x map, which is the same size.
   auto set_image_extents = [&](auto& ctx) {
     if (ctx.initialized)
       return;
     for (int i = 0; i < stitch_context_->n_images; ++i) {
       const auto& mx = *stitch_context_->remap_x[i];
+      const auto& my = *stitch_context_->remap_y[i];
       ctx.imageExtents[i] =
-          extent_of(cv::Rect(canvas_manager_->canvas_positions()[i] - blend_origin, cv::Size(mx.width(), mx.height())));
+          extent_of(cv::Rect(canvas_manager_->canvas_positions()[i] - blend_origin, cv::Size(mx.width(), my.height())));
     }
   };
 

@@ -1749,3 +1749,128 @@ TEST(CudaStitchPano3_Output, EveryOutputRouteGivesTheSamePixelsBatchOfTwo) {
   check_output_routes_agree_3<float4>(/*compact_workspace=*/false, /*batch=*/2);
   check_output_routes_agree_3<float4>(/*compact_workspace=*/true, /*batch=*/2);
 }
+
+namespace {
+
+// How many unmapped columns and rows to put around a camera's maps.
+struct MapBorder {
+  int left, top, right, bottom;
+};
+
+// Surrounds a camera's maps with entries that have nothing to sample. The camera has to move up
+// and left by as much for its samples to stay where they were.
+void add_unmapped_border(cv::Mat& map_x, cv::Mat& map_y, const MapBorder& border) {
+  constexpr uint16_t kUnmapped = 65535;
+  for (cv::Mat* map : {&map_x, &map_y}) {
+    cv::Mat bordered;
+    cv::copyMakeBorder(
+        *map,
+        bordered,
+        border.top,
+        border.bottom,
+        border.left,
+        border.right,
+        cv::BORDER_CONSTANT,
+        cv::Scalar(kUnmapped));
+    *map = bordered;
+  }
+}
+
+// A stitcher tells its blend where each camera's image can be non-zero - the grid the camera's
+// remap writes - and the pyramid below level 0 is built only there. Every other comparison in
+// this file is between two stitchers that work that rectangle out the same way, so none of them
+// would notice it a pixel short. This one stitches a frame from two sets of maps that differ only
+// in how much unmapped border surrounds two of the cameras' samples. The border moves the
+// rectangles and nothing else - an unmapped entry is remapped to the zero the scratch already
+// holds - so the two panoramas have to agree byte for byte, down either remap route. A rectangle
+// one pixel short costs the tight layout a column or a row of its pyramid, and the bordered
+// layout only border.
+//
+// The fixture is built so that the loss shows. The two cameras are blocks inside the third, with
+// every edge at an odd coordinate, where a rectangle one pixel short is one pixel short a level
+// down as well. Across a band around the blocks the three labels take turns from pixel to pixel,
+// so that below level 0 every camera has a say everywhere in the band, and a level the pyramid
+// cut short is not something the reconstruction puts back. The first camera and the last take
+// turns as the one that fills the canvas, which makes each camera a block at least once. A
+// minimized blend passes the same rectangles relative to its ROI. The canvas is wide enough for
+// one to engage, and the band is far enough right and down for it to begin away from the
+// canvas's corner, where a rectangle left in canvas coordinates is another rectangle.
+void check_extents_are_remap_footprints_3(bool minimize_blend, bool compact_workspace) {
+  using Stitcher = hm::pano::cuda::CudaStitchPano3<float4, float4>;
+  constexpr int n = 3;
+  const int canvas_width = 545, canvas_height = 201, levels = 4;
+  // The blocks: columns [183, 223) of rows [165, 195), and columns [203, 247) of rows [167, 197).
+  const std::array<cv::Rect, n - 1> blocks = {cv::Rect(183, 165, 40, 30), cv::Rect(203, 167, 44, 30)};
+  const std::array<MapBorder, n - 1> borders = {MapBorder{3, 2, 5, 4}, MapBorder{1, 3, 2, 4}};
+  const cv::Rect band(179, 160, 72, canvas_height - 160);
+  for (const int filler : {n - 1, 0}) {
+    // Outside the band every pixel is the canvas-wide camera's.
+    cv::Mat seam(canvas_height, canvas_width, CV_8U, cv::Scalar(filler));
+    for (int y = band.y; y < band.br().y; ++y) {
+      for (int x = band.x; x < band.br().x; ++x)
+        seam.at<uint8_t>(y, x) = static_cast<uint8_t>((x + y) % n);
+    }
+    std::array<cv::Size, n> sizes;
+    std::array<cv::Point, n> positions;
+    std::array<int, n> block_of;
+    for (int i = 0, block = 0; i < n; ++i) {
+      block_of[i] = i == filler ? -1 : block++;
+      sizes[i] = i == filler ? cv::Size(canvas_width, canvas_height) : blocks[block_of[i]].size();
+      positions[i] = i == filler ? cv::Point(0, 0) : blocks[block_of[i]].tl();
+    }
+    std::vector<std::unique_ptr<hm::CudaMat<float4>>> inputs;
+    for (int i = 0; i < n; ++i)
+      inputs.push_back(std::make_unique<hm::CudaMat<float4>>(make_pattern_image(sizes[i].width, sizes[i].height, i)));
+    for (const bool fused : {true, false}) {
+      SCOPED_TRACE(
+          testing::Message() << "image " << filler << " fills the canvas, " << (fused ? "fused" : "reference"));
+      std::vector<cv::Mat> results;
+      for (const bool bordered : {false, true}) {
+        ControlMasks3 masks = make_masks3(sizes, positions, seam);
+        const std::array<cv::Mat*, n> map_x = {&masks.img0_col, &masks.img1_col, &masks.img2_col};
+        const std::array<cv::Mat*, n> map_y = {&masks.img0_row, &masks.img1_row, &masks.img2_row};
+        for (int i = 0; bordered && i < n; ++i) {
+          if (i == filler)
+            continue;
+          const MapBorder& border = borders[block_of[i]];
+          add_unmapped_border(*map_x[i], *map_y[i], border);
+          masks.positions[i] = SpatialTiff{
+              static_cast<float>(positions[i].x - border.left), static_cast<float>(positions[i].y - border.top)};
+        }
+        ASSERT_TRUE(masks.is_valid());
+        Stitcher stitcher(1, levels, masks, true, 0, minimize_blend, compact_workspace);
+        ASSERT_TRUE(stitcher.status().ok()) << stitcher.status().message();
+        ASSERT_EQ(stitcher.minimizes_blend(), minimize_blend) << "fixture too small for the blend ROI to engage";
+        // An ROI in the canvas's corner would make the rectangles relative to it the canvas's own.
+        if (minimize_blend) {
+          ASSERT_GT(stitcher.blend_roi_canvas().x, 0);
+          ASSERT_GT(stitcher.blend_roi_canvas().y, 0);
+        }
+        auto out = stitcher.process(*inputs[0], *inputs[1], *inputs[2], 0, nullptr, fused);
+        ASSERT_TRUE(out.ok()) << out.status().message();
+        CUDA_CHECK(cudaDeviceSynchronize());
+        // Download before the stitcher goes: a compact result is a view onto its scratch.
+        results.push_back(out.ConsumeValueOrDie()->download().clone());
+      }
+      ASSERT_EQ(results[0].cols, canvas_width);
+      ASSERT_EQ(results[0].rows, canvas_height);
+      ASSERT_EQ(results[0].size(), results[1].size());
+      ASSERT_EQ(results[0].type(), results[1].type());
+      EXPECT_EQ(std::memcmp(results[0].data, results[1].data, results[0].total() * results[0].elemSize()), 0)
+          << "an unmapped border around the blocks changed the panorama";
+    }
+  }
+}
+
+} // namespace
+
+TEST(CudaStitchPano3_Extent, UnmappedBorderAroundACameraChangesNothing) {
+  check_extents_are_remap_footprints_3(/*minimize_blend=*/false, /*compact_workspace=*/false);
+}
+TEST(CudaStitchPano3_Extent, UnmappedBorderAroundACameraChangesNothingMinimized) {
+  check_extents_are_remap_footprints_3(/*minimize_blend=*/true, /*compact_workspace=*/false);
+}
+TEST(CudaStitchPano3_Extent, UnmappedBorderAroundACameraChangesNothingCompact) {
+  check_extents_are_remap_footprints_3(/*minimize_blend=*/false, /*compact_workspace=*/true);
+  check_extents_are_remap_footprints_3(/*minimize_blend=*/true, /*compact_workspace=*/true);
+}

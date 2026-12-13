@@ -60,13 +60,18 @@ CudaStatusOr<bool> blend_soft(
   auto& blend_context = *stitch_context.laplacian_blend_context;
   if (!blend_context.initialized) {
     // Either remap route writes only inside a camera's grid and the rest of the buffer is kept
-    // clear, so the pyramid has nothing to build out there; see imageExtents.
+    // clear, so the pyramid has nothing to build out there; see imageExtents. The grid is the
+    // rectangle remap_to_surface_for_blending() launches over and the clear before it leaves
+    // alone: the x map's width and the y map's height. The fused remap and a minimized blend's
+    // take both from the x map, which is the same size.
     const cv::Point origin = stitch_context.minimizes_blend ? stitch_context.blend_roi_canvas.tl() : cv::Point(0, 0);
     const std::array<const CudaMat<uint16_t>*, 3> remap_x = {
         stitch_context.remap_0_x.get(), stitch_context.remap_1_x.get(), stitch_context.remap_2_x.get()};
+    const std::array<const CudaMat<uint16_t>*, 3> remap_y = {
+        stitch_context.remap_0_y.get(), stitch_context.remap_1_y.get(), stitch_context.remap_2_y.get()};
     for (size_t i = 0; i < remap_x.size(); ++i) {
       blend_context.imageExtents[i] = extent_of(
-          cv::Rect(canvas_manager.canvas_positions()[i] - origin, cv::Size(remap_x[i]->width(), remap_x[i]->height())));
+          cv::Rect(canvas_manager.canvas_positions()[i] - origin, cv::Size(remap_x[i]->width(), remap_y[i]->height())));
     }
   }
   CUDA_RETURN_IF_ERROR(cudaBatchedLaplacianBlendWithContext3(
