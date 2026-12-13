@@ -390,6 +390,7 @@ def load_python_inputs_n(
 
 def benchmark_python(
     directory: Path,
+    size: tuple[int, int],
     levels: int,
     device: torch.device,
     iterations: int,
@@ -399,12 +400,7 @@ def benchmark_python(
     blend_mode: str = "auto",
 ) -> BenchmarkResult:
     config = config or two_image_config()
-    image_path = directory / ("image0.png" if config.generic_python else "left.png")
-    image = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
-    if image is None:
-        raise FileNotFoundError(image_path)
-    width = image.shape[1]
-    height = image.shape[0]
+    width, height = size
     stitcher = None
     inputs = None
     masks = None
@@ -529,6 +525,7 @@ def lends_output(pixel_types: str, blend_mode: str, levels: int) -> bool:
 def benchmark_cpp(
     binary: Path,
     directory: Path,
+    size: tuple[int, int],
     levels: int,
     config: BenchmarkConfig | None = None,
     pixel_types: str = "u8-f32",
@@ -536,12 +533,7 @@ def benchmark_cpp(
     borrow_output: bool = False,
 ) -> BenchmarkResult:
     config = config or two_image_config()
-    image_path = directory / ("left.png" if config.layout == "2x" else "image0.png")
-    image = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
-    if image is None:
-        raise FileNotFoundError(image_path)
-    width = image.shape[1]
-    height = image.shape[0]
+    width, height = size
     command = [
         str(binary),
         "--perf",
@@ -926,45 +918,51 @@ def main() -> int:
         )
 
     results: list[BenchmarkResult] = []
-    for width, height in args.sizes:
-        overlap = max(128, min(width - 1, int(round(width * args.overlap_fraction))))
-        for config in configurations:
-            directory = prepare_benchmark_directory(
-                work_dir, width, height, overlap, config, warp=args.warp
-            )
-            for levels in swept_levels(args.blend_mode, args.levels):
-                for pixel_types in args.pixel_types:
-                    results.append(
-                        benchmark_cpp(
-                            binaries[config.binary_kind],
-                            directory,
-                            levels,
-                            config,
-                            pixel_types,
-                            blend_mode=args.blend_mode,
-                            borrow_output=args.borrow_output,
+    try:
+        for width, height in args.sizes:
+            overlap = max(128, min(width - 1, int(round(width * args.overlap_fraction))))
+            for config in configurations:
+                directory = prepare_benchmark_directory(
+                    work_dir, width, height, overlap, config, warp=args.warp
+                )
+                for levels in swept_levels(args.blend_mode, args.levels):
+                    for pixel_types in args.pixel_types:
+                        results.append(
+                            benchmark_cpp(
+                                binaries[config.binary_kind],
+                                directory,
+                                (width, height),
+                                levels,
+                                config,
+                                pixel_types,
+                                blend_mode=args.blend_mode,
+                                borrow_output=args.borrow_output,
+                            )
                         )
-                    )
-                # Run once rather than once per pixel type: the Triton path has no equivalent
-                # knob, so the extra runs would be the same measurement relabelled.
-                if PYTHON_PIXEL_TYPES in args.pixel_types:
-                    results.append(
-                        benchmark_python(
-                            directory,
-                            levels,
-                            device,
-                            args.iterations,
-                            args.warmup,
-                            enable_cuda_graphs=not args.disable_cuda_graphs,
-                            config=config,
-                            blend_mode=args.blend_mode,
+                    # Run once rather than once per pixel type: the Triton path has no
+                    # equivalent knob, so the extra runs would be the same measurement relabelled.
+                    if PYTHON_PIXEL_TYPES in args.pixel_types:
+                        results.append(
+                            benchmark_python(
+                                directory,
+                                (width, height),
+                                levels,
+                                device,
+                                args.iterations,
+                                args.warmup,
+                                enable_cuda_graphs=not args.disable_cuda_graphs,
+                                config=config,
+                                blend_mode=args.blend_mode,
+                            )
                         )
-                    )
-
-    rows = summarize_rows(results)
-    print_table(rows)
-    for line in failure_lines(results):
-        print(line)
+    finally:
+        # Also on the way out of a sweep that was interrupted or that raised: the largest sizes
+        # come last, and what was measured before them is printed whatever happens there.
+        rows = summarize_rows(results)
+        if rows:
+            print_table(rows)
+        for line in failure_lines(results):
+            print(line)
 
     if args.output_json:
         output_path = Path(args.output_json).resolve()

@@ -129,9 +129,6 @@ def test_warped_inputs_have_offset_cameras_and_unmapped_borders(tmp_path: Path) 
 
 
 def test_n_camera_cpp_benchmark_passes_image_count(monkeypatch, tmp_path: Path) -> None:
-    assert benchmark.cv2.imwrite(
-        str(tmp_path / "image0.png"), np.zeros((8, 16, 3), dtype=np.uint8)
-    )
     commands = []
 
     def capture(command, cwd):
@@ -141,10 +138,11 @@ def test_n_camera_cpp_benchmark_passes_image_count(monkeypatch, tmp_path: Path) 
     monkeypatch.setattr(benchmark, "run_capture", capture)
     config = benchmark.BenchmarkConfig("n4", 4, "nx", "n", True)
     result = benchmark.benchmark_cpp(
-        Path("/bin/true"), tmp_path, 6, config, "f16-f16"
+        Path("/bin/true"), tmp_path, (16, 8), 6, config, "f16-f16"
     )
 
     assert result.ok
+    assert (result.width, result.height) == (16, 8)
     assert result.configuration == "n4"
     assert result.fps == 25.0
     assert result.pixel_types == "f16-f16"
@@ -167,9 +165,6 @@ def test_n_camera_cpp_benchmark_passes_image_count(monkeypatch, tmp_path: Path) 
 def test_cpp_benchmark_passes_blend_mode_and_borrowed_output(
     monkeypatch, tmp_path: Path
 ) -> None:
-    assert benchmark.cv2.imwrite(
-        str(tmp_path / "left.png"), np.zeros((8, 16, 3), dtype=np.uint8)
-    )
     commands = []
 
     def capture(command, cwd):
@@ -180,6 +175,7 @@ def test_cpp_benchmark_passes_blend_mode_and_borrowed_output(
     result = benchmark.benchmark_cpp(
         Path("/bin/true"),
         tmp_path,
+        (16, 8),
         0,
         pixel_types="rgb10-f16",
         blend_mode="alpha",
@@ -198,6 +194,7 @@ def test_cpp_benchmark_passes_blend_mode_and_borrowed_output(
     result = benchmark.benchmark_cpp(
         Path("/bin/true"),
         tmp_path,
+        (16, 8),
         0,
         pixel_types="rgb10-f16",
         blend_mode="alpha",
@@ -226,9 +223,6 @@ def test_cpp_benchmark_passes_blend_mode_and_borrowed_output(
 def test_cpp_benchmark_reports_a_borrow_only_where_the_stitcher_lends(
     monkeypatch, tmp_path: Path, pixel_types: str, blend_mode: str, levels: int, lent: bool
 ) -> None:
-    assert benchmark.cv2.imwrite(
-        str(tmp_path / "left.png"), np.zeros((8, 16, 3), dtype=np.uint8)
-    )
     commands = []
 
     def capture(command, cwd):
@@ -239,13 +233,19 @@ def test_cpp_benchmark_reports_a_borrow_only_where_the_stitcher_lends(
     asked = benchmark.benchmark_cpp(
         Path("/bin/true"),
         tmp_path,
+        (16, 8),
         levels,
         pixel_types=pixel_types,
         blend_mode=blend_mode,
         borrow_output=True,
     )
     not_asked = benchmark.benchmark_cpp(
-        Path("/bin/true"), tmp_path, levels, pixel_types=pixel_types, blend_mode=blend_mode
+        Path("/bin/true"),
+        tmp_path,
+        (16, 8),
+        levels,
+        pixel_types=pixel_types,
+        blend_mode=blend_mode,
     )
 
     # The request reaches the binary whatever the configuration; the row says yes only where
@@ -313,14 +313,14 @@ def test_main_hands_blend_mode_and_borrowed_output_to_the_engines(
         benchmark, "run_capture", lambda command, cwd: "Blend speed: 100fps (10 ms/frame)\n"
     )
 
-    def cpp(binary, directory, levels, config, pixel_types, **options):
-        cpp_calls.append((levels, pixel_types, options))
-        return benchmark_cpp(binary, directory, levels, config, pixel_types, **options)
+    def cpp(binary, directory, size, levels, config, pixel_types, **options):
+        cpp_calls.append((size, levels, pixel_types, options))
+        return benchmark_cpp(binary, directory, size, levels, config, pixel_types, **options)
 
-    def python(directory, levels, device, iterations, warmup, **options):
-        python_calls.append((levels, options["blend_mode"]))
+    def python(directory, size, levels, device, iterations, warmup, **options):
+        python_calls.append((size, levels, options["blend_mode"]))
         return benchmark.BenchmarkResult(
-            256, 32, levels, "2x", "python", 50.0, 20.0, True, blend_mode=options["blend_mode"]
+            *size, levels, "2x", "python", 50.0, 20.0, True, blend_mode=options["blend_mode"]
         )
 
     monkeypatch.setattr(benchmark, "benchmark_cpp", cpp)
@@ -329,8 +329,9 @@ def test_main_hands_blend_mode_and_borrowed_output_to_the_engines(
 
     # Alpha has no pyramid, so the three default level counts are one run for each pixel type.
     asked = {"blend_mode": "alpha", "borrow_output": True}
-    assert cpp_calls == [(0, "u8-f32", asked), (0, "rgb10-f16", asked)]
-    assert python_calls == [(0, "alpha")]
+    size = (256, 32)
+    assert cpp_calls == [(size, 0, "u8-f32", asked), (size, 0, "rgb10-f16", asked)]
+    assert python_calls == [(size, 0, "alpha")]
     written = json.loads((tmp_path / "out.json").read_text())
     assert [row["blend_mode"] for row in written["summary"]] == ["alpha", "alpha"]
     # Both runs were asked to borrow. Only the stitcher whose pipeline and compute types are the
@@ -387,6 +388,60 @@ def test_main_lists_a_failed_point_under_the_table(monkeypatch, tmp_path: Path, 
     assert written[1]["note"].startswith("Command failed (2): x")
 
 
+def test_a_sweep_that_is_cut_short_prints_what_it_measured(
+    monkeypatch, tmp_path: Path, capsys
+) -> None:
+    def sweep(*sizes: str) -> list[str]:
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "benchmark_pano.py",
+                "--sizes",
+                *sizes,
+                "--configs=2x",
+                "--levels=1",
+                "--pixel-types=u8-f16",
+                "--device=cpu",
+                f"--work-dir={tmp_path}",
+                f"--output-json={tmp_path / 'out.json'}",
+            ],
+        )
+        benchmark.main()
+        return capsys.readouterr().out.splitlines()
+
+    monkeypatch.setattr(
+        benchmark, "ensure_binary", lambda binary, target, build_if_needed: binary
+    )
+
+    def capture(command, cwd):
+        if "w512_h64" in " ".join(command):
+            raise KeyboardInterrupt
+        return "Blend speed: 100fps (10 ms/frame)\n"
+
+    monkeypatch.setattr(benchmark, "run_capture", capture)
+    # Interrupted at the second size: the first one's row is printed on the way out.
+    with pytest.raises(KeyboardInterrupt):
+        sweep("256x32", "512x64")
+    out = capsys.readouterr().out.splitlines()
+    assert [line.split()[0] for line in out if line[:1].isdigit()] == ["256x32"]
+    assert not (tmp_path / "out.json").exists()
+    # A sweep that ends before its first point has no table, and its error is the one raised:
+    # this width leaves the cameras less than the 128 pixels apart that their placement needs.
+    with pytest.raises(ValueError, match="stride"):
+        sweep("200x32")
+    assert not any(line.startswith("size") for line in capsys.readouterr().out.splitlines())
+
+
+def test_a_python_point_without_its_inputs_is_a_failed_point(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(benchmark, "triton_available", lambda: True)
+    result = benchmark.benchmark_python(
+        tmp_path, (16, 8), 1, benchmark.torch.device("cpu"), 2, 1, enable_cuda_graphs=False
+    )
+    assert (result.ok, result.width, result.height) == (False, 16, 8)
+    assert result.reason == f"FileNotFoundError: {tmp_path / 'left.png'}"
+
+
 def test_binaries_get_the_library_path_the_script_started_with(monkeypatch) -> None:
     # What importing cv2 can leave behind: its own directory in front of what was there.
     monkeypatch.setenv("LD_LIBRARY_PATH", "/python/site-packages/cv2/../../lib:/opt/cuda/lib64")
@@ -423,15 +478,12 @@ def test_a_failed_run_says_how_it_ended_and_the_last_line_it_left() -> None:
 
 
 def test_a_cpp_run_without_a_speed_line_is_a_failed_point(monkeypatch, tmp_path: Path) -> None:
-    assert benchmark.cv2.imwrite(
-        str(tmp_path / "left.png"), np.zeros((8, 16, 3), dtype=np.uint8)
-    )
     monkeypatch.setattr(
         benchmark,
         "run_capture",
         lambda command, cwd: "Pixel types: u8-f32\nCanvas size: 11520 x 4320\n",
     )
-    result = benchmark.benchmark_cpp(Path("/bin/true"), tmp_path, 6)
+    result = benchmark.benchmark_cpp(Path("/bin/true"), tmp_path, (7680, 4320), 6)
     assert not result.ok
     assert result.reason == "no Blend speed line: Canvas size: 11520 x 4320"
     assert result.note.startswith("Unable to parse C++ benchmark output:")
@@ -621,9 +673,6 @@ def test_summary_keeps_pixel_type_variants_separate() -> None:
 
 
 def test_python_n_benchmark_uses_generic_n_api(monkeypatch, tmp_path: Path) -> None:
-    assert benchmark.cv2.imwrite(
-        str(tmp_path / "image0.png"), np.zeros((8, 16, 3), dtype=np.uint8)
-    )
     monkeypatch.setattr(benchmark, "triton_available", lambda: True)
     monkeypatch.setattr(
         benchmark,
@@ -661,6 +710,7 @@ def test_python_n_benchmark_uses_generic_n_api(monkeypatch, tmp_path: Path) -> N
     config = benchmark.BenchmarkConfig("n4", 4, "nx", "n", True)
     result = benchmark.benchmark_python(
         tmp_path,
+        (16, 8),
         6,
         SimpleNamespace(type="cpu"),
         iterations=2,
@@ -680,6 +730,7 @@ def test_python_n_benchmark_uses_generic_n_api(monkeypatch, tmp_path: Path) -> N
 
     result = benchmark.benchmark_python(
         tmp_path,
+        (16, 8),
         0,
         SimpleNamespace(type="cpu"),
         iterations=2,
@@ -701,6 +752,7 @@ def test_python_n_benchmark_uses_generic_n_api(monkeypatch, tmp_path: Path) -> N
     monkeypatch.setattr(Stitcher, "process", out_of_memory)
     result = benchmark.benchmark_python(
         tmp_path,
+        (16, 8),
         6,
         SimpleNamespace(type="cpu"),
         iterations=2,
@@ -715,6 +767,7 @@ def test_python_n_benchmark_uses_generic_n_api(monkeypatch, tmp_path: Path) -> N
     monkeypatch.setattr(benchmark, "triton_available", lambda: False)
     result = benchmark.benchmark_python(
         tmp_path,
+        (16, 8),
         6,
         SimpleNamespace(type="cpu"),
         iterations=2,
