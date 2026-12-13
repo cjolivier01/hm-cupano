@@ -353,6 +353,80 @@ __global__ void BatchedRemapHardSeamKernelN(
   *surface_ptr(dest, b, x, y) = out_pixel;
 }
 
+//------------------------------------------------------------------------------
+// Fused hard-seam remap through a lone-tap table (kNoLoneTap, cudaTypes.h)
+//------------------------------------------------------------------------------
+
+// N cameras' frames, by value: no table to upload each frame, and none to keep alive.
+template <typename T, int N_IMAGES>
+struct HardSeamFrames {
+  CudaSurface<T> image[N_IMAGES];
+};
+
+// The tap says which camera owns the pixel and where in its frame the maps put it, so this reads
+// the tap and that pixel and neither the seam map nor the remap maps. No tap is a pixel no camera
+// owns, or one its owner does not map; a tap outside the frame is a map entry outside the frame.
+// Both get the default, as they do from the kernels above.
+//
+// The frames stay in parameter space: they are only ever indexed by the counter of a loop the
+// compiler unrolls, and the one the tap names is taken with pick_surface(), which says why.
+template <typename T, typename T_out, int N_IMAGES>
+__global__ void BatchedRemapHardSeamTapsKernel(
+    const HardSeamFrames<T, N_IMAGES> frames,
+    T deflt,
+    const int* __restrict__ taps,
+    CudaSurface<T_out> dest,
+    int batchSize) {
+  int b = blockIdx.z;
+  if (b >= batchSize)
+    return;
+
+  int x = blockIdx.x * blockDim.x + threadIdx.x;
+  int y = blockIdx.y * blockDim.y + threadIdx.y;
+  if (x >= static_cast<int>(dest.width) || y >= static_cast<int>(dest.height))
+    return;
+
+  T_out out_pixel = remap_default<T_out>(deflt);
+
+  const int tap = taps[y * static_cast<int>(dest.width) + x];
+  if (tap >= 0) {
+    // No frames unless the tap names one of these cameras, and then nothing is read.
+    const int camera = lone_tap_camera(tap);
+    CudaSurface<T> src{};
+#pragma unroll
+    for (int i = 0; i < N_IMAGES; ++i) {
+      src = pick_surface(i == camera, frames.image[i], src);
+    }
+    const int srcX = lone_tap_x(tap);
+    const int srcY = lone_tap_y(tap);
+    if (srcX < static_cast<int>(src.width) && srcY < static_cast<int>(src.height)) {
+      out_pixel = perform_cast<T_out>(*surface_ptr(src, b, srcX, srcY));
+    }
+  }
+  *surface_ptr(dest, b, x, y) = out_pixel;
+}
+
+template <typename T, typename T_out, int N_IMAGES>
+cudaError_t launch_hard_seam_taps(
+    const CudaSurface<T>* frames,
+    T deflt,
+    const int* d_taps,
+    CudaSurface<T_out> dest,
+    int batchSize,
+    cudaStream_t stream) {
+  HardSeamFrames<T, N_IMAGES> by_value{};
+  for (int i = 0; i < N_IMAGES; ++i)
+    by_value.image[i] = frames[i];
+  dim3 blockDim(32, 8, 1);
+  dim3 gridDim(
+      (static_cast<int>(dest.width) + blockDim.x - 1) / blockDim.x,
+      (static_cast<int>(dest.height) + blockDim.y - 1) / blockDim.y,
+      batchSize);
+  BatchedRemapHardSeamTapsKernel<T, T_out, N_IMAGES>
+      <<<gridDim, blockDim, 0, stream>>>(by_value, deflt, d_taps, dest, batchSize);
+  return cudaGetLastError();
+}
+
 } // anonymous namespace
 
 //------------------------------------------------------------------------------
@@ -515,6 +589,37 @@ cudaError_t batched_remap_hard_seam_kernel_n(
   return cudaGetLastError();
 }
 
+template <typename T, typename T_out>
+cudaError_t batched_remap_hard_seam_taps(
+    const CudaSurface<T>* frames,
+    int n_images,
+    T deflt,
+    const int* d_taps,
+    CudaSurface<T_out> dest,
+    int batchSize,
+    cudaStream_t stream) {
+  if (!frames || !d_taps || !hard_seam_taps_cover(frames, n_images))
+    return cudaErrorInvalidValue;
+  switch (n_images) {
+    case 2:
+      return launch_hard_seam_taps<T, T_out, 2>(frames, deflt, d_taps, dest, batchSize, stream);
+    case 3:
+      return launch_hard_seam_taps<T, T_out, 3>(frames, deflt, d_taps, dest, batchSize, stream);
+    case 4:
+      return launch_hard_seam_taps<T, T_out, 4>(frames, deflt, d_taps, dest, batchSize, stream);
+    case 5:
+      return launch_hard_seam_taps<T, T_out, 5>(frames, deflt, d_taps, dest, batchSize, stream);
+    case 6:
+      return launch_hard_seam_taps<T, T_out, 6>(frames, deflt, d_taps, dest, batchSize, stream);
+    case 7:
+      return launch_hard_seam_taps<T, T_out, 7>(frames, deflt, d_taps, dest, batchSize, stream);
+    case 8:
+      return launch_hard_seam_taps<T, T_out, 8>(frames, deflt, d_taps, dest, batchSize, stream);
+    default:
+      return cudaErrorInvalidValue;
+  }
+}
+
 // Macro for instantiating batched_remap_kernel_ex_offset<T_in, T_out>
 #define INSTANTIATE_BATCHED_REMAP_KERNEL_EX_OFFSET(T_in, T_out)     \
   template cudaError_t batched_remap_kernel_ex_offset<T_in, T_out>( \
@@ -666,6 +771,21 @@ INSTANTIATE_BATCHED_REMAP_HARD_SEAM_N(uchar4)
 INSTANTIATE_BATCHED_REMAP_HARD_SEAM_N(float3)
 INSTANTIATE_BATCHED_REMAP_HARD_SEAM_N(float4)
 INSTANTIATE_BATCHED_REMAP_HARD_SEAM_N(half4)
+
+// Every type either hard-seam kernel above is compiled for; see kHardSeamTaps (cudaMat.h).
+#define INSTANTIATE_BATCHED_REMAP_HARD_SEAM_TAPS(T, T_out)     \
+  template cudaError_t batched_remap_hard_seam_taps<T, T_out>( \
+      const CudaSurface<T>*, int, T, const int*, CudaSurface<T_out>, int, cudaStream_t);
+
+INSTANTIATE_BATCHED_REMAP_HARD_SEAM_TAPS(uchar3, uchar3)
+INSTANTIATE_BATCHED_REMAP_HARD_SEAM_TAPS(uchar4, uchar4)
+INSTANTIATE_BATCHED_REMAP_HARD_SEAM_TAPS(float3, float3)
+INSTANTIATE_BATCHED_REMAP_HARD_SEAM_TAPS(float4, float4)
+INSTANTIATE_BATCHED_REMAP_HARD_SEAM_TAPS(half4, half4)
+INSTANTIATE_BATCHED_REMAP_HARD_SEAM_TAPS(float1, float1)
+INSTANTIATE_BATCHED_REMAP_HARD_SEAM_TAPS(uchar1, uchar1)
+INSTANTIATE_BATCHED_REMAP_HARD_SEAM_TAPS(__half, __half)
+INSTANTIATE_BATCHED_REMAP_HARD_SEAM_TAPS(Rgb10A2, half4)
 
 INSTANTIATE_BATCHED_REMAP_KERNEL_EX_OFFSET(Rgb10A2, half4)
 INSTANTIATE_BATCHED_REMAP_KERNEL_EX_OFFSET_ROI(Rgb10A2, half4)

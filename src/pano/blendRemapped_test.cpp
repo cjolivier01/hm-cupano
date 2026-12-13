@@ -1,16 +1,19 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <climits>
 #include <cmath>
 #include <cstring>
 #include <functional>
 #include <initializer_list>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <type_traits>
 #include <vector>
 
+#include "cupano/cuda/cudaRemap.h"
 #include "cupano/pano/cudaPano.h"
 #include "cupano/pano/cudaPano3.h"
 #include "cupano/pano/cudaPanoN.h"
@@ -241,6 +244,14 @@ void set_pixel(unsigned k, half4& p) {
 }
 void set_pixel(unsigned k, Rgb10A2& p) {
   p.value = k * 2654435761u;
+}
+// Any other type: bytes. Only a hard seam is handed these, and it copies a pixel as it is.
+template <typename T>
+void set_pixel(unsigned k, T& p) {
+  unsigned char bytes[sizeof(T)];
+  for (size_t j = 0; j < sizeof(T); ++j)
+    bytes[j] = static_cast<unsigned char>((k * 2654435761u + static_cast<unsigned>(j) * 40503u) >> 11);
+  std::memcpy(&p, bytes, sizeof(T));
 }
 
 // Camera i's images for one process() call, two of them, in rows longer than the frame is wide
@@ -1254,5 +1265,279 @@ TEST(BlendRemappedTest, NoTableForFramesTheBlendCannotReadThroughTheMaps) {
     EXPECT_TRUE(b.blend_taps() == nullptr);
     EXPECT_TRUE(c.blend_taps() == nullptr);
   }
+}
+
+//------------------------------------------------------------------------------
+// The hard seam
+//------------------------------------------------------------------------------
+
+template <typename T>
+using OnDevice = std::unique_ptr<T, cuda::CudaFreeDeleter<T>>;
+template <typename T>
+OnDevice<T> on_device(const std::vector<T>& host) {
+  T* device = nullptr;
+  EXPECT_EQ(cudaSuccess, cudaMalloc(reinterpret_cast<void**>(&device), host.size() * sizeof(T)));
+  EXPECT_EQ(cudaSuccess, cudaMemcpy(device, host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice));
+  return OnDevice<T>(device);
+}
+
+// What a kernel that goes by the maps takes of a rig besides the frames.
+struct DeviceRig {
+  std::vector<std::unique_ptr<CudaMat<uint16_t>>> map_x, map_y;
+  std::unique_ptr<CudaMat<unsigned char>> labels;
+};
+
+// The tapped kernel against one that reads the seam map and the maps, into canvases that start
+// out as neither's output and have rows longer than the canvas is wide. `map_kernel` is (frames,
+// device rig, canvas) -> that kernel, launched and finished.
+template <typename T, typename T_out, class MapKernel>
+void expect_the_map_kernels_bytes(
+    const Rig& rig,
+    const cv::Mat& labels,
+    const std::vector<unsigned char>& camera_labels,
+    T deflt,
+    MapKernel map_kernel) {
+  const int n = static_cast<int>(rig.cameras.size());
+  std::vector<OnDevice<T>> storage;
+  std::vector<CudaSurface<T>> frames;
+  std::vector<cv::Point> positions;
+  DeviceRig device;
+  for (int i = 0; i < n; ++i) {
+    const Camera& c = rig.cameras[i];
+    storage.push_back(on_device(host_frames<T>(c, i, 0)));
+    frames.push_back(
+        CudaSurface<T>{
+            storage.back().get(),
+            static_cast<uint32_t>(c.frame_w),
+            static_cast<uint32_t>(c.frame_h),
+            static_cast<uint32_t>(row_length(c, i) * sizeof(T))});
+    positions.emplace_back(c.x, c.y);
+    device.map_x.push_back(std::make_unique<CudaMat<uint16_t>>(rig.masks.img_col[i]));
+    device.map_y.push_back(std::make_unique<CudaMat<uint16_t>>(rig.masks.img_row[i]));
+  }
+  device.labels = std::make_unique<CudaMat<unsigned char>>(labels);
+  const Taps taps = upload_hard_seam_taps(labels, camera_labels, rig.masks.img_col, rig.masks.img_row, positions);
+  ASSERT_NE(nullptr, taps);
+
+  const int row = labels.cols + 5;
+  const std::vector<unsigned char> untouched(static_cast<size_t>(row) * labels.rows * kBatch * sizeof(T_out), 0xA5);
+  const OnDevice<unsigned char> tapped = on_device(untouched), mapped = on_device(untouched);
+  const auto canvas = [&](const OnDevice<unsigned char>& buffer) {
+    return CudaSurface<T_out>{
+        reinterpret_cast<T_out*>(buffer.get()),
+        static_cast<uint32_t>(labels.cols),
+        static_cast<uint32_t>(labels.rows),
+        static_cast<uint32_t>(row * sizeof(T_out))};
+  };
+  const cudaError_t launched =
+      batched_remap_hard_seam_taps<T, T_out>(frames.data(), n, deflt, taps->data(), canvas(tapped), kBatch, nullptr);
+  ASSERT_EQ(cudaSuccess, launched);
+  ASSERT_EQ(cudaSuccess, map_kernel(frames, device, canvas(mapped)));
+  ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
+  std::vector<unsigned char> a(untouched.size()), b(untouched.size());
+  ASSERT_EQ(cudaSuccess, cudaMemcpy(a.data(), tapped.get(), a.size(), cudaMemcpyDeviceToHost));
+  ASSERT_EQ(cudaSuccess, cudaMemcpy(b.data(), mapped.get(), b.size(), cudaMemcpyDeviceToHost));
+  EXPECT_EQ(a, b);
+
+  // Two canvases of the default would agree as well, and so would two with no default in them.
+  std::vector<unsigned char> blank(sizeof(T_out), 0);
+  if constexpr (std::is_same_v<T, T_out>)
+    std::memcpy(blank.data(), &deflt, sizeof(T));
+  long frame_pixels = 0;
+  const long pixels = static_cast<long>(kBatch) * labels.rows * labels.cols;
+  for (int image = 0; image < kBatch; ++image)
+    for (int y = 0; y < labels.rows; ++y)
+      for (int x = 0; x < labels.cols; ++x) {
+        const size_t at = ((static_cast<size_t>(image) * labels.rows + y) * row + x) * sizeof(T_out);
+        frame_pixels += std::memcmp(&a[at], blank.data(), sizeof(T_out)) != 0;
+      }
+  EXPECT_GT(frame_pixels, pixels / 4);
+  EXPECT_LT(frame_pixels, pixels - pixels / 16);
+}
+
+// One pixel in twenty-three gets a label no camera owns.
+template <class Relabel>
+cv::Mat seam_labels(const Rig& rig, Relabel relabel) {
+  cv::Mat labels = rig.masks.whole_seam_mask_indexed.clone();
+  for (int y = 0; y < labels.rows; ++y)
+    for (int x = 0; x < labels.cols; ++x) {
+      unsigned char& label = labels.at<unsigned char>(y, x);
+      label = relabel(label, (3 * x + 5 * y) % 23 == 0, x);
+    }
+  return labels;
+}
+
+// Against the two-camera kernel: labels that are not the cameras' numbers, and a default that is
+// not zero. With the same label twice, the first camera owns it.
+template <typename T, typename T_out = T>
+void check_against_the_two_camera_kernel(std::array<unsigned char, 2> camera_labels = {7, 3}) {
+  const Rig rig = warped_rig(2);
+  const cv::Mat labels = seam_labels(rig, [&](unsigned char camera, bool stray, int) {
+    return stray ? static_cast<unsigned char>(9) : camera_labels[camera];
+  });
+  T deflt;
+  set_pixel(12345u, deflt);
+  expect_the_map_kernels_bytes<T, T_out>(
+      rig,
+      labels,
+      {camera_labels[0], camera_labels[1]},
+      deflt,
+      [&](const std::vector<CudaSurface<T>>& frames, const DeviceRig& device, CudaSurface<T_out> canvas) {
+        HardSeamSource<T> sources[2];
+        for (int i = 0; i < 2; ++i) {
+          const Camera& c = rig.cameras[i];
+          sources[i] = HardSeamSource<T>{
+              frames[i],
+              device.map_x[i]->data(),
+              device.map_y[i]->data(),
+              c.x,
+              c.y,
+              c.grid_w,
+              c.grid_h,
+              camera_labels[i]};
+        }
+        return batched_remap_hard_seam_kernel_2<T, T_out>(
+            sources[0], sources[1], deflt, device.labels->data(), canvas, kBatch, nullptr);
+      });
+}
+
+// Against the N-camera kernel, whose cameras own their numbers and whose default is black, for
+// every number of cameras a tap can name.
+template <typename T, typename T_out = T>
+void check_against_the_n_camera_kernel() {
+  for (int n = 2; n <= kLoneTapCameraLimit; ++n) {
+    SCOPED_TRACE(::testing::Message() << n << " cameras");
+    const Rig rig = warped_rig(n);
+    const cv::Mat labels = seam_labels(rig, [&](unsigned char camera, bool stray, int x) {
+      return stray ? static_cast<unsigned char>(x % 2 ? n : 200) : camera;
+    });
+    std::vector<unsigned char> camera_labels(n);
+    std::iota(camera_labels.begin(), camera_labels.end(), static_cast<unsigned char>(0));
+    expect_the_map_kernels_bytes<T, T_out>(
+        rig,
+        labels,
+        camera_labels,
+        T{},
+        [&](const std::vector<CudaSurface<T>>& frames, const DeviceRig& device, CudaSurface<T_out> canvas) {
+          std::vector<const unsigned short*> map_x, map_y;
+          std::vector<int2> offsets, sizes;
+          for (int i = 0; i < n; ++i) {
+            const Camera& c = rig.cameras[i];
+            map_x.push_back(device.map_x[i]->data());
+            map_y.push_back(device.map_y[i]->data());
+            offsets.push_back(int2{c.x, c.y});
+            sizes.push_back(int2{c.grid_w, c.grid_h});
+          }
+          const auto d_frames = on_device(frames);
+          const auto d_map_x = on_device(map_x), d_map_y = on_device(map_y);
+          const auto d_offsets = on_device(offsets), d_sizes = on_device(sizes);
+          const cudaError_t launched = batched_remap_hard_seam_kernel_n<T, T_out>(
+              d_frames.get(),
+              d_map_x.get(),
+              d_map_y.get(),
+              d_offsets.get(),
+              d_sizes.get(),
+              n,
+              device.labels->data(),
+              canvas,
+              kBatch,
+              nullptr);
+          // The kernel reads those arrays, and they go when this returns.
+          const cudaError_t finished = cudaDeviceSynchronize();
+          return launched != cudaSuccess ? launched : finished;
+        });
+  }
+}
+
+// Every pixel type either kernel is compiled for; see kHardSeamTaps.
+TEST(HardSeamTapsTest, TheTappedKernelWritesTheTwoCameraKernelsBytes) {
+  check_against_the_two_camera_kernel<uchar3>();
+  check_against_the_two_camera_kernel<uchar4>();
+  check_against_the_two_camera_kernel<float3>();
+  check_against_the_two_camera_kernel<float4>();
+  check_against_the_two_camera_kernel<half4>();
+  check_against_the_two_camera_kernel<float1>();
+  check_against_the_two_camera_kernel<uchar1>();
+  check_against_the_two_camera_kernel<__half>();
+  check_against_the_two_camera_kernel<Rgb10A2, half4>();
+  check_against_the_two_camera_kernel<uchar4>({7, 7});
+}
+TEST(HardSeamTapsTest, TheTappedKernelWritesTheNCameraKernelsBytes) {
+  check_against_the_n_camera_kernel<uchar3>();
+  check_against_the_n_camera_kernel<uchar4>();
+  check_against_the_n_camera_kernel<float3>();
+  check_against_the_n_camera_kernel<float4>();
+  check_against_the_n_camera_kernel<half4>();
+  check_against_the_n_camera_kernel<Rgb10A2, half4>();
+}
+
+TEST(HardSeamTapsTest, NoTapsForCamerasOrFramesATapCannotName) {
+  std::vector<CudaSurface<uchar4>> frames(kLoneTapCameraLimit + 1, CudaSurface<uchar4>{nullptr, 8, 8, 32});
+  EXPECT_FALSE(hard_seam_taps_cover(frames.data(), 1));
+  EXPECT_TRUE(hard_seam_taps_cover(frames.data(), 2));
+  EXPECT_TRUE(hard_seam_taps_cover(frames.data(), kLoneTapCameraLimit));
+  EXPECT_FALSE(hard_seam_taps_cover(frames.data(), kLoneTapCameraLimit + 1));
+  frames[1].width = frames[1].height = kLoneTapCoordLimit;
+  EXPECT_TRUE(hard_seam_taps_cover(frames.data(), 2));
+  frames[1].width = kLoneTapCoordLimit + 1;
+  EXPECT_FALSE(hard_seam_taps_cover(frames.data(), 2));
+  frames[1].width = 8;
+  frames[1].height = kLoneTapCoordLimit + 1;
+  EXPECT_FALSE(hard_seam_taps_cover(frames.data(), 2));
+  // The frames after the ones asked about are not looked at.
+  EXPECT_TRUE(hard_seam_taps_cover(frames.data() + 2, 2));
+
+  // The kernel does not launch over frames it cannot serve.
+  const OnDevice<int> taps = on_device(std::vector<int>(64, kNoLoneTap));
+  const OnDevice<uchar4> canvas = on_device(std::vector<uchar4>(64));
+  const CudaSurface<uchar4> dest{canvas.get(), 8, 8, 32};
+  EXPECT_EQ(
+      cudaErrorInvalidValue,
+      batched_remap_hard_seam_taps<uchar4>(frames.data(), 2, uchar4{}, taps.get(), dest, 1, nullptr));
+  EXPECT_EQ(
+      cudaErrorInvalidValue,
+      batched_remap_hard_seam_taps<uchar4>(frames.data() + 2, 1, uchar4{}, taps.get(), dest, 1, nullptr));
+  // Nor without frames or without a table. With both it does, and a table of no taps reads no
+  // frame.
+  EXPECT_EQ(
+      cudaErrorInvalidValue, batched_remap_hard_seam_taps<uchar4>(nullptr, 2, uchar4{}, taps.get(), dest, 1, nullptr));
+  EXPECT_EQ(
+      cudaErrorInvalidValue,
+      batched_remap_hard_seam_taps<uchar4>(frames.data() + 2, 2, uchar4{}, nullptr, dest, 1, nullptr));
+  EXPECT_EQ(
+      cudaSuccess, batched_remap_hard_seam_taps<uchar4>(frames.data() + 2, 2, uchar4{}, taps.get(), dest, 1, nullptr));
+  EXPECT_EQ(cudaSuccess, cudaDeviceSynchronize());
+
+  // And there is a table for the numbers of cameras the kernel takes and for no other.
+  const cv::Mat labels = cv::Mat::zeros(8, 8, CV_8U);
+  const std::vector<CudaSurface<uchar4>> small(kLoneTapCameraLimit + 1, CudaSurface<uchar4>{nullptr, 8, 8, 32});
+  for (int n : {1, 2, kLoneTapCameraLimit, kLoneTapCameraLimit + 1}) {
+    const std::vector<cv::Mat> maps(n, cv::Mat::zeros(8, 8, CV_16U));
+    std::vector<unsigned char> camera_labels(n);
+    std::iota(camera_labels.begin(), camera_labels.end(), static_cast<unsigned char>(0));
+    const Taps table = upload_hard_seam_taps(labels, camera_labels, maps, maps, std::vector<cv::Point>(n));
+    EXPECT_EQ(hard_seam_taps_cover(small.data(), n), table != nullptr) << n << " cameras";
+  }
+}
+
+// Like the blend's table (NoTableFromMapsThatAreNotAsUploaded), this one is built from what a
+// stitcher uploads: a CV_8U seam map, a label a camera and the maps as they are there. Anything
+// else gets no table, and nothing is thrown: a stitcher without one renders the seam from the
+// seam map and the maps, which is what it did before there were tables.
+TEST(HardSeamTapsTest, NoTableFromASeamMapOrMapsThatAreNotAsUploaded) {
+  const cv::Mat labels = cv::Mat::zeros(8, 8, CV_8U);
+  const std::vector<cv::Mat> maps(2, cv::Mat::zeros(8, 8, CV_16U));
+  const std::vector<unsigned char> owners = {0, 1};
+  const auto table = [&](const cv::Mat& seam, const std::vector<unsigned char>& owned, const std::vector<cv::Mat>& y) {
+    Taps taps;
+    EXPECT_NO_THROW(taps = upload_hard_seam_taps(seam, owned, maps, y, std::vector<cv::Point>(2)));
+    return taps;
+  };
+  ASSERT_TRUE(table(labels, owners, maps) != nullptr);
+  // A seam map of another element type, a label more than there are maps, a row map of another
+  // size.
+  EXPECT_TRUE(table(cv::Mat::zeros(8, 8, CV_16U), owners, maps) == nullptr);
+  EXPECT_TRUE(table(labels, {0, 1, 2}, maps) == nullptr);
+  EXPECT_TRUE(table(labels, owners, {maps[0], cv::Mat::zeros(9, 8, CV_16U)}) == nullptr);
 }
 } // namespace
