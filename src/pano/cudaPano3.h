@@ -267,6 +267,9 @@ class CudaStitchPano3 {
 
   cv::Mat make_n_channel_seam_image(const cv::Mat& seam_image, int n_channels);
 
+ protected:
+  // Protected as in CudaStitchPano, so that a test can read the workspace's state through a
+  // subclass.
   std::unique_ptr<StitchingContext3<T_pipeline, T_compute>> stitch_context_;
   std::unique_ptr<CanvasManager3> canvas_manager_;
   BlendSettings blend_{0};

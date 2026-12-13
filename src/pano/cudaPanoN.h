@@ -178,7 +178,9 @@ class CudaStitchPanoN {
       BaseScalar_t<T_compute>* out,
       CudaMat<T_pipeline>* canvas = nullptr);
 
- private:
+ protected:
+  // Protected as in CudaStitchPano, so that a test can read the workspace's state through a
+  // subclass.
   std::unique_ptr<StitchingContextN<T_pipeline, T_compute>> stitch_context_;
   std::unique_ptr<CanvasManagerN> canvas_manager_;
   BlendSettings blend_{0};

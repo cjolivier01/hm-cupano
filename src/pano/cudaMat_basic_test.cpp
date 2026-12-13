@@ -144,9 +144,10 @@ TEST(CudaMatBasic, FlatLikeNeedsTheSameTypeShapeBatchAndUnpaddedRows) {
 
 // A soft blend computed in floating point can store straight into an 8-bit canvas wherever the
 // blend sources are the CUDA ones, and the stitchers send it there when blend_converts_to() says
-// the canvas fits. The pixels are the same by either route, so nothing but this would notice the
-// route going unused. Keyed on the one backend without it, so that a build which loses track of
-// its backend fails here.
+// the canvas fits. This pins the predicate and no more: which pairs have the route, and which
+// canvases. Whether a stitcher acts on the answer is for the stitcher tests, which hold every
+// frame to the route its canvas calls for; the pixels are the same by either. Keyed on the one
+// backend without it, so that a build which loses track of its backend fails here.
 #if GPU_BACKEND_VULKAN
 static_assert(!kBlendConvertsTo<uchar4, float4>);
 #else

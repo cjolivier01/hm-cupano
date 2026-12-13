@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1412,12 +1413,29 @@ cv::Mat make_pattern_image_u8(int w, int h, int idx) {
   return img;
 }
 
+// The stitcher, with a look at what it notes for the next frame's clear; see
+// StitchingContextN::blend_wrote_scratch.
+template <typename Compute>
+struct ScratchWitness : hm::pano::cuda::CudaStitchPanoN<uchar4, Compute> {
+  using hm::pano::cuda::CudaStitchPanoN<uchar4, Compute>::CudaStitchPanoN;
+  bool blend_wrote_scratch() const {
+    return this->stitch_context_->blend_wrote_scratch;
+  }
+};
+
 // As check_output_routes_agree_n(), for a pipeline whose canvas is not the compute type: the
 // pixels do not depend on the route a frame takes or on the one the frame before it took. The
 // blend that writes the canvas leaves cudaBlendOut alone and the copy route blends into it; in a
 // compact workspace that is the first camera's scratch, and a compact Laplacian blend of more
 // than one level runs over that either way, so each order leaves the next frame's remap a
 // different buffer to start from.
+//
+// Pixels that do not depend on the route cannot say which one a frame took, and a stitcher that
+// never let the blend write the canvas would pass on them. What says it is that note: after
+// every frame it has to be what the frame's canvas and workspace call for. Only a compact
+// workspace has anything to tell, and only with one level or the alpha blend: a standard one
+// blends into a buffer no camera is remapped into, by either route, and a deeper compact
+// pyramid writes the first camera's scratch by either.
 //
 // These frames are opaque, and three-channel compute would not know a transparent pixel if it
 // had one, so no blend goes past the first camera's footprint for want of a pixel's owner. The
@@ -1430,7 +1448,7 @@ cv::Mat make_pattern_image_u8(int w, int h, int idx) {
 template <typename Compute>
 void check_converted_routes_agree_n(bool compact_workspace, int batch = 1, int n = 4) {
   using hm::pano::BlendSettings;
-  using Stitcher = hm::pano::cuda::CudaStitchPanoN<uchar4, Compute>;
+  using Stitcher = ScratchWitness<Compute>;
   constexpr unsigned char stale = 0x5a;
   const int w = 97, h = 35, stride = 24, canvas_width = w + stride * (n - 1);
   std::vector<cv::Size> sizes(n, cv::Size(w, h));
@@ -1519,6 +1537,15 @@ void check_converted_routes_agree_n(bool compact_workspace, int batch = 1, int n
       SCOPED_TRACE(std::string(name) + (label_end > w ? ", label past the footprint" : ""));
       std::vector<cv::Mat> results;
       std::vector<std::string> labels;
+      // Only a canvas of another size has its blend made in cudaBlendOut and copied over, and
+      // only a compact workspace has the first camera's scratch for that buffer. There, a
+      // pyramid of more than one level runs over the scratch wherever its result goes.
+      const bool in_place = blend.mode == hm::pano::BlendMode::kLaplacian && blend.num_levels > 1;
+      std::set<std::string> off_route;
+      const auto note_route = [&](const Stitcher& stitcher, ConvertedRoute route) {
+        if (stitcher.blend_wrote_scratch() != (compact_workspace && (route == ConvertedRoute::kLarger || in_place)))
+          off_route.insert(route_name(route));
+      };
       // Every stitcher stays alive until the comparison, so none inherits another's scratch.
       std::vector<std::unique_ptr<Stitcher>> stitchers;
       for (const ConvertedRoute earlier : routes) {
@@ -1530,7 +1557,9 @@ void check_converted_routes_agree_n(bool compact_workspace, int batch = 1, int n
             ASSERT_TRUE(stitcher.status().ok()) << stitcher.status().message();
             cv::Mat ignored, result;
             run(stitcher, earlier, earlier_frame, &ignored);
+            note_route(stitcher, earlier);
             run(stitcher, later, 0, &result);
+            note_route(stitcher, later);
             ASSERT_FALSE(::testing::Test::HasFatalFailure());
             results.push_back(result);
             labels.push_back(
@@ -1547,6 +1576,8 @@ void check_converted_routes_agree_n(bool compact_workspace, int batch = 1, int n
       std::vector<cv::Mat> planes;
       cv::split(results[0].reshape(4), planes);
       EXPECT_EQ(cv::countNonZero(planes[3] != 255), 0) << "pixels left unwritten in the panorama";
+      EXPECT_TRUE(off_route.empty()) << "canvases whose blend took the other route: "
+                                     << ::testing::PrintToString(off_route);
     }
   }
 }
@@ -1562,9 +1593,12 @@ TEST(CudaPanoNOutputTest, EveryConvertedRouteGivesTheSamePixelsHalf3) {
 TEST(CudaPanoNOutputTest, EveryConvertedRouteGivesTheSamePixelsFloat3) {
   check_converted_routes_agree_n<float3>(/*compact_workspace=*/false);
 }
+// A compact workspace is where the route a frame took can be told, so every compute type that
+// has the converting one gets a turn in it.
 TEST(CudaPanoNOutputTest, EveryCompactConvertedRouteGivesTheSamePixels) {
   check_converted_routes_agree_n<float4>(/*compact_workspace=*/true);
   check_converted_routes_agree_n<half3>(/*compact_workspace=*/true);
+  check_converted_routes_agree_n<float3>(/*compact_workspace=*/true);
 }
 TEST(CudaPanoNOutputTest, EveryConvertedRouteGivesTheSamePixelsBatchOfTwo) {
   check_converted_routes_agree_n<float4>(/*compact_workspace=*/false, /*batch=*/2);

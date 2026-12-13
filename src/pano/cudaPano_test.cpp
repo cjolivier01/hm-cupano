@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1450,11 +1451,26 @@ cv::Mat make_pattern_image_u8(int w, int h, int idx) {
   return img;
 }
 
+// The stitcher, with a look at what it notes for the next frame's clear; see
+// StitchingContext::blend_wrote_scratch.
+template <typename Compute>
+struct ScratchWitness : hm::pano::cuda::CudaStitchPano<uchar4, Compute> {
+  using hm::pano::cuda::CudaStitchPano<uchar4, Compute>::CudaStitchPano;
+  bool blend_wrote_scratch() const {
+    return this->stitch_context_->blend_wrote_scratch;
+  }
+};
+
 // As check_output_routes_agree_2(), for a pipeline whose canvas is not the compute type: the
 // pixels do not depend on the route a frame takes or on the one the frame before it took. The
 // blend that writes the canvas leaves the scratch alone, the copy route blends in it, and a
 // compact Laplacian blend of more than one level runs over it either way, so each order leaves
 // the next frame's remap a different buffer to start from.
+//
+// Pixels that do not depend on the route cannot say which one a frame took, and a stitcher that
+// never let the blend write the canvas would pass on them. What says it is that note: after
+// every frame it has to be what the frame's canvas and workspace call for - the first camera's
+// scratch written by the copy route and by a compact pyramid, and by nothing else.
 //
 // These frames are opaque, and three-channel compute would not know a transparent pixel if it
 // had one, so no blend goes past the first camera's footprint for want of a pixel's owner. The
@@ -1467,7 +1483,7 @@ cv::Mat make_pattern_image_u8(int w, int h, int idx) {
 template <typename Compute>
 void check_converted_routes_agree_2(bool compact_workspace, int batch = 1) {
   using hm::pano::BlendSettings;
-  using Stitcher = hm::pano::cuda::CudaStitchPano<uchar4, Compute>;
+  using Stitcher = ScratchWitness<Compute>;
   constexpr int n = 2;
   constexpr unsigned char stale = 0x5a;
   const int w = 97, h = 35, stride = 24, canvas_width = w + stride;
@@ -1546,6 +1562,14 @@ void check_converted_routes_agree_2(bool compact_workspace, int batch = 1) {
       SCOPED_TRACE(std::string(name) + (label_end > w ? ", label past the footprint" : ""));
       std::vector<cv::Mat> results;
       std::vector<std::string> labels;
+      // Only a canvas of another size has its blend made in the scratch and copied over. A
+      // compact pyramid of more than one level runs over the scratch wherever its result goes.
+      const bool in_place = compact_workspace && blend.mode == hm::pano::BlendMode::kLaplacian && blend.num_levels > 1;
+      std::set<std::string> off_route;
+      const auto note_route = [&](const Stitcher& stitcher, ConvertedRoute route) {
+        if (stitcher.blend_wrote_scratch() != (route == ConvertedRoute::kLarger || in_place))
+          off_route.insert(route_name(route));
+      };
       // Every stitcher stays alive until the comparison, so none inherits another's scratch.
       std::vector<std::unique_ptr<Stitcher>> stitchers;
       for (const ConvertedRoute earlier : routes) {
@@ -1557,7 +1581,9 @@ void check_converted_routes_agree_2(bool compact_workspace, int batch = 1) {
             ASSERT_TRUE(stitcher.status().ok()) << stitcher.status().message();
             cv::Mat ignored, result;
             run(stitcher, earlier, earlier_frame, &ignored);
+            note_route(stitcher, earlier);
             run(stitcher, later, 0, &result);
+            note_route(stitcher, later);
             ASSERT_FALSE(::testing::Test::HasFatalFailure());
             results.push_back(result);
             labels.push_back(
@@ -1574,6 +1600,8 @@ void check_converted_routes_agree_2(bool compact_workspace, int batch = 1) {
       std::vector<cv::Mat> planes;
       cv::split(results[0].reshape(4), planes);
       EXPECT_EQ(cv::countNonZero(planes[3] != 255), 0) << "pixels left unwritten in the panorama";
+      EXPECT_TRUE(off_route.empty()) << "canvases whose blend took the other route: "
+                                     << ::testing::PrintToString(off_route);
     }
   }
 }
