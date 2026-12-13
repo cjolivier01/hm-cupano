@@ -3,6 +3,8 @@
 
 #include <cupano/gpu/cudaStreamFence.h>
 
+#include "cupano/cuda/cudaTypes.h"
+
 #include <cupano/gpu/gpu_runtime.h>
 #include <array>
 #include <cassert>
@@ -11,8 +13,9 @@
 /**
  * @brief Context for batched Laplacian blending of N_IMAGES inputs.
  *
- * Retains three device-pointer arrays, allocated on the first processing stream,
- * so subsequent calls need no malloc/free of pointer lists.
+ * Retains one table of device pointers, allocated and filled on the first processing
+ * stream. Later calls allocate nothing, and upload only the table's level-0 row, and that only
+ * when the caller passes different images; see d_levelPtrs.
  */
 template <typename T, int N_IMAGES>
 struct CudaBatchLaplacianBlendContextN {
@@ -23,7 +26,25 @@ struct CudaBatchLaplacianBlendContextN {
   const int imageHeight;
   const int batchSize;
   // Destructive scratch mode: writable inputs must be refilled before every call.
+  //
+  // What it writes is the first image: the blend and the reconstruction run in place over that
+  // image and its pyramid. The other images are only read, and their levels are written by the
+  // downsample alone, each call, inside each image's extent. The stitcher counts on the first of
+  // those to leave their scratch uncleared between frames.
   const bool reuseInputs;
+  // Where each image can be non-zero at full resolution, one entry per image.
+  //
+  // A caller that knows an image is zero outside a rectangle - every channel, alpha included, on
+  // every call - can say so here before the first blend, and the Gaussian pyramid is then built
+  // only inside it. Past the rectangle a level would average zeros to zero; the level buffers
+  // start out zeroed and nothing else writes them, so the result is the same without the work.
+  // Defaults to the whole image. Latched by the first blend; an entry made larger after that
+  // fails the blend with cudaErrorInvalidValue, and one made smaller changes nothing. With
+  // reuseInputs set, the first image is built whole all the same: the blend runs in place over
+  // its levels, so they do not stay zero.
+  std::array<ImageExtent, N_IMAGES> imageExtents;
+  // imageExtents carried down the pyramid, one per level; filled in by the first blend.
+  std::array<std::vector<ImageExtent>, N_IMAGES> levelExtents;
   hm::gpu::CudaStreamFence completion;
   size_t allocation_size{0};
 
@@ -45,22 +66,18 @@ struct CudaBatchLaplacianBlendContextN {
   // them onto the Gaussian scratch instead; see reuseInputs.
   std::array<std::vector<T*>, N_IMAGES> d_lap;
   std::vector<T*> d_blend;
-  // Reconstruction scratch buffers (levels > 0); level 0 uses caller output pointer
+  // Reconstruction scratch buffers for the levels above 0. Level 0 is reconstructed straight
+  // into the output each call is passed; that pointer is not kept, and entry 0 stays null.
   std::vector<T*> d_reconstruct;
 
   bool initialized{false};
 
-  // Host-side pointer lists (length = N_IMAGES)
-  std::array<const T*, N_IMAGES> h_ptrsA{};
-  std::array<const T*, N_IMAGES> h_ptrsB{};
-  std::array<T*, N_IMAGES> h_ptrsC{};
-
-  // Device-side pointer lists (length = N_IMAGES), refilled per level from the host lists above.
-  // The fused kernels produce the Laplacian and the blend in registers and write a single
-  // destination, so neither has a per-image output table any more.
-  const T** d_ptrsA{nullptr}; // downsample IN / Gaussian HIGH / the blend's N contributors
-  const T** d_ptrsB{nullptr}; // Gaussian LOW
-  T** d_ptrsC{nullptr}; // downsample OUT
+  // Every level's image pointers, level after level: entries [lvl * N_IMAGES, (lvl + 1) * N_IMAGES)
+  // are d_gauss[0..N_IMAGES)[lvl]. A kernel is handed the row of each level it reads or writes.
+  // The rows above level 0 never change once the pyramids are allocated, so the device copy is
+  // uploaded by the first call and after that only when the caller passes different images.
+  std::vector<T*> h_levelPtrs;
+  T** d_levelPtrs{nullptr};
 
   CudaBatchLaplacianBlendContextN(int w, int h, int levels, int batch, bool reuse_inputs = false)
       : numLevels(levels),
@@ -78,6 +95,7 @@ struct CudaBatchLaplacianBlendContextN {
     for (int i = 0; i < N_IMAGES; ++i) {
       d_gauss[i].assign(levels, nullptr);
       d_lap[i].assign(levels, nullptr);
+      imageExtents[i] = ImageExtent{0, 0, w, h};
     }
   }
 
@@ -105,10 +123,8 @@ struct CudaBatchLaplacianBlendContextN {
           maybeCudaFree(d_reconstruct[lvl]);
       }
     }
-    // free our pointer‐lists
-    maybeCudaFree(const_cast<T**>(d_ptrsA));
-    maybeCudaFree(const_cast<T**>(d_ptrsB));
-    maybeCudaFree(d_ptrsC);
+    // free our pointer table
+    maybeCudaFree(d_levelPtrs);
   }
 };
 // -----------------------------------------------------------------------------

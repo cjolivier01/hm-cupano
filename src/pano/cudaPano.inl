@@ -331,12 +331,14 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
 
   const std::array<CudaMat<T_compute>*, 2> full = {stitch_context.cudaFull1.get(), stitch_context.cudaFull2.get()};
   // Each remap below stores to every pixel of its footprint, so a buffer only has to be cleared
-  // outside it. cudaFull1 doubles as the blend destination and is rewritten end to end every
-  // frame, so it needs that every frame. cudaFull2 is only ever written by its own remap; see
-  // scratch_needs_clear.
+  // outside it. cudaFull1 doubles as the blend destination: a frame that blended into it rewrote
+  // it end to end, and the next one has to clear it. cudaFull2 is only ever written by its own
+  // remap, in a compact workspace too; see scratch_needs_clear.
   const bool clear_all_scratch = stitch_context.scratch_needs_clear;
+  const bool clear_blend_destination = stitch_context.blend_wrote_scratch;
   const auto clear_stale = [&](size_t i, const cv::Rect& footprint) -> cudaError_t {
-    return (i == 0 || clear_all_scratch) ? full[i]->clear_outside(footprint, stream) : cudaSuccess;
+    const bool stale = clear_all_scratch || (i == 0 && clear_blend_destination);
+    return stale ? full[i]->clear_outside(footprint, stream) : cudaSuccess;
   };
   if (stitch_context.minimizes_blend) {
     CUDA_RETURN_IF_ERROR(render_hard_seam());
@@ -381,28 +383,53 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
           stream));
     }
   }
-  stitch_context.scratch_needs_clear = stitch_context.compact_workspace;
+  stitch_context.scratch_needs_clear = false;
 
+  // The blend writes over image 1 in cudaFull1, and the result is then copied to the canvas -
+  // unless the canvas can take it as it comes, in which case the blend writes the canvas and
+  // there is nothing to copy. A canvas borrowed from the workspace is cudaFull1 to begin with.
+  // A minimized blend never writes the canvas. Its workspace is the blend ROI, and a canvas of
+  // just that size is one it could address, but the canvas holds the hard-seam baseline by now
+  // and takes only the write ROI from the blend.
   CudaMat<T_compute>& blended = *stitch_context.cudaFull1;
+  const bool blend_to_canvas = !stitch_context.minimizes_blend && is_flat_like(*canvas, blended);
+  BaseScalar_t<T_compute>* blend_out = blended.data_raw();
+  if constexpr (std::is_same_v<T_pipeline, T_compute>) {
+    if (blend_to_canvas)
+      blend_out = canvas->data_raw();
+  }
+  stitch_context.blend_wrote_scratch = blend_out == blended.data_raw() ||
+      (stitch_context.compact_workspace && stitch_context.blend().mode == BlendMode::kLaplacian);
   if (stitch_context.blend().mode == BlendMode::kAlpha) {
     CUDA_RETURN_IF_ERROR(
         cudaBatchedAlphaBlend<BaseScalar_t<T_compute>>(
             stitch_context.cudaFull1->data_raw(),
             stitch_context.cudaFull2->data_raw(),
             stitch_context.cudaBlendSoftSeam->data_raw(),
-            blended.data_raw(),
+            blend_out,
             stitch_context.cudaFull1->width(),
             stitch_context.cudaFull1->height(),
             stitch_context.cudaFull2->channels(),
             stitch_context.batch_size(),
             stream));
   } else {
+    auto& blend_context = *stitch_context.laplacian_blend_context;
+    if (!blend_context.initialized) {
+      // A remap writes only inside its camera's grid and the rest of the buffer is kept clear, so
+      // the pyramid has nothing to build out there; see imageExtents.
+      const cv::Point origin = stitch_context.minimizes_blend ? stitch_context.blend_roi_canvas.tl() : cv::Point(0, 0);
+      for (size_t i = 0; i < inputs.size(); ++i) {
+        blend_context.imageExtents[i] = extent_of(
+            cv::Rect(
+                canvas_manager.canvas_positions()[i] - origin, cv::Size(remap_x[i]->width(), remap_x[i]->height())));
+      }
+    }
     CUDA_RETURN_IF_ERROR(cudaBatchedLaplacianBlendWithContext(
         stitch_context.cudaFull1->data_raw(),
         stitch_context.cudaFull2->data_raw(),
         stitch_context.cudaBlendSoftSeam->data_raw(),
-        blended.data_raw(),
-        *stitch_context.laplacian_blend_context,
+        blend_out,
+        blend_context,
         stitch_context.cudaFull2->channels(),
         stream));
   }
@@ -411,12 +438,10 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
       : cv::Rect(0, 0, stitch_context.cudaFull1->width(), stitch_context.cudaFull1->height());
   const int src_x = stitch_context.minimizes_blend ? write_roi.x - stitch_context.blend_roi_canvas.x : 0;
   const int src_y = stitch_context.minimizes_blend ? write_roi.y - stitch_context.blend_roi_canvas.y : 0;
-  if constexpr (std::is_same_v<T_pipeline, T_compute>) {
-    if (canvas->data_raw() == blended.data_raw()) {
-      assert(!stitch_context.minimizes_blend);
-      return std::move(canvas);
-    }
-  }
+  // A borrowed canvas is a view of cudaFull1's memory, which the blend has just written. It is
+  // returned as it is: there is nothing to copy.
+  if (blend_to_canvas || static_cast<const void*>(canvas->data_raw()) == blended.data_raw())
+    return std::move(canvas);
   const CudaStatus copy_status = copy_roi_batched<T_compute, T_pipeline>(
       blended.surface(),
       write_roi.width,
@@ -465,8 +490,9 @@ CudaStatus CudaStitchPano<T_pipeline, T_compute>::dump_soft_blend_pyramid(
   // The per-frame path fuses the Laplacian into the blend and never writes d_lap1/d_lap2, so
   // rebuild them from the Gaussian pyramid before dumping. Two caveats, both diagnostic-only:
   //
-  //  - At level 0, d_gauss1[0] is cudaFull1, which the blend also used as its output. lap1 and
-  //    blend at level 0 are therefore rebuilt from the panorama, not from image 1.
+  //  - At level 0, d_gauss1[0] is cudaFull1, which the blend also used as its output unless it
+  //    could write the canvas directly. lap1 and blend at level 0 are then rebuilt from the
+  //    panorama, not from image 1.
   //  - The blend levels are rebuilt with FusedBatchedLaplacianBlendKernel. Where one image has
   //    all the weight it returns that image's Laplacian as it stands; BatchedBlendKernel, which
   //    the unfused path ran over the two Laplacians, returns sole_term() of it. So where that

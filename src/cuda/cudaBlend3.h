@@ -25,6 +25,7 @@
 
 #include <opencv2/opencv.hpp>
 
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -70,6 +71,10 @@ struct CudaBatchLaplacianBlendContext3 {
         imageHeight(image_height),
         batchSize(batch_size),
         reuseInputs(reuse_inputs),
+        imageExtents{
+            ImageExtent{0, 0, image_width, image_height},
+            ImageExtent{0, 0, image_width, image_height},
+            ImageExtent{0, 0, image_width, image_height}},
         widths(max_levels),
         heights(max_levels),
         d_gauss1(max_levels, nullptr),
@@ -129,7 +134,28 @@ struct CudaBatchLaplacianBlendContext3 {
   const int imageHeight; ///< Height of the full-resolution image.
   const int batchSize; ///< Number of images in the batch.
   // Destructive scratch mode: writable inputs must be refilled before every call.
+  //
+  // What it writes is image 1: the blend and the reconstruction run in place over that image and
+  // its pyramid. Images 2 and 3 are only read, and their levels are written by the downsample
+  // alone, each call, inside each image's extent. The stitcher counts on the first of those to
+  // leave their scratch uncleared between frames.
   const bool reuseInputs;
+  /// Where each image can be non-zero at full resolution, one entry per image.
+  ///
+  /// A caller that knows an image is zero outside a rectangle - every channel, alpha included, on
+  /// every call - can say so here before the first blend, and the Gaussian pyramid is then built
+  /// only inside it. Past the rectangle a level would average zeros to zero; the level buffers
+  /// start out zeroed and the reference blender writes them nowhere else, so the result is the
+  /// same without the work. Defaults to the whole image. Latched by the first
+  /// cudaBatchedLaplacianBlendWithContext3(); an entry made larger after that fails the blend
+  /// with cudaErrorInvalidValue, and one made smaller changes nothing. With reuseInputs set,
+  /// image 1 is built whole all the same: the blend runs in place over its levels, so they do
+  /// not stay zero.
+  /// cudaBatchedLaplacianBlendOptimized3() ignores the extents and writes every level whole; a
+  /// context it has run on builds whole levels from then on.
+  std::array<ImageExtent, 3> imageExtents;
+  /// imageExtents carried down the pyramid, one per level; filled in by the first blend.
+  std::array<std::vector<ImageExtent>, 3> levelExtents;
   hm::gpu::CudaStreamFence completion;
   size_t allocation_size{0}; ///< Total allocated device memory size (in bytes).
 

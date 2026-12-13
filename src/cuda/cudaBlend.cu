@@ -52,10 +52,68 @@ using namespace hm::cupano::cuda;
 // and the whole pixel moves in one access through Pixel<T, CHANNELS>. The values read, the
 // arithmetic and the order it is accumulated in are unchanged, so output is bit-identical.
 #ifdef EXTRA_ALPHA_CHECKS
+// One image's share of FusedBatchedDownsampleKernel: the average of the 2x2 block at (inX, inY).
+// If CHANNELS==4, any pixel with alpha==0 is omitted from the average. Alpha is max-pooled.
+template <typename T, typename F_T, int CHANNELS>
+__device__ __forceinline__ Pixel<T, CHANNELS> downsample_pixel(
+    const T* in,
+    int inWidth,
+    int inHeight,
+    int inX,
+    int inY) {
+  constexpr int sumCh = CHANNELS < 3 ? CHANNELS : 3;
+
+  F_T sums[3] = {0};
+  int count = 0;
+  // max-pooled alpha
+  T alpha = 0;
+
+  // loop over the 2x2 block
+#pragma unroll
+  for (int dy = 0; dy < 2; ++dy) {
+#pragma unroll
+    for (int dx = 0; dx < 2; ++dx) {
+      int ix = inX + dx, iy = inY + dy;
+      if (ix >= inWidth || iy >= inHeight)
+        continue;
+
+      const Pixel<T, CHANNELS> p = load_pixel<T, CHANNELS>(in + (iy * inWidth + ix) * CHANNELS);
+
+      bool keep = true;
+      if constexpr (CHANNELS == 4) {
+        T a = p[3];
+        alpha = max_of(alpha, a);
+        keep = !is_zero(a);
+      }
+      if (keep) {
+#pragma unroll
+        for (int c = 0; c < sumCh; ++c)
+          sums[c] += static_cast<F_T>(p[c]);
+        ++count;
+      }
+    }
+  }
+
+  Pixel<T, CHANNELS> out;
+  // RGB averages (or zero if no contributors)
+#pragma unroll
+  for (int c = 0; c < sumCh; ++c)
+    out[c] = count > 0 ? static_cast<T>(sums[c] / count) : T(0);
+
+  // alpha as max-pooled
+  if constexpr (CHANNELS == 4)
+    out[3] = alpha;
+  return out;
+}
+
 // Fused downsample kernel for TWO images (RGB or RGBA).
-// Each output pixel is the average of a 2×2 block in each input.
-// If CHANNELS==4, any pixel with alpha==0 is omitted from its image’s average.
-// Alpha is still max‐pooled.
+// Each output pixel is the average of a 2x2 block in each input; see downsample_pixel().
+//
+// `extent1` and `extent2` are where each *output* can be non-zero, and a pixel outside one is
+// neither computed nor stored for that image: its block is all zeros, which average to the zero
+// the level buffer already holds there. See CudaBatchLaplacianBlendContext::imageExtents. The
+// two images are done one after the other rather than tap by tap, which is the same arithmetic
+// in the same order for each of them.
 template <typename T, typename F_T, int CHANNELS>
 __global__ void FusedBatchedDownsampleKernel(
     const T* __restrict__ input1,
@@ -66,7 +124,9 @@ __global__ void FusedBatchedDownsampleKernel(
     T* __restrict__ output2,
     int outWidth,
     int outHeight,
-    int batchSize) {
+    int batchSize,
+    ImageExtent extent1,
+    ImageExtent extent2) {
   int b = blockIdx.z;
   if (b >= batchSize)
     return;
@@ -78,83 +138,25 @@ __global__ void FusedBatchedDownsampleKernel(
 
   const int inImageSize = inWidth * inHeight * CHANNELS;
   const int outImageSize = outWidth * outHeight * CHANNELS;
-  const T* in1 = input1 + b * inImageSize;
-  const T* in2 = input2 + b * inImageSize;
-  T* out1 = output1 + b * outImageSize;
-  T* out2 = output2 + b * outImageSize;
+  const int outIdx = (y * outWidth + x) * CHANNELS;
 
-  int inX = x * 2;
-  int inY = y * 2;
-
-  constexpr int sumCh = CHANNELS < 3 ? CHANNELS : 3;
-
-  // accumulators and counters for each image
-  F_T sums1[3] = {0}, sums2[3] = {0};
-  int count1 = 0, count2 = 0;
-  // max-pooled alpha
+  // max-pooled alpha of each image, zero where the image has nothing here
   T alpha1 = 0, alpha2 = 0;
 
-  // loop over the 2×2 block
-#pragma unroll
-  for (int dy = 0; dy < 2; ++dy) {
-#pragma unroll
-    for (int dx = 0; dx < 2; ++dx) {
-      int ix = inX + dx, iy = inY + dy;
-      if (ix >= inWidth || iy >= inHeight)
-        continue;
-
-      int idx = (iy * inWidth + ix) * CHANNELS;
-      const Pixel<T, CHANNELS> p1 = load_pixel<T, CHANNELS>(in1 + idx);
-      const Pixel<T, CHANNELS> p2 = load_pixel<T, CHANNELS>(in2 + idx);
-
-      // IMAGE 1
-      bool keep1 = true;
-      if constexpr (CHANNELS == 4) {
-        T a1 = p1[3];
-        alpha1 = max_of(alpha1, a1);
-        keep1 = !is_zero(a1);
-      }
-      if (keep1) {
-#pragma unroll
-        for (int c = 0; c < sumCh; ++c)
-          sums1[c] += static_cast<F_T>(p1[c]);
-        ++count1;
-      }
-
-      // IMAGE 2
-      bool keep2 = true;
-      if constexpr (CHANNELS == 4) {
-        T a2 = p2[3];
-        alpha2 = max_of(alpha2, a2);
-        keep2 = !is_zero(a2);
-      }
-      if (keep2) {
-#pragma unroll
-        for (int c = 0; c < sumCh; ++c)
-          sums2[c] += static_cast<F_T>(p2[c]);
-        ++count2;
-      }
-    }
+  if (extent_contains(extent1, x, y)) {
+    const Pixel<T, CHANNELS> o1 =
+        downsample_pixel<T, F_T, CHANNELS>(input1 + b * inImageSize, inWidth, inHeight, x * 2, y * 2);
+    store_pixel<T, CHANNELS>(output1 + b * outImageSize + outIdx, o1);
+    if constexpr (CHANNELS == 4)
+      alpha1 = o1[3];
   }
-
-  int outIdx = (y * outWidth + x) * CHANNELS;
-
-  Pixel<T, CHANNELS> o1;
-  Pixel<T, CHANNELS> o2;
-  // write RGB averages (or zero if no contributors)
-#pragma unroll
-  for (int c = 0; c < sumCh; ++c) {
-    o1[c] = count1 > 0 ? static_cast<T>(sums1[c] / count1) : T(0);
-    o2[c] = count2 > 0 ? static_cast<T>(sums2[c] / count2) : T(0);
+  if (extent_contains(extent2, x, y)) {
+    const Pixel<T, CHANNELS> o2 =
+        downsample_pixel<T, F_T, CHANNELS>(input2 + b * inImageSize, inWidth, inHeight, x * 2, y * 2);
+    store_pixel<T, CHANNELS>(output2 + b * outImageSize + outIdx, o2);
+    if constexpr (CHANNELS == 4)
+      alpha2 = o2[3];
   }
-
-  // write alpha as max-pooled
-  if constexpr (CHANNELS == 4) {
-    o1[3] = alpha1;
-    o2[3] = alpha2;
-  }
-  store_pixel<T, CHANNELS>(out1 + outIdx, o1);
-  store_pixel<T, CHANNELS>(out2 + outIdx, o2);
 
 #ifdef PRINT_STRANGE_ALPHAS
   // stupid overload issues
@@ -166,6 +168,7 @@ __global__ void FusedBatchedDownsampleKernel(
 #endif
 }
 #else
+// Takes the extents for the signature's sake and averages everywhere, which is always right.
 template <typename T, typename F_T, int CHANNELS>
 __global__ void FusedBatchedDownsampleKernel(
     const T* __restrict__ input1,
@@ -176,7 +179,9 @@ __global__ void FusedBatchedDownsampleKernel(
     T* __restrict__ output2,
     int outWidth,
     int outHeight,
-    int batchSize) {
+    int batchSize,
+    ImageExtent,
+    ImageExtent) {
   int b = blockIdx.z;
   if (b >= batchSize)
     return;
@@ -1211,6 +1216,8 @@ cudaError_t cudaBatchedLaplacianBlend(
   // 1. Build Gaussian pyramids.
   for (int level = 0; level < numLevels - 1; level++) {
     dim3 gridRGB((widths[level + 1] + block.x - 1) / block.x, (heights[level + 1] + block.y - 1) / block.y, batchSize);
+    // These buffers are fresh from the allocator, so every pixel of a level has to be written.
+    const ImageExtent whole{0, 0, widths[level + 1], heights[level + 1]};
 #define LAUNCH_DOWNSAMPLE(C)                                              \
   FusedBatchedDownsampleKernel<T, F_T, C><<<gridRGB, block, 0, stream>>>( \
       d_gauss1[level],                                                    \
@@ -1221,7 +1228,9 @@ cudaError_t cudaBatchedLaplacianBlend(
       d_gauss2[level + 1],                                                \
       widths[level + 1],                                                  \
       heights[level + 1],                                                 \
-      batchSize)
+      batchSize,                                                          \
+      whole,                                                              \
+      whole)
     DISPATCH_CHANNELS(channels, LAUNCH_DOWNSAMPLE);
 #undef LAUNCH_DOWNSAMPLE
     {
@@ -1354,6 +1363,19 @@ cudaError_t cudaBatchedLaplacianBlendWithContext(
       context.heights[i] = (context.heights[i - 1] + 1) / 2;
       assert(context.widths[i] && context.heights[i]);
     }
+    // A compact workspace blends and reconstructs in place over image 1's levels, so those are
+    // rebuilt whole whatever the caller knows about the image. Image 2's only ever hold its
+    // Gaussian, in either workspace.
+    const ImageExtent whole{0, 0, context.imageWidth, context.imageHeight};
+    for (size_t i = 0; i < context.levelExtents.size(); i++) {
+      std::vector<ImageExtent>& extents = context.levelExtents[i];
+      extents.resize(context.numLevels);
+      const bool scratch = context.reuseInputs && i == 0;
+      extents[0] = scratch ? whole : clip_extent(context.imageExtents[i], context.imageWidth, context.imageHeight);
+      for (int level = 1; level < context.numLevels; level++) {
+        extents[level] = halve_extent(extents[level - 1]);
+      }
+    }
     for (int level = 0; level < context.numLevels; level++) {
       size_t sizeRGB = context.widths[level] * context.heights[level] * channels * context.batchSize * sizeof(T);
       size_t sizeMask = context.widths[level] * context.heights[level] * sizeof(T);
@@ -1373,6 +1395,12 @@ cudaError_t cudaBatchedLaplacianBlendWithContext(
         context.allocation_size += sizeRGB;
         CUDA_CHECK(cudaMallocAsync((void**)&context.d_gauss2[level], sizeRGB, stream));
         context.allocation_size += sizeRGB;
+        // The downsample only ever writes inside levelExtents, and this is the zero it leaves
+        // the rest holding. Once, here: nothing else writes a Gaussian level, apart from a
+        // compact workspace's blend over image 1's, which are built whole for that reason.
+        if (!context.reuseInputs)
+          CUDA_CHECK(cudaMemsetAsync(context.d_gauss1[level], 0, sizeRGB, stream));
+        CUDA_CHECK(cudaMemsetAsync(context.d_gauss2[level], 0, sizeRGB, stream));
       } else {
         context.d_maskPyr[0] = const_cast<T*>(d_mask);
         context.d_gauss1[0] = const_cast<T*>(d_image1);
@@ -1385,6 +1413,10 @@ cudaError_t cudaBatchedLaplacianBlendWithContext(
       }
     }
   }
+  // An extent that has grown since it was latched would be blended against levels that are still
+  // zero outside the old one.
+  if (!extents_within_latched(context.imageExtents, context.levelExtents, context.imageWidth, context.imageHeight))
+    return cudaErrorInvalidValue;
 
   dim3 block(32, 4, 1);
 
@@ -1450,7 +1482,9 @@ cudaError_t cudaBatchedLaplacianBlendWithContext(
       context.d_gauss2[level + 1],                                     \
       context.widths[level + 1],                                       \
       context.heights[level + 1],                                      \
-      context.batchSize)
+      context.batchSize,                                               \
+      context.levelExtents[0][level + 1],                              \
+      context.levelExtents[1][level + 1])
     DISPATCH_CHANNELS(channels, LAUNCH_DOWNSAMPLE);
 #undef LAUNCH_DOWNSAMPLE
     CUDA_CHECK(cudaGetLastError());
@@ -1527,9 +1561,10 @@ cudaError_t cudaBatchedLaplacianBlendWithContext(
       assert(!context.d_resonstruct[last]);
       context.d_resonstruct[last] = d_reconstruct;
     } else {
+      // One level, and the output is the caller's to free or to swap for another next call, so
+      // it is not recorded: d_resonstruct[0] stays null here as it does at every other depth.
       d_reconstruct = d_output;
       assert(last == 0);
-      context.d_resonstruct[last] = d_reconstruct;
     }
   } else {
     assert(last >= 0);

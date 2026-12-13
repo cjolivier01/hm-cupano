@@ -1,5 +1,6 @@
 // cudaBlendN.cu
 #include <cupano/gpu/gpu_runtime.h>
+#include <algorithm>
 #include <iostream>
 #include <vector>
 #include "cudaBlendN.h"
@@ -61,6 +62,23 @@ __global__ void FusedBatchedDownsampleMaskN(
 // -----------------------------------------------------------------------------
 // 2) Fused downsample kernel for N_IMAGES inputs (RGB or RGBA-like channels)
 // -----------------------------------------------------------------------------
+// Where each of the N_IMAGES outputs of one downsample can be non-zero. Passed by value: a table
+// in device memory would cost every thread a load per image to find out it has nothing to do.
+template <int N_IMAGES>
+struct LevelExtents {
+  ImageExtent of[N_IMAGES];
+};
+
+// Each output pixel is the average of a 2x2 block of its input. A pixel whose alpha is zero is
+// left out of the average, and the alpha channel is max-pooled.
+//
+// A pixel outside `extents.of[i]` is neither computed nor stored for image i: its block is all
+// zeros, which average to the zero the level buffer already holds there. See
+// CudaBatchLaplacianBlendContextN::imageExtents.
+//
+// The images are done one after the other rather than tap by tap. That is the same arithmetic in
+// the same order for each of them, and it keeps one image's accumulators live at a time instead
+// of all N_IMAGES sets: tap by tap this kernel took 64 registers at eight four-channel images.
 template <typename T, typename F_T, int N_IMAGES, int CHANNELS>
 __global__ void FusedBatchedDownsampleKernelN(
     const T* const* inputs,
@@ -69,7 +87,8 @@ __global__ void FusedBatchedDownsampleKernelN(
     T* const* outputs,
     int outW,
     int outH,
-    int batchSize) {
+    int batchSize,
+    LevelExtents<N_IMAGES> extents) {
   constexpr int sumCh = (CHANNELS > 3 ? 3 : CHANNELS);
   int b = blockIdx.z;
   if (b >= batchSize)
@@ -79,26 +98,32 @@ __global__ void FusedBatchedDownsampleKernelN(
   if (x >= outW || y >= outH)
     return;
 
-  // accumulators
-  F_T sums[N_IMAGES][3] = {};
-  int counts[N_IMAGES] = {};
-  T alphas[N_IMAGES] = {};
-
   int inX = x * 2, inY = y * 2;
-  for (int dy = 0; dy < 2; ++dy)
-    for (int dx = 0; dx < 2; ++dx) {
-      int ix = inX + dx, iy = inY + dy;
-      if (ix >= inW || iy >= inH)
-        continue;
-      int base = (iy * inW + ix) * CHANNELS;
+  int outBase = b * (outW * outH * CHANNELS) + (y * outW + x) * CHANNELS;
 #pragma unroll
-      for (int i = 0; i < N_IMAGES; ++i) {
-        const Pixel<T, CHANNELS> p = load_pixel<T, CHANNELS>(inputs[i] + b * (inW * inH * CHANNELS) + base);
+  for (int i = 0; i < N_IMAGES; ++i) {
+    if (!extent_contains(extents.of[i], x, y))
+      continue;
+    const T* in = inputs[i] + b * (inW * inH * CHANNELS);
+
+    // accumulators
+    F_T sums[3] = {};
+    int count = 0;
+    T alpha = {};
+
+#pragma unroll
+    for (int dy = 0; dy < 2; ++dy)
+#pragma unroll
+      for (int dx = 0; dx < 2; ++dx) {
+        int ix = inX + dx, iy = inY + dy;
+        if (ix >= inW || iy >= inH)
+          continue;
+        const Pixel<T, CHANNELS> p = load_pixel<T, CHANNELS>(in + (iy * inW + ix) * CHANNELS);
         bool keep = true;
         if constexpr (CHANNELS == 4) {
           T a = p[3];
-          if (static_cast<F_T>(a) > static_cast<F_T>(alphas[i])) {
-            alphas[i] = a;
+          if (static_cast<F_T>(a) > static_cast<F_T>(alpha)) {
+            alpha = a;
           }
           keep = (static_cast<F_T>(a) != F_T(0));
         }
@@ -106,26 +131,22 @@ __global__ void FusedBatchedDownsampleKernelN(
           continue;
 #pragma unroll
         for (int c = 0; c < sumCh; ++c)
-          sums[i][c] += static_cast<F_T>(p[c]);
-        ++counts[i];
+          sums[c] += static_cast<F_T>(p[c]);
+        ++count;
       }
-    }
 
-  int outBase = b * (outW * outH * CHANNELS) + (y * outW + x) * CHANNELS;
-#pragma unroll
-  for (int i = 0; i < N_IMAGES; ++i) {
     Pixel<T, CHANNELS> o;
-    if (counts[i] > 0) {
+    if (count > 0) {
 #pragma unroll
       for (int c = 0; c < sumCh; ++c)
-        o[c] = static_cast<T>(sums[i][c] / counts[i]);
+        o[c] = static_cast<T>(sums[c] / count);
     } else {
 #pragma unroll
       for (int c = 0; c < sumCh; ++c)
         o[c] = T(0);
     }
     if constexpr (CHANNELS == 4) {
-      o[3] = alphas[i];
+      o[3] = alpha;
     }
     store_pixel<T, CHANNELS>(outputs[i] + outBase, o);
   }
@@ -1081,8 +1102,12 @@ cudaError_t cudaBatchedLaplacianBlendN(
     CUDA_CHECK(cudaMemcpyAsync(d_in, h_in.data(), N_IMAGES * sizeof(T*), cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaMemcpyAsync(d_out, h_out.data(), N_IMAGES * sizeof(T*), cudaMemcpyHostToDevice, stream));
 
+    // These buffers are fresh from the allocator, so every pixel of a level has to be written.
+    LevelExtents<N_IMAGES> whole;
+    for (int i = 0; i < N_IMAGES; ++i)
+      whole.of[i] = ImageExtent{0, 0, outW, outH};
     FusedBatchedDownsampleKernelN<T, F_T, N_IMAGES, CHANNELS>
-        <<<gridImg, block, 0, stream>>>(d_in, inW, inH, d_out, outW, outH, batchSize);
+        <<<gridImg, block, 0, stream>>>(d_in, inW, inH, d_out, outW, outH, batchSize, whole);
     CUDA_CHECK(cudaGetLastError());
 
     cudaFreeAsync(d_in, stream);
@@ -1215,6 +1240,14 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
     return cudaErrorInvalidValue;
   if (context.numLevels < 1)
     return cudaErrorInvalidValue;
+  // An extent that has grown since it was latched would be blended against levels that are still
+  // zero outside the old one. Refused here, ahead of everything that records this call's
+  // pointers: bound first, the mask's would pass for the one the levels below were built from, and
+  // a later call that cached the mask pyramid would blend with the wrong levels. The first call
+  // latches the extents further down and has nothing to outgrow.
+  if (context.initialized &&
+      !extents_within_latched(context.imageExtents, context.levelExtents, context.imageWidth, context.imageHeight))
+    return cudaErrorInvalidValue;
 
   // This API historically accepts a new mask pointer on every call. Preserve that behavior by
   // rebuilding when the pointer changes even if caching is enabled. Same-pointer in-place updates
@@ -1223,7 +1256,6 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
 
   // Bind level-0 pointers (safe even when already initialized).
   context.d_maskPyr[0] = const_cast<T*>(d_mask);
-  context.d_reconstruct[0] = d_output;
   for (int i = 0; i < N_IMAGES; ++i) {
     context.d_gauss[i][0] = const_cast<T*>(d_imagePtrs[i]);
     if (context.reuseInputs)
@@ -1231,14 +1263,6 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
   }
   if (context.reuseInputs)
     context.d_blend[0] = context.d_gauss[0][0];
-
-  // Allocate pointer tables on the first processing stream, alongside the pyramids.
-  if (!context.d_ptrsA)
-    CUDA_CHECK(cudaMallocAsync(reinterpret_cast<void**>(&context.d_ptrsA), N_IMAGES * sizeof(T*), stream));
-  if (!context.d_ptrsB)
-    CUDA_CHECK(cudaMallocAsync(reinterpret_cast<void**>(&context.d_ptrsB), N_IMAGES * sizeof(T*), stream));
-  if (!context.d_ptrsC)
-    CUDA_CHECK(cudaMallocAsync(reinterpret_cast<void**>(&context.d_ptrsC), N_IMAGES * sizeof(T*), stream));
 
   // 2) Initialization: allocate buffers if needed
   if (!context.initialized) {
@@ -1286,6 +1310,12 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
         for (int i = 0; i < N_IMAGES; ++i) {
           CUDA_CHECK(cudaMallocAsync(reinterpret_cast<void**>(&context.d_gauss[i][lvl]), sizeImg, stream));
           context.allocation_size += sizeImg;
+          // The downsample only ever writes inside levelExtents, and this is the zero it leaves
+          // the rest holding. Once, here: nothing else writes a Gaussian level, apart from a
+          // compact workspace's blend over the first image's, which are built whole for that
+          // reason.
+          if (!context.reuseInputs || i > 0)
+            CUDA_CHECK(cudaMemsetAsync(context.d_gauss[i][lvl], 0, sizeImg, stream));
         }
         if (context.reuseInputs) {
           for (int i = 0; i < N_IMAGES; ++i)
@@ -1298,7 +1328,60 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
         }
       }
     }
+
+    // A compact workspace blends and reconstructs in place over the first image's levels, so
+    // those are rebuilt whole whatever the caller knows about the image. The other images' only
+    // ever hold their Gaussians, in either workspace.
+    const ImageExtent whole{0, 0, context.imageWidth, context.imageHeight};
+    for (int i = 0; i < N_IMAGES; ++i) {
+      std::vector<ImageExtent>& extents = context.levelExtents[i];
+      extents.resize(context.numLevels);
+      const bool scratch = context.reuseInputs && i == 0;
+      extents[0] = scratch ? whole : clip_extent(context.imageExtents[i], context.imageWidth, context.imageHeight);
+      for (int lvl = 1; lvl < context.numLevels; ++lvl)
+        extents[lvl] = halve_extent(extents[lvl - 1]);
+    }
   }
+
+  // The table of every level's image pointers; see d_levelPtrs. Level 0 is the caller's images,
+  // which this API lets it change from one call to the next, so that row is uploaded again when
+  // they do. A stitcher passes the same ones every frame and uploads nothing after the first.
+  {
+    const size_t rowBytes = N_IMAGES * sizeof(T*);
+    size_t uploadBytes = 0;
+    if (!context.initialized) {
+      context.h_levelPtrs.resize(static_cast<size_t>(context.numLevels) * N_IMAGES);
+      for (int lvl = 0; lvl < context.numLevels; ++lvl) {
+        for (int i = 0; i < N_IMAGES; ++i)
+          context.h_levelPtrs[lvl * N_IMAGES + i] = context.d_gauss[i][lvl];
+      }
+      uploadBytes = context.numLevels * rowBytes;
+      if (!context.d_levelPtrs)
+        CUDA_CHECK(cudaMallocAsync(reinterpret_cast<void**>(&context.d_levelPtrs), uploadBytes, stream));
+    } else {
+      for (int i = 0; i < N_IMAGES; ++i) {
+        if (context.h_levelPtrs[i] != context.d_gauss[i][0]) {
+          context.h_levelPtrs[i] = context.d_gauss[i][0];
+          uploadBytes = rowBytes;
+        }
+      }
+    }
+    if (uploadBytes) {
+      const cudaError_t uploaded =
+          cudaMemcpyAsync(context.d_levelPtrs, context.h_levelPtrs.data(), uploadBytes, cudaMemcpyHostToDevice, stream);
+      if (uploaded != cudaSuccess) {
+        // The host copy is the only record of what the device table holds, and its level-0 row
+        // now names pointers that never got there. Forgetting them makes the next call upload
+        // the row again whatever it is passed. The mask is in the same position: its pointer is
+        // bound and its levels are not built yet, so it is forgotten too and the next call
+        // builds them.
+        std::fill_n(context.h_levelPtrs.begin(), N_IMAGES, nullptr);
+        context.d_maskPyr[0] = nullptr;
+        return uploaded;
+      }
+    }
+  }
+  const auto levelPtrs = [&context](int lvl) { return context.d_levelPtrs + lvl * N_IMAGES; };
 
   const int batchSize = context.batchSize;
   dim3 block(32, 4);
@@ -1322,18 +1405,12 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
     int outW = context.widths[lvl + 1], outH = context.heights[lvl + 1];
     dim3 gridImg((outW + block.x - 1) / block.x, (outH + block.y - 1) / block.y, batchSize);
 
-    for (int i = 0; i < N_IMAGES; ++i) {
-      context.h_ptrsA[i] = context.d_gauss[i][lvl];
-      context.h_ptrsC[i] = context.d_gauss[i][lvl + 1];
-    }
-    CUDA_CHECK(cudaMemcpyAsync(
-        context.d_ptrsA, context.h_ptrsA.data(), N_IMAGES * sizeof(T*), cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(
-        context.d_ptrsC, context.h_ptrsC.data(), N_IMAGES * sizeof(T*), cudaMemcpyHostToDevice, stream));
-
     // call downsample
+    LevelExtents<N_IMAGES> extents;
+    for (int i = 0; i < N_IMAGES; ++i)
+      extents.of[i] = context.levelExtents[i][lvl + 1];
     FusedBatchedDownsampleKernelN<T, F_T, N_IMAGES, CHANNELS>
-        <<<gridImg, block, 0, stream>>>(context.d_ptrsA, inW, inH, context.d_ptrsC, outW, outH, batchSize);
+        <<<gridImg, block, 0, stream>>>(levelPtrs(lvl), inW, inH, levelPtrs(lvl + 1), outW, outH, batchSize, extents);
     CUDA_CHECK(cudaGetLastError());
   }
 
@@ -1358,17 +1435,8 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
     int wL = context.widths[lvl + 1], hL = context.heights[lvl + 1];
     dim3 gridLap((wH + block.x - 1) / block.x, (hH + block.y - 1) / block.y, batchSize);
 
-    for (int i = 0; i < N_IMAGES; ++i) {
-      context.h_ptrsA[i] = context.d_gauss[i][lvl];
-      context.h_ptrsB[i] = context.d_gauss[i][lvl + 1];
-    }
-    CUDA_CHECK(cudaMemcpyAsync(
-        context.d_ptrsA, context.h_ptrsA.data(), N_IMAGES * sizeof(T*), cudaMemcpyHostToDevice, stream));
-    CUDA_CHECK(cudaMemcpyAsync(
-        context.d_ptrsB, context.h_ptrsB.data(), N_IMAGES * sizeof(T*), cudaMemcpyHostToDevice, stream));
-
     FusedBatchedLaplacianBlendKernelN<T, F_T, N_IMAGES, CHANNELS><<<gridLap, block, 0, stream>>>(
-        context.d_ptrsA, wH, hH, context.d_ptrsB, wL, hL, context.d_maskPyr[lvl], context.d_blend[lvl], batchSize);
+        levelPtrs(lvl), wH, hH, levelPtrs(lvl + 1), wL, hL, context.d_maskPyr[lvl], context.d_blend[lvl], batchSize);
     CUDA_CHECK(cudaGetLastError());
   }
 
@@ -1380,14 +1448,8 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
     int w = context.widths[last], h = context.heights[last];
     dim3 gridBlend((w + block.x - 1) / block.x, (h + block.y - 1) / block.y, batchSize);
 
-    for (int i = 0; i < N_IMAGES; ++i) {
-      context.h_ptrsA[i] = context.d_gauss[i][last];
-    }
-    CUDA_CHECK(cudaMemcpyAsync(
-        context.d_ptrsA, context.h_ptrsA.data(), N_IMAGES * sizeof(T*), cudaMemcpyHostToDevice, stream));
-
     BatchedBlendKernelN<T, F_T, N_IMAGES, CHANNELS><<<gridBlend, block, 0, stream>>>(
-        context.d_ptrsA, context.d_maskPyr[last], context.d_blend[last], w, h, batchSize);
+        levelPtrs(last), context.d_maskPyr[last], context.d_blend[last], w, h, batchSize);
     CUDA_CHECK(cudaGetLastError());
   }
 
@@ -1418,17 +1480,8 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
       BatchedReconstructKernel1<T, F_T, CHANNELS>
           <<<gridRecon, block, 0, stream>>>(low, wL, hL, context.d_blend[lvl], wH, hH, out, batchSize);
     } else {
-      for (int i = 0; i < N_IMAGES; ++i) {
-        context.h_ptrsA[i] = context.d_gauss[i][lvl];
-        context.h_ptrsB[i] = context.d_gauss[i][lvl + 1];
-      }
-      CUDA_CHECK(cudaMemcpyAsync(
-          context.d_ptrsA, context.h_ptrsA.data(), N_IMAGES * sizeof(T*), cudaMemcpyHostToDevice, stream));
-      CUDA_CHECK(cudaMemcpyAsync(
-          context.d_ptrsB, context.h_ptrsB.data(), N_IMAGES * sizeof(T*), cudaMemcpyHostToDevice, stream));
-
       FusedBatchedLaplacianBlendReconstructKernelN<T, F_T, N_IMAGES, CHANNELS><<<gridRecon, block, 0, stream>>>(
-          context.d_ptrsA, wH, hH, context.d_ptrsB, wL, hL, context.d_maskPyr[lvl], low, out, batchSize);
+          levelPtrs(lvl), wH, hH, levelPtrs(lvl + 1), wL, hL, context.d_maskPyr[lvl], low, out, batchSize);
     }
     CUDA_CHECK(cudaGetLastError());
 

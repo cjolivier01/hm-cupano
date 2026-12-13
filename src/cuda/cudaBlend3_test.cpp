@@ -1171,10 +1171,13 @@ TEST(CudaBlend3SmallTest, OptimizedBlenderBindsLevelZeroOnEveryCall) {
     CUDA_CHECK(
         (cudaBatchedLaplacianBlendOptimized3<float, float>(d_b, d_b, d_b, d_mask, d_out, shared, channels, stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
+    // Level 0 is reconstructed into the output each call is passed. Neither blender keeps a
+    // pointer to it, here or in the one-level context below.
+    EXPECT_EQ(shared.d_reconstruct[0], nullptr);
   }
   EXPECT_EQ(download(d_out), download(d_ref)) << "optimized blend on a shared context ignored its own images";
 
-  // One level: the reconstruct loop does not run, so the memcpy to d_reconstruct[0] is the only
+  // One level: the reconstruct loop does not run, so the copy of the one blended level is the only
   // write to the output. A second call on the same context has to land on the second output.
   CUDA_CHECK(cudaMemset(d_out, 0, values * sizeof(float)));
   {
@@ -1184,6 +1187,7 @@ TEST(CudaBlend3SmallTest, OptimizedBlenderBindsLevelZeroOnEveryCall) {
     CUDA_CHECK(
         (cudaBatchedLaplacianBlendOptimized3<float, float>(d_b, d_b, d_b, d_mask, d_out, shared, channels, stream)));
     CUDA_CHECK(cudaStreamSynchronize(stream));
+    EXPECT_EQ(shared.d_reconstruct[0], nullptr);
   }
   const std::vector<float> single_level = download(d_out);
   EXPECT_NE(single_level, std::vector<float>(values, 0.0f)) << "second single-level call never wrote its output";

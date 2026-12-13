@@ -533,6 +533,25 @@ class CudaMat {
   int batch_size_{0}; ///< Number of images in the batch.
   bool owns_{true};
 };
+
+/**
+ * @brief Whether a kernel that addresses `workspace` as one flat array of pixels can address
+ *        `canvas` the same way: the same pixel type, the same width, height and batch size, and
+ *        no padding between the canvas's rows.
+ *
+ * A soft blend writes its result that way. A canvas that passes can be handed to it directly,
+ * which saves copying the result over from the workspace.
+ */
+template <typename T_canvas, typename T_workspace>
+bool is_flat_like(const CudaMat<T_canvas>& canvas, const CudaMat<T_workspace>& workspace) {
+  if constexpr (std::is_same_v<T_canvas, T_workspace>) {
+    return canvas.width() == workspace.width() && canvas.height() == workspace.height() &&
+        canvas.batch_size() == workspace.batch_size() &&
+        canvas.pitch() == static_cast<int>(sizeof(T_canvas)) * canvas.width();
+  } else {
+    return false;
+  }
+}
 } // namespace hm
 
 // Include inline implementations for template methods.

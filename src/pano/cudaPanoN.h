@@ -39,12 +39,14 @@ struct StitchingContextN {
 
   // Per-frame clearing of the remap scratch is only needed for buffers something else writes.
   // The remap covers each camera's projected footprint, which the control maps fix for the life
-  // of the stitcher, so pixels outside it keep whatever the first clear left there. A standard
-  // workspace blends into cudaBlendOut, which is not one of these buffers, so none of them is
-  // cleared after the first frame. A compact workspace aliases cudaBlendOut onto cudaFull[0] and
-  // goes on clearing all of them every frame, which is more than it has to: its blend runs in
-  // place over the first buffer and only reads the others.
+  // of the stitcher, so pixels outside it keep whatever the first clear left there.
   bool scratch_needs_clear{true};
+  // cudaFull[0] is the one buffer something else can write, end to end, and only in a compact
+  // workspace: the blend, when its result goes to cudaBlendOut - which is cudaFull[0] there -
+  // rather than straight to the canvas, and the Laplacian blend in any case, which runs in place
+  // over image 0's pyramid. Set by a frame that did either, and then the next frame has to clear
+  // it. The other buffers are only read.
+  bool blend_wrote_scratch{false};
   // Cached raw pointers to cudaFull buffers for blending (length N).
   std::vector<const BaseScalar_t<T_compute>*> cudaFull_raw;
   // Soft seam output; compact mode borrows the first remapped input after its last use.
@@ -164,7 +166,10 @@ class CudaStitchPanoN {
       cudaStream_t stream);
 
   // Dispatch to cudaBlendN for channels=3 or 4, N in [2..8].
-  CudaStatus blend_soft_dispatch(cudaStream_t stream);
+  // `blend_origin` is where the blend buffers sit on the canvas: the blend ROI's corner when the
+  // blend is minimized, the canvas's own otherwise. `out` is where the result goes: cudaBlendOut,
+  // or a canvas laid out the same way.
+  CudaStatus blend_soft_dispatch(cudaStream_t stream, const cv::Point& blend_origin, BaseScalar_t<T_compute>* out);
 
  private:
   std::unique_ptr<StitchingContextN<T_pipeline, T_compute>> stitch_context_;

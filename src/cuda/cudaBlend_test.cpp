@@ -336,6 +336,503 @@ TEST(CudaBlendSmallTest, NCompactWorkspaceIsBitExactHalf) {
   check_multi_compact_workspace<__half, 5, false>();
 }
 
+// -----------------------------------------------------------------------------
+// imageExtents: a stitcher's images are zero outside each camera's footprint, and a context told
+// so builds its Gaussian pyramids only inside the footprints.
+namespace {
+enum class Family { Two, Three, Many };
+
+template <typename T, int N, Family family>
+struct ExtentBlend {
+  using Context = std::conditional_t<
+      family == Family::Two,
+      CudaBatchLaplacianBlendContext<T>,
+      std::conditional_t<
+          family == Family::Three,
+          CudaBatchLaplacianBlendContext3<T>,
+          CudaBatchLaplacianBlendContextN<T, N>>>;
+  // Two images share one weight; three or more have one each.
+  static constexpr int mask_channels = family == Family::Two ? 1 : N;
+
+  static cudaError_t run(
+      const std::vector<const T*>& images,
+      const T* mask,
+      T* output,
+      Context& context,
+      int channels,
+      cudaStream_t stream,
+      bool cache_mask = false) {
+    if constexpr (family == Family::Two) {
+      return cudaBatchedLaplacianBlendWithContext<T, float>(
+          images[0], images[1], mask, output, context, channels, stream, cache_mask);
+    } else if constexpr (family == Family::Three) {
+      return cudaBatchedLaplacianBlendWithContext3<T, float>(
+          images[0], images[1], images[2], mask, output, context, channels, stream, cache_mask);
+    } else {
+      if (channels == 3)
+        return cudaBatchedLaplacianBlendWithContextN<T, float, N, 3>(images, mask, output, context, stream, cache_mask);
+      return cudaBatchedLaplacianBlendWithContextN<T, float, N, 4>(images, mask, output, context, stream, cache_mask);
+    }
+  }
+
+  // The Gaussian level `level` the context built for image `image`.
+  static const T* gaussian(const Context& context, int image, int level) {
+    if constexpr (family == Family::Two) {
+      return image == 0 ? context.d_gauss1[level] : context.d_gauss2[level];
+    } else if constexpr (family == Family::Three) {
+      return image == 0 ? context.d_gauss1[level] : (image == 1 ? context.d_gauss2[level] : context.d_gauss3[level]);
+    } else {
+      return context.d_gauss[image][level];
+    }
+  }
+};
+
+// Odd and even edges, one that reaches two borders, a single pixel, one that overhangs the image
+// on every side and one that misses it altogether.
+constexpr int kExtentW = 67, kExtentH = 37;
+const std::array<ImageExtent, 6> kExtentShapes = {
+    {{5, 3, 40, 30}, {22, 0, 67, 37}, {0, 7, 33, 22}, {31, 11, 32, 12}, {-4, -2, 80, 50}, {70, 40, 90, 60}}};
+
+// The blend of images that are zero outside their extents must not depend on whether the context
+// was told about the extents. A compact workspace writes over its first image, so there each
+// blend gets its own upload.
+template <typename T, int N, Family family>
+void check_image_extents_change_nothing(bool compact) {
+  using Blend = ExtentBlend<T, N, family>;
+  constexpr int w = kExtentW, h = kExtentH, batch = 2;
+  for (int channels : {3, 4}) {
+    for (int levels : {1, 2, 6}) {
+      const size_t pixels = static_cast<size_t>(w) * h;
+      const size_t values = pixels * batch * channels, bytes = values * sizeof(T);
+      std::array<std::vector<T>, N> host;
+      std::array<T*, N> device{};
+      std::vector<const T*> pointers(N);
+      std::vector<T> mask(pixels * Blend::mask_channels), reference(values), restricted(values);
+      T *d_mask = nullptr, *d_reference = nullptr, *d_restricted = nullptr;
+      cudaStream_t stream;
+      CUDA_CHECK(cudaStreamCreate(&stream));
+      for (int i = 0; i < N; ++i) {
+        host[i].resize(values);
+        CUDA_CHECK(cudaMalloc(&device[i], bytes));
+        pointers[i] = device[i];
+      }
+      CUDA_CHECK(cudaMalloc(&d_mask, mask.size() * sizeof(T)));
+      CUDA_CHECK(cudaMalloc(&d_reference, bytes));
+      CUDA_CHECK(cudaMalloc(&d_restricted, bytes));
+      // Every image gets every shape at every depth and channel count. One level has no pyramid
+      // for an extent to bound, so one arrangement does there.
+      const int rotations = levels == 1 ? 1 : static_cast<int>(kExtentShapes.size());
+      for (int rotation = 0; rotation < rotations; ++rotation) {
+        typename Blend::Context whole(w, h, levels, batch, compact), tight(w, h, levels, batch, compact);
+        std::array<ImageExtent, N> extents;
+        for (int i = 0; i < N; ++i) {
+          extents[i] = kExtentShapes[(i + rotation) % kExtentShapes.size()];
+          tight.imageExtents[i] = extents[i];
+        }
+        const auto upload = [&]() {
+          for (int camera = 0; camera < N; ++camera)
+            CUDA_CHECK(cudaMemcpyAsync(device[camera], host[camera].data(), bytes, cudaMemcpyHostToDevice, stream));
+        };
+        for (int frame = 0; frame < 3; ++frame) {
+          for (int camera = 0; camera < N; ++camera) {
+            std::fill(host[camera].begin(), host[camera].end(), static_cast<T>(0.0f));
+            for (int b = 0; b < batch; ++b) {
+              for (int y = 0; y < h; ++y) {
+                for (int x = 0; x < w; ++x) {
+                  if (!extent_contains(extents[camera], x, y))
+                    continue;
+                  const size_t pixel = (b * pixels + static_cast<size_t>(y) * w + x);
+                  for (int c = 0; c < channels; ++c) {
+                    const size_t i = pixel * channels + c;
+                    // Never zero inside the extent, so a level cut short would show.
+                    host[camera][i] = static_cast<T>(float((i * 17 + camera * 131 + frame * 41) % 1023 + 1) / 4.0f);
+                    if (c == 3)
+                      host[camera][i] = static_cast<T>(float((pixel + camera + frame) % 5 ? 255 : 0));
+                  }
+                }
+              }
+            }
+          }
+          for (size_t i = 0; i < mask.size(); ++i)
+            mask[i] = static_cast<T>(float((i + frame * 11) % 101) / 100.0f);
+          CUDA_CHECK(cudaMemcpyAsync(d_mask, mask.data(), mask.size() * sizeof(T), cudaMemcpyHostToDevice, stream));
+          upload();
+          ASSERT_EQ(Blend::run(pointers, d_mask, d_reference, whole, channels, stream), cudaSuccess);
+          upload();
+          ASSERT_EQ(Blend::run(pointers, d_mask, d_restricted, tight, channels, stream), cudaSuccess);
+          CUDA_CHECK(cudaMemcpyAsync(reference.data(), d_reference, bytes, cudaMemcpyDeviceToHost, stream));
+          CUDA_CHECK(cudaMemcpyAsync(restricted.data(), d_restricted, bytes, cudaMemcpyDeviceToHost, stream));
+          CUDA_CHECK(cudaStreamSynchronize(stream));
+          ASSERT_EQ(std::memcmp(reference.data(), restricted.data(), bytes), 0)
+              << "channels=" << channels << " levels=" << levels << " rotation=" << rotation << " frame=" << frame
+              << " compact=" << compact;
+          // A compact workspace writes over its first image and no other; the stitchers skip the
+          // per-frame clear of the rest on the strength of that.
+          for (int camera = 1; camera < N; ++camera) {
+            std::vector<T> after(values);
+            CUDA_CHECK(cudaMemcpy(after.data(), device[camera], bytes, cudaMemcpyDeviceToHost));
+            ASSERT_EQ(std::memcmp(after.data(), host[camera].data(), bytes), 0)
+                << "image " << camera << " was written: channels=" << channels << " levels=" << levels
+                << " rotation=" << rotation << " compact=" << compact;
+          }
+        }
+      }
+      for (T* p : device)
+        CUDA_CHECK(cudaFree(p));
+      CUDA_CHECK(cudaFree(d_mask));
+      CUDA_CHECK(cudaFree(d_reference));
+      CUDA_CHECK(cudaFree(d_restricted));
+      CUDA_CHECK(cudaStreamDestroy(stream));
+    }
+  }
+}
+
+#if GPU_BACKEND_CUDA || GPU_BACKEND_HIP
+// What the extents buy: a level is written inside its halved extent and nowhere else. The images
+// here are non-zero everywhere, which breaks the promise the extents make, so that a pixel the
+// downsample computed can be told from one it left alone.
+template <typename T, int N, Family family>
+void check_image_extents_bound_the_pyramid(bool compact) {
+  using Blend = ExtentBlend<T, N, family>;
+  constexpr int w = kExtentW, h = kExtentH, batch = 2, channels = 4, levels = 4;
+  const size_t pixels = static_cast<size_t>(w) * h;
+  const size_t values = pixels * batch * channels, bytes = values * sizeof(T);
+  std::vector<T> image(values), mask(pixels * Blend::mask_channels, static_cast<T>(0.5f));
+  for (size_t i = 0; i < values; ++i)
+    image[i] = static_cast<T>(i % channels == 3 ? 255.0f : float(i % 251 + 1));
+  std::array<T*, N> device{};
+  std::vector<const T*> pointers(N);
+  T *d_mask = nullptr, *d_output = nullptr;
+  cudaStream_t stream;
+  CUDA_CHECK(cudaStreamCreate(&stream));
+  for (int i = 0; i < N; ++i) {
+    CUDA_CHECK(cudaMalloc(&device[i], bytes));
+    CUDA_CHECK(cudaMemcpyAsync(device[i], image.data(), bytes, cudaMemcpyHostToDevice, stream));
+    pointers[i] = device[i];
+  }
+  CUDA_CHECK(cudaMalloc(&d_mask, mask.size() * sizeof(T)));
+  CUDA_CHECK(cudaMalloc(&d_output, bytes));
+  CUDA_CHECK(cudaMemcpyAsync(d_mask, mask.data(), mask.size() * sizeof(T), cudaMemcpyHostToDevice, stream));
+  {
+    typename Blend::Context context(w, h, levels, batch, compact);
+    for (int i = 0; i < N; ++i)
+      context.imageExtents[i] = kExtentShapes[i % kExtentShapes.size()];
+    ASSERT_EQ(Blend::run(pointers, d_mask, d_output, context, channels, stream), cudaSuccess);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    for (int i = 0; i < N; ++i) {
+      // A compact workspace blends in place over its first image's levels, so it cannot leave
+      // any of one out - and by now holds the blend there, not the Gaussian.
+      const bool scratch = compact && i == 0;
+      ImageExtent extent =
+          scratch ? ImageExtent{0, 0, w, h} : clip_extent(kExtentShapes[i % kExtentShapes.size()], w, h);
+      for (int level = 1; level < levels; ++level) {
+        extent = halve_extent(extent);
+        ASSERT_EQ(context.levelExtents[i][level].x0, extent.x0);
+        ASSERT_EQ(context.levelExtents[i][level].y0, extent.y0);
+        ASSERT_EQ(context.levelExtents[i][level].x1, extent.x1);
+        ASSERT_EQ(context.levelExtents[i][level].y1, extent.y1);
+        if (scratch)
+          continue;
+        const int lw = context.widths[level], lh = context.heights[level];
+        std::vector<T> built(static_cast<size_t>(lw) * lh * batch * channels);
+        CUDA_CHECK(cudaMemcpy(
+            built.data(), Blend::gaussian(context, i, level), built.size() * sizeof(T), cudaMemcpyDeviceToHost));
+        const T zero[channels] = {};
+        for (int b = 0; b < batch; ++b) {
+          for (int y = 0; y < lh; ++y) {
+            for (int x = 0; x < lw; ++x) {
+              const T* pixel = built.data() + ((static_cast<size_t>(b) * lh + y) * lw + x) * channels;
+              const bool untouched = std::memcmp(pixel, zero, sizeof(zero)) == 0;
+              ASSERT_EQ(untouched, !extent_contains(extent, x, y))
+                  << "image=" << i << " level=" << level << " batch=" << b << " x=" << x << " y=" << y;
+            }
+          }
+        }
+      }
+    }
+  }
+  for (T* p : device)
+    CUDA_CHECK(cudaFree(p));
+  CUDA_CHECK(cudaFree(d_mask));
+  CUDA_CHECK(cudaFree(d_output));
+  CUDA_CHECK(cudaStreamDestroy(stream));
+}
+
+// Once latched, an extent may shrink - the levels are then built wider than they need be - but
+// not grow: the levels are zero outside the old one, and the blend refuses rather than read them.
+// A refused call leaves the context as it found it, so the next blend comes out as it would from
+// a context that was never refused anything. A smaller extent is not latched in its turn: the
+// levels go on being built over the first one, so a frame that honours the smaller extent blends
+// as it would from a new context too, whatever the frame before it left in the levels.
+template <typename T, int N, Family family>
+void check_extents_cannot_grow(bool compact) {
+  using Blend = ExtentBlend<T, N, family>;
+  constexpr int w = kExtentW, h = kExtentH, batch = 1, channels = 4, levels = 3;
+  const size_t pixels = static_cast<size_t>(w) * h;
+  const size_t bytes = pixels * batch * channels * sizeof(T);
+  // Two masks that differ at every level. Every image is zero to begin with, which honours any
+  // extent at all.
+  std::vector<T> mask(pixels * Blend::mask_channels), other_mask(mask.size());
+  for (size_t i = 0; i < mask.size(); ++i) {
+    mask[i] = static_cast<T>(float(i * 7 % 101) / 100.0f);
+    other_mask[i] = static_cast<T>(float((i * 13 + 50) % 101) / 100.0f);
+  }
+  std::array<T*, N> device{};
+  std::vector<const T*> pointers(N);
+  T *d_mask = nullptr, *d_other_mask = nullptr, *d_output = nullptr, *d_expected = nullptr;
+  cudaStream_t stream;
+  CUDA_CHECK(cudaStreamCreate(&stream));
+  for (int i = 0; i < N; ++i) {
+    CUDA_CHECK(cudaMalloc(&device[i], bytes));
+    CUDA_CHECK(cudaMemset(device[i], 0, bytes));
+    pointers[i] = device[i];
+  }
+  CUDA_CHECK(cudaMalloc(&d_mask, mask.size() * sizeof(T)));
+  CUDA_CHECK(cudaMemcpy(d_mask, mask.data(), mask.size() * sizeof(T), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMalloc(&d_other_mask, mask.size() * sizeof(T)));
+  CUDA_CHECK(cudaMemcpy(d_other_mask, other_mask.data(), mask.size() * sizeof(T), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMalloc(&d_output, bytes));
+  CUDA_CHECK(cudaMalloc(&d_expected, bytes));
+  {
+    typename Blend::Context context(w, h, levels, batch, compact);
+    const ImageExtent latched{8, 6, 40, 30};
+    for (int i = 0; i < N; ++i)
+      context.imageExtents[i] = latched;
+    const auto blend = [&]() { return Blend::run(pointers, d_mask, d_output, context, channels, stream); };
+    ASSERT_EQ(blend(), cudaSuccess);
+    for (int i = 0; i < N; ++i) {
+      SCOPED_TRACE(testing::Message() << "image " << i << " compact=" << compact);
+      // One edge in, another edge in, and off the image altogether.
+      for (const ImageExtent& smaller : {ImageExtent{9, 6, 40, 30}, ImageExtent{8, 6, 40, 29}, kExtentShapes[5]}) {
+        context.imageExtents[i] = smaller;
+        EXPECT_EQ(blend(), cudaSuccess);
+      }
+      // A compact workspace builds its first image whole, so that one has nothing to outgrow.
+      const cudaError_t grown = compact && i == 0 ? cudaSuccess : cudaErrorInvalidValue;
+      // Each edge out by one, then the whole image.
+      for (const ImageExtent& larger :
+           {ImageExtent{7, 6, 40, 30},
+            ImageExtent{8, 5, 40, 30},
+            ImageExtent{8, 6, 41, 30},
+            ImageExtent{8, 6, 40, 31},
+            ImageExtent{0, 0, w, h}}) {
+        context.imageExtents[i] = larger;
+        EXPECT_EQ(blend(), grown);
+      }
+      context.imageExtents[i] = latched;
+    }
+    EXPECT_EQ(blend(), cudaSuccess);
+
+    // Only cudaBatchedLaplacianBlendWithContextN() takes a new mask pointer after its first call,
+    // and builds the mask levels again when it sees one it is asked to cache. Here the pointer
+    // first arrives with a call that is refused, and the levels are still the old mask's.
+    const T* d_final_mask = d_mask;
+    const bool cache_mask = family == Family::Many;
+    if (family == Family::Many) {
+      d_final_mask = d_other_mask;
+      context.imageExtents[N - 1] = ImageExtent{0, 0, w, h};
+      EXPECT_EQ(
+          Blend::run(pointers, d_final_mask, d_output, context, channels, stream, cache_mask), cudaErrorInvalidValue);
+      context.imageExtents[N - 1] = latched;
+    }
+    // Images with something in every pixel of the latched extent and nothing outside it, and the
+    // same images with nothing outside a smaller extent either.
+    const ImageExtent smaller{16, 12, 32, 24};
+    std::array<std::vector<T>, N> host, cropped;
+    for (int i = 0; i < N; ++i) {
+      host[i].assign(pixels * channels, static_cast<T>(0.0f));
+      cropped[i] = host[i];
+      for (int y = latched.y0; y < latched.y1; ++y) {
+        for (int x = latched.x0; x < latched.x1; ++x) {
+          const size_t pixel = static_cast<size_t>(y) * w + x;
+          for (int c = 0; c < channels; ++c) {
+            const size_t at = pixel * channels + c;
+            host[i][at] = static_cast<T>(c == 3 ? 255.0f : float((pixel * 7 + i * 131 + c * 29) % 251 + 1));
+            if (extent_contains(smaller, x, y))
+              cropped[i][at] = host[i][at];
+          }
+        }
+      }
+    }
+    // A compact workspace writes over its first image, so each blend gets its own upload. `shrunk`
+    // is the image that gets its cropped frame, if any.
+    const auto upload = [&](int shrunk) {
+      for (int i = 0; i < N; ++i) {
+        const std::vector<T>& image = i == shrunk ? cropped[i] : host[i];
+        CUDA_CHECK(cudaMemcpyAsync(device[i], image.data(), bytes, cudaMemcpyHostToDevice, stream));
+      }
+    };
+    // One frame through the context all of the above happened to and through one that has seen
+    // none of it and knows the latched extents only.
+    const auto expect_blends_like_a_new_context = [&](int shrunk) {
+      typename Blend::Context fresh(w, h, levels, batch, compact);
+      for (int i = 0; i < N; ++i)
+        fresh.imageExtents[i] = latched;
+      upload(shrunk);
+      ASSERT_EQ(Blend::run(pointers, d_final_mask, d_output, context, channels, stream, cache_mask), cudaSuccess);
+      upload(shrunk);
+      ASSERT_EQ(Blend::run(pointers, d_final_mask, d_expected, fresh, channels, stream, cache_mask), cudaSuccess);
+      std::vector<T> blended(pixels * channels), expected(pixels * channels);
+      CUDA_CHECK(cudaMemcpyAsync(blended.data(), d_output, bytes, cudaMemcpyDeviceToHost, stream));
+      CUDA_CHECK(cudaMemcpyAsync(expected.data(), d_expected, bytes, cudaMemcpyDeviceToHost, stream));
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      EXPECT_EQ(std::memcmp(blended.data(), expected.data(), bytes), 0);
+    };
+    {
+      SCOPED_TRACE(testing::Message() << N << " images, compact=" << compact << ", after the refused blends");
+      expect_blends_like_a_new_context(-1);
+    }
+    // Each image in turn is told it has shrunk and handed a frame that is zero outside the
+    // smaller extent, straight after a frame that filled the latched one. Levels built inside the
+    // smaller extent only would keep the earlier frame around them.
+    for (int i = 0; i < N; ++i) {
+      SCOPED_TRACE(testing::Message() << N << " images, compact=" << compact << ", image " << i << " shrunk");
+      context.imageExtents[i] = smaller;
+      expect_blends_like_a_new_context(i);
+      context.imageExtents[i] = latched;
+    }
+    {
+      SCOPED_TRACE(testing::Message() << N << " images, compact=" << compact << ", back at the latched extent");
+      expect_blends_like_a_new_context(-1);
+    }
+  }
+  for (T* p : device)
+    CUDA_CHECK(cudaFree(p));
+  CUDA_CHECK(cudaFree(d_mask));
+  CUDA_CHECK(cudaFree(d_other_mask));
+  CUDA_CHECK(cudaFree(d_output));
+  CUDA_CHECK(cudaFree(d_expected));
+  CUDA_CHECK(cudaStreamDestroy(stream));
+}
+#endif
+} // namespace
+
+TEST(CudaBlendExtentTest, TwoImagesBlendTheSameFloat) {
+  check_image_extents_change_nothing<float, 2, Family::Two>(false);
+}
+TEST(CudaBlendExtentTest, TwoImagesBlendTheSameHalf) {
+  check_image_extents_change_nothing<__half, 2, Family::Two>(false);
+}
+TEST(CudaBlendExtentTest, ThreeImagesBlendTheSameFloat) {
+  check_image_extents_change_nothing<float, 3, Family::Three>(false);
+}
+TEST(CudaBlendExtentTest, ThreeImagesBlendTheSameHalf) {
+  check_image_extents_change_nothing<__half, 3, Family::Three>(false);
+}
+TEST(CudaBlendExtentTest, NImagesBlendTheSameFloat) {
+  check_image_extents_change_nothing<float, 2, Family::Many>(false);
+  check_image_extents_change_nothing<float, 7, Family::Many>(false);
+}
+TEST(CudaBlendExtentTest, NImagesBlendTheSameHalf) {
+  check_image_extents_change_nothing<__half, 2, Family::Many>(false);
+  check_image_extents_change_nothing<__half, 7, Family::Many>(false);
+}
+TEST(CudaBlendExtentTest, CompactWorkspacesBlendTheSame) {
+  check_image_extents_change_nothing<float, 2, Family::Two>(true);
+  check_image_extents_change_nothing<__half, 2, Family::Two>(true);
+  check_image_extents_change_nothing<float, 3, Family::Three>(true);
+  check_image_extents_change_nothing<__half, 3, Family::Three>(true);
+  check_image_extents_change_nothing<float, 2, Family::Many>(true);
+  check_image_extents_change_nothing<__half, 7, Family::Many>(true);
+}
+
+#if GPU_BACKEND_CUDA || GPU_BACKEND_HIP
+TEST(CudaBlendExtentTest, PyramidIsBuiltInsideTheExtentsOnly) {
+  check_image_extents_bound_the_pyramid<float, 2, Family::Two>(false);
+  check_image_extents_bound_the_pyramid<__half, 2, Family::Two>(false);
+  check_image_extents_bound_the_pyramid<float, 3, Family::Three>(false);
+  check_image_extents_bound_the_pyramid<__half, 3, Family::Three>(false);
+  check_image_extents_bound_the_pyramid<float, 6, Family::Many>(false);
+  check_image_extents_bound_the_pyramid<__half, 6, Family::Many>(false);
+}
+TEST(CudaBlendExtentTest, CompactWorkspaceBuildsOnlyItsFirstImageWhole) {
+  check_image_extents_bound_the_pyramid<float, 2, Family::Two>(true);
+  check_image_extents_bound_the_pyramid<__half, 3, Family::Three>(true);
+  check_image_extents_bound_the_pyramid<float, 6, Family::Many>(true);
+}
+TEST(CudaBlendExtentTest, ALatchedExtentCanShrinkButNotGrow) {
+  check_extents_cannot_grow<float, 2, Family::Two>(false);
+  check_extents_cannot_grow<__half, 2, Family::Two>(true);
+  check_extents_cannot_grow<float, 3, Family::Three>(false);
+  check_extents_cannot_grow<__half, 3, Family::Three>(true);
+  check_extents_cannot_grow<float, 5, Family::Many>(false);
+  check_extents_cannot_grow<__half, 5, Family::Many>(true);
+}
+
+// cudaBatchedLaplacianBlendOptimized3() takes no notice of the extents and writes every level end
+// to end. A reference blend that follows it on the same context must not go on trusting the levels
+// to be zero outside what it latched. The three calls share their buffers, as one context's calls
+// have to, and differ in what the buffers hold.
+TEST(CudaBlendExtentTest, OptimizedBlendDropsTheExtents) {
+  constexpr int w = kExtentW, h = kExtentH, batch = 1, channels = 4, levels = 4, N = 3;
+  const size_t pixels = static_cast<size_t>(w) * h;
+  const size_t values = pixels * channels, bytes = values * sizeof(float);
+  const std::array<ImageExtent, N> extents = {kExtentShapes[0], kExtentShapes[1], kExtentShapes[2]};
+  // `inside` honours the extents and `everywhere` does not.
+  std::array<std::vector<float>, N> inside, everywhere;
+  for (int i = 0; i < N; ++i) {
+    inside[i].assign(values, 0.0f);
+    everywhere[i].resize(values);
+    for (size_t pixel = 0; pixel < pixels; ++pixel) {
+      const int x = static_cast<int>(pixel % w), y = static_cast<int>(pixel / w);
+      for (int c = 0; c < channels; ++c) {
+        const size_t at = pixel * channels + c;
+        everywhere[i][at] = c == 3 ? 255.0f : float((at * 13 + i * 71) % 251 + 1);
+        if (extent_contains(extents[i], x, y))
+          inside[i][at] = everywhere[i][at];
+      }
+    }
+  }
+  const std::vector<float> mask(pixels * N, 1.0f / N);
+  std::array<float*, N> device{};
+  float *d_mask = nullptr, *d_shared = nullptr, *d_fresh = nullptr;
+  cudaStream_t stream;
+  CUDA_CHECK(cudaStreamCreate(&stream));
+  for (float*& p : device)
+    CUDA_CHECK(cudaMalloc(&p, bytes));
+  CUDA_CHECK(cudaMalloc(&d_mask, mask.size() * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&d_shared, bytes));
+  CUDA_CHECK(cudaMalloc(&d_fresh, bytes));
+  CUDA_CHECK(cudaMemcpyAsync(d_mask, mask.data(), mask.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+  const auto upload = [&](const std::array<std::vector<float>, N>& images) {
+    for (int i = 0; i < N; ++i)
+      CUDA_CHECK(cudaMemcpyAsync(device[i], images[i].data(), bytes, cudaMemcpyHostToDevice, stream));
+  };
+  const auto reference = [&](CudaBatchLaplacianBlendContext3<float>& context, float* d_output) {
+    return cudaBatchedLaplacianBlendWithContext3<float, float>(
+        device[0], device[1], device[2], d_mask, d_output, context, channels, stream, false);
+  };
+  std::vector<float> shared_result(values), fresh_result(values);
+  {
+    CudaBatchLaplacianBlendContext3<float> shared(w, h, levels, batch), fresh(w, h, levels, batch);
+    shared.imageExtents = extents;
+    upload(inside);
+    ASSERT_EQ(reference(shared, d_shared), cudaSuccess);
+    for (int i = 0; i < N; ++i)
+      ASSERT_NE(shared.levelExtents[i][0].x1 - shared.levelExtents[i][0].x0, w) << "image " << i;
+    upload(everywhere);
+    ASSERT_EQ(
+        (cudaBatchedLaplacianBlendOptimized3<float, float>(
+            device[0], device[1], device[2], d_mask, d_shared, shared, channels, stream)),
+        cudaSuccess);
+    upload(inside);
+    ASSERT_EQ(reference(shared, d_shared), cudaSuccess);
+    ASSERT_EQ(reference(fresh, d_fresh), cudaSuccess);
+    CUDA_CHECK(cudaMemcpyAsync(shared_result.data(), d_shared, bytes, cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(fresh_result.data(), d_fresh, bytes, cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+  }
+  EXPECT_EQ(std::memcmp(shared_result.data(), fresh_result.data(), bytes), 0);
+  for (float* p : device)
+    CUDA_CHECK(cudaFree(p));
+  CUDA_CHECK(cudaFree(d_mask));
+  CUDA_CHECK(cudaFree(d_shared));
+  CUDA_CHECK(cudaFree(d_fresh));
+  CUDA_CHECK(cudaStreamDestroy(stream));
+}
+#endif
+
 namespace {
 template <typename T>
 void check_partial_tiles() {

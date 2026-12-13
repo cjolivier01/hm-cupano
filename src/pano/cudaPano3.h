@@ -54,15 +54,18 @@ struct StitchingContext3 {
 
   // Per-frame clearing of the remap scratch is only needed for buffers something else writes.
   // The remap covers each camera's projected footprint, which the control maps fix for the life
-  // of the stitcher, so pixels outside it keep whatever the first clear left there. The blend
-  // destination is the exception - it is overwritten end to end every frame. A compact workspace
-  // goes on clearing all of them every frame, which is more than it has to: its blend runs in
-  // place over the first buffer and only reads the others.
+  // of the stitcher, so pixels outside it keep whatever the first clear left there.
   //
   // `fused` is a per-call argument, but both soft-seam remap routes store to every pixel of a
   // camera's remap grid and to nothing outside it, so switching between them leaves nothing
   // stale and the flag does not have to know which one ran last.
   bool scratch_needs_clear{true};
+  // cudaFull0 is the one buffer something else does write, end to end: the blend, when its
+  // result goes there rather than straight to the canvas (see is_flat_like()), and a compact
+  // workspace's Laplacian blend in any case, which runs in place over image 0's pyramid. Set by
+  // a frame that did either, and then the next frame has to clear it. The other two are only
+  // read.
+  bool blend_wrote_scratch{false};
 
   // Soft-seam: 3-channel mask; or if hard seam, single-channel:
   std::unique_ptr<CudaMat<T_compute>> cudaBlendSoftSeam;

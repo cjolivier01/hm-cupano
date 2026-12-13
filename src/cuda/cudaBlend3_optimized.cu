@@ -449,6 +449,11 @@ cudaError_t cudaBatchedLaplacianBlendOptimized3(
   // enforce.
   if (channels < 3 || channels > 4)
     return cudaErrorInvalidValue;
+  // This blender takes no notice of imageExtents: it writes every pixel of every level, so what
+  // the reference blender latched no longer says where the levels are zero. Without them its
+  // next call builds whole levels again, as it does on a context this blender initialized.
+  for (std::vector<ImageExtent>& extents : context.levelExtents)
+    extents.clear();
   // Initialize context if needed
   if (!context.initialized) {
     int maxLevels = context.numLevels;
@@ -503,7 +508,9 @@ cudaError_t cudaBatchedLaplacianBlendOptimized3(
   // the output, which then landed on the first call's buffer forever. On a fresh context, and on
   // any repeat call that passes the same pointers, this assigns the values that were already
   // there. (The reference blender, cudaBatchedLaplacianBlendWithContext3(), takes the other
-  // route and asserts the pointers have not changed.)
+  // route and asserts the pointers have not changed.) The output is not bound at all: the
+  // reconstruction below writes the one this call was passed, and the context keeps no pointer
+  // to memory the caller may free or swap between calls.
   //
   // That split leaves the reverse order unfixed: once this has rebound level 0, a later
   // reference call on the same context builds from these images rather than its own, because it
@@ -516,7 +523,6 @@ cudaError_t cudaBatchedLaplacianBlendOptimized3(
   context.d_gauss1[0] = const_cast<T*>(d_image1);
   context.d_gauss2[0] = const_cast<T*>(d_image2);
   context.d_gauss3[0] = const_cast<T*>(d_image3);
-  context.d_reconstruct[0] = d_output;
 
   // The Laplacian pyramids and the finer blended levels are allocated here rather than in the
   // block above, because `initialized` no longer implies they exist. The reference blender,
@@ -600,7 +606,7 @@ cudaError_t cudaBatchedLaplacianBlendOptimized3(
   }
 
   // Reconstruct final image
-  T* d_reconstruct = context.d_reconstruct[last];
+  T* d_reconstruct = last == 0 ? d_output : context.d_reconstruct[last];
 
   // Copy blended coarsest level
   CUDA_CHECK(cudaMemcpyAsync(d_reconstruct, context.d_blend[last], lastSize, cudaMemcpyDeviceToDevice, stream));

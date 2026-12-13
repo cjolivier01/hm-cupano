@@ -245,3 +245,72 @@ template <typename T>
 inline size_t total_size(const CudaSurface<T>& surface, int batch_size = 1) {
   return surface.pitch * surface.height * batch_size;
 }
+
+/**
+ * @brief The part of an image, or of one of its pyramid levels, that can hold anything but zero:
+ *        the half-open rectangle [x0, x1) x [y0, y1).
+ *
+ * Small enough to be passed to a kernel by value.
+ */
+struct ImageExtent {
+  int x0, y0, x1, y1;
+};
+
+inline __host__ __device__ bool extent_contains(const ImageExtent& extent, int x, int y) {
+  return x >= extent.x0 && x < extent.x1 && y >= extent.y0 && y < extent.y1;
+}
+
+/// The extent of anything with x, y, width and height, such as a cv::Rect.
+template <typename Rect>
+inline ImageExtent extent_of(const Rect& rect) {
+  return ImageExtent{rect.x, rect.y, rect.x + rect.width, rect.y + rect.height};
+}
+
+/// `extent` clipped to a width x height image; an extent that misses the image comes back empty.
+inline ImageExtent clip_extent(const ImageExtent& extent, int width, int height) {
+  const ImageExtent clipped{
+      extent.x0 > 0 ? extent.x0 : 0,
+      extent.y0 > 0 ? extent.y0 : 0,
+      extent.x1 < width ? extent.x1 : width,
+      extent.y1 < height ? extent.y1 : height};
+  return (clipped.x0 < clipped.x1 && clipped.y0 < clipped.y1) ? clipped : ImageExtent{0, 0, 0, 0};
+}
+
+/// Whether a clipped `inner` lies inside `outer`; an empty one lies inside anything.
+inline bool extent_within(const ImageExtent& inner, const ImageExtent& outer) {
+  return inner.x0 >= inner.x1 || inner.y0 >= inner.y1 ||
+      (inner.x0 >= outer.x0 && inner.y0 >= outer.y0 && inner.x1 <= outer.x1 && inner.y1 <= outer.y1);
+}
+
+/**
+ * @brief Whether every image still lies inside the extent its pyramid was first built for.
+ *
+ * A blend context zeroes its levels once and from then on builds them inside `levelExtents`,
+ * which the first blend derives from `imageExtents`. That stays right for an image that is zero
+ * outside the level-0 extent, so a caller may shrink an entry of `imageExtents` afterwards, which
+ * changes nothing, but not grow one: the levels would stay zero where the image no longer is.
+ */
+template <typename ImageExtents, typename LevelExtents>
+inline bool extents_within_latched(
+    const ImageExtents& imageExtents,
+    const LevelExtents& levelExtents,
+    int width,
+    int height) {
+  for (size_t i = 0; i < imageExtents.size(); i++) {
+    if (!extent_within(clip_extent(imageExtents[i], width, height), levelExtents[i][0]))
+      return false;
+  }
+  return true;
+}
+
+/**
+ * @brief The extent one pyramid level down from a clipped `extent`.
+ *
+ * A level is built by averaging 2x2 blocks, and a block of zeros averages to zero, so a pixel of
+ * the next level can be non-zero only where its block touches the extent: columns
+ * [x0 / 2, (x1 + 1) / 2), and rows likewise. That never reaches past the next level's own size,
+ * which is the source's halved and rounded up.
+ */
+inline ImageExtent halve_extent(const ImageExtent& extent) {
+  return ImageExtent{extent.x0 / 2, extent.y0 / 2, (extent.x1 + 1) / 2, (extent.y1 + 1) / 2};
+}
