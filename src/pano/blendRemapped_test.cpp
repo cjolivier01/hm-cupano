@@ -498,6 +498,13 @@ void expect_the_same_bytes_without(
   // comparison is of a route with itself.
   ASSERT_TRUE((with_table.*table)() != nullptr);
   ASSERT_TRUE((without.*table)() != nullptr);
+  if (table == &Pano::hard_seam_taps) {
+    // A hard seam reads its table only into a canvas of the table's size (hard_seam_taps_fit()).
+    // With one of another size both stitchers go by the seam map, and the comparison is of that
+    // route with itself as well.
+    ASSERT_EQ(with_table.canvas_width(), (with_table.*table)()->width());
+    ASSERT_EQ(with_table.canvas_height(), (with_table.*table)()->height());
+  }
   if constexpr (std::is_same_v<T_input, float4> || std::is_same_v<T_input, half4>) {
     // Frames of colours hold negative zeros. A blend makes a lone camera's positive on either
     // route and a hard seam copies them on either, and the comparison says so only if lone taps
