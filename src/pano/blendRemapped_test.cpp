@@ -1255,7 +1255,7 @@ void expect_a_view_of_a_wider_buffer(Pano& pano, const Result& result) {
   EXPECT_LT(canvas.width(), staged.width());
 }
 TEST(BlendRemappedTest, ABorrowedCanvasOfAnotherShapeIsReturnedAsItIs) {
-  for (const auto& [name, blend] : single_pass_blends()) {
+  for (const auto& [name, blend] : soft_blends()) {
     for (bool fused : {false, true}) {
       SCOPED_TRACE(::testing::Message() << name << (fused ? ", three cameras, fused remap" : ", three cameras"));
       const Rig rig = warped_rig(3);

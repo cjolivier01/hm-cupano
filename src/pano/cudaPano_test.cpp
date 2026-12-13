@@ -1379,14 +1379,15 @@ namespace {
 // clear the rest, as a frame that remaps first does after such a frame: the pyramid of the same
 // two frames is the same before that frame and after it.
 template <typename T_pipeline>
-void check_frames_dump_after_a_frame_that_wrote_the_workspace() {
+void check_frames_dump_after_a_frame_that_wrote_the_workspace(int levels) {
   constexpr int kWidth = 128;
   constexpr int kHeight = 64;
   constexpr int kX2 = 64;
   cv::Mat seam(kHeight, kWidth + kX2, CV_8U, cv::Scalar(0));
   seam.colRange(0, (kWidth + kX2) / 2).setTo(1);
   const ControlMasks masks = make_masks(kWidth, kHeight, kX2, seam);
-  DumpProbe<T_pipeline> pano(/*batch_size=*/1, /*num_levels=*/1, masks, /*quiet=*/true, /*minimize_blend=*/false);
+  SCOPED_TRACE(::testing::Message() << levels << " levels");
+  DumpProbe<T_pipeline> pano(/*batch_size=*/1, levels, masks, /*quiet=*/true, /*minimize_blend=*/false);
   ASSERT_TRUE(pano.status().ok()) << pano.status().message();
   ASSERT_TRUE(pano.blend_taps()) << "this blend was expected to read the cameras through their maps";
 
@@ -1427,9 +1428,12 @@ void check_frames_dump_after_a_frame_that_wrote_the_workspace() {
 
 } // namespace
 
+// One level, and a pyramid, whose frames go the same way.
 TEST(CudaPanoDumpTest, FramesDumpClearsAwayABlendTheWorkspaceWasLeftWith) {
-  check_frames_dump_after_a_frame_that_wrote_the_workspace<float4>();
-  check_frames_dump_after_a_frame_that_wrote_the_workspace<uchar4>();
+  for (int levels : {1, 3}) {
+    check_frames_dump_after_a_frame_that_wrote_the_workspace<float4>(levels);
+    check_frames_dump_after_a_frame_that_wrote_the_workspace<uchar4>(levels);
+  }
 }
 
 // The dump that takes frames leaves them in the remap buffers, while the stitcher's blend
@@ -1815,7 +1819,14 @@ void check_output_routes_agree_2(bool compact_workspace, int batch = 1) {
                 std::make_unique<Stitcher>(batch, blend, masks, true, /*minimize_blend=*/false, 0, compact_workspace));
             Stitcher& stitcher = *stitchers.back();
             ASSERT_TRUE(stitcher.status().ok()) << stitcher.status().message();
-            ASSERT_TRUE(stitcher.blend_taps() != nullptr);
+            // Only a backend with entry points that read the cameras through their maps builds a
+            // table. Without one both stitchers of a pair remap first, and one of them is enough.
+            const bool has_table = stitcher.blend_taps() != nullptr;
+            ASSERT_EQ(has_table, (hm::kStitcherAlphaBlendRemaps<Pixel, Pixel>));
+            if (!tapped && !has_table) {
+              stitchers.pop_back();
+              continue;
+            }
             if (!tapped)
               stitcher.blend_taps().reset();
             cv::Mat ignored, result;
@@ -1824,7 +1835,7 @@ void check_output_routes_agree_2(bool compact_workspace, int batch = 1) {
             ASSERT_FALSE(::testing::Test::HasFatalFailure());
             // The bytes do not say which way a stitcher went: one with a table that remaps first
             // all the same writes its twin's.
-            EXPECT_EQ(stitcher.remapped_a_frame(), !tapped);
+            EXPECT_EQ(stitcher.remapped_a_frame(), !(tapped && has_table));
             results.push_back(result);
             labels.push_back(
                 std::string(route_name(later)) + " after frame " + std::to_string(earlier_frame) + " " +
@@ -2163,7 +2174,14 @@ void check_converted_routes_agree_2(bool compact_workspace, int batch = 1) {
                       batch, blend, masks, true, /*minimize_blend=*/false, 0, compact_workspace));
               Stitcher& stitcher = *stitchers.back();
               ASSERT_TRUE(stitcher.status().ok()) << stitcher.status().message();
-              ASSERT_TRUE(stitcher.blend_taps() != nullptr);
+              // Only a backend with entry points that read the cameras through their maps builds a
+              // table. Without one both stitchers of a pair remap first, and one of them is enough.
+              const bool has_table = stitcher.blend_taps() != nullptr;
+              ASSERT_EQ(has_table, (hm::kStitcherAlphaBlendRemaps<uchar4, Compute>));
+              if (!tapped && !has_table) {
+                stitchers.pop_back();
+                continue;
+              }
               if (!tapped)
                 stitcher.blend_taps().reset();
               cv::Mat ignored, result;
@@ -2174,7 +2192,7 @@ void check_converted_routes_agree_2(bool compact_workspace, int batch = 1) {
               ASSERT_FALSE(::testing::Test::HasFatalFailure());
               // The bytes do not say which way a stitcher went: one with a table that remaps first
               // all the same writes its twin's.
-              EXPECT_EQ(stitcher.remapped_a_frame(), !tapped);
+              EXPECT_EQ(stitcher.remapped_a_frame(), !(tapped && has_table));
               results.push_back(result);
               labels.push_back(
                   std::string(route_name(later)) + " after frame " + std::to_string(earlier_frame) + " " +
