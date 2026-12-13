@@ -169,7 +169,9 @@ __global__ void BatchedReconstructKernelN(
  * @param h_output    Host pointer to output array batch×H×W×CHANNELS.
  * @param imageWidth  Width of full-res images.
  * @param imageHeight Height of full-res images.
- * @param maxLevels   Number of pyramid levels.
+ * @param maxLevels   Number of pyramid levels. Fewer are built on a small image: the pyramid stops
+ *                    before a level under 2 pixels on a side, where
+ *                    cudaBatchedLaplacianBlendWithContextN() builds that level and stops after it.
  * @param batchSize   Number of images per batch.
  * @param stream      CUDA stream to use.
  */
