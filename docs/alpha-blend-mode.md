@@ -247,7 +247,10 @@ that is the size of the panorama is written by the kernel, each pixel converted 
 (`cudaBatchedAlphaBlendRemappedToCanvas{,3,N}`), padded rows or not. A canvas of the compute
 type with unpadded rows is written directly too, and that includes one borrowed from the
 workspace. For any other canvas the result is staged in the first scratch buffer - `cudaFull1`
-with two cameras, `cudaFull0` with three, `cudaBlendOut` with N - and copied. A frame that
+with two cameras, `cudaFull0` with three, `cudaBlendOut` with N - and copied, unless the canvas
+is itself a view of that buffer: a canvas borrowed from a workspace of another shape, which
+takes a seam image that is not the canvas's size, is returned as it is, as the remap-first route
+returns it. A frame that
 staged or borrowed has written a buffer the remaps fill, and sets `blend_wrote_scratch` so that
 a frame that remaps afterwards clears that buffer first; no other frame on this route writes
 the workspace at all. With N cameras `cudaBlendOut` is a remap buffer only in a compact

@@ -872,6 +872,58 @@ TEST(BlendRemappedTest, TheResultGoesWhereTheCanvasCanTakeIt) {
   check_the_result_goes_where_the_canvas_can_take_it<float4, float4, float4>();
 }
 
+// A canvas borrowed from the workspace is a view of the buffer the blend stages its result in,
+// and over a seam image that is not the canvas's size the view does not have that buffer's
+// shape. The route that remaps first returns such a view as it is, and so must this one: copying
+// the buffer onto a view of itself moves every row after the first. Over a seam image wider than
+// the canvas the view lies inside the buffer, so its bytes can be compared. The three-camera
+// stitcher takes such an image from masks filled in memory. The two-camera one pads a narrower
+// image and asserts against a wider one, so it gets here only where assertions are compiled
+// out, and the N-camera one refuses any other size.
+ControlMasksN with_a_wider_seam_image(ControlMasksN masks, int last_label) {
+  const cv::Mat seam = masks.whole_seam_mask_indexed;
+  cv::Mat wider(seam.rows, seam.cols + 6, CV_8U, cv::Scalar(last_label));
+  seam.copyTo(wider(cv::Rect(0, 0, seam.cols, seam.rows)));
+  masks.whole_seam_mask_indexed = wider;
+  return masks;
+}
+TEST(BlendRemappedTest, ABorrowedCanvasOfAnotherShapeIsReturnedAsItIs) {
+  for (const auto& [name, blend] : single_pass_blends()) {
+    for (bool fused : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << name << (fused ? ", three cameras, fused remap" : ", three cameras"));
+      const Rig rig = warped_rig(3);
+      const ControlMasks3 m = three_camera_masks(with_a_wider_seam_image(rig.masks, 2));
+      Pano3<float4, float4> a(kBatch, blend, m, true, 0, /*minimize_blend=*/false),
+          b(kBatch, blend, m, true, 0, /*minimize_blend=*/false);
+      ASSERT_NE(a.canvas_width(), m.whole_seam_mask_image.cols);
+      expect_the_same_bytes_without<float4>(
+          &Pano3<float4, float4>::blend_taps,
+          a,
+          b,
+          rig.cameras,
+          [fused](auto& pano, const auto& inputs, cudaStream_t stream, auto) {
+            return borrow_three(fused)(pano, inputs, stream);
+          });
+    }
+#ifdef NDEBUG
+    {
+      SCOPED_TRACE(::testing::Message() << name << ", two cameras");
+      const Rig rig = warped_rig(2);
+      const ControlMasks m = two_camera_masks(with_a_wider_seam_image(rig.masks, 1));
+      Pano2<float4, float4> a(kBatch, blend, m, true, /*minimize_blend=*/false),
+          b(kBatch, blend, m, true, /*minimize_blend=*/false);
+      ASSERT_NE(a.canvas_width(), m.whole_seam_mask_image.cols);
+      expect_the_same_bytes_without<float4>(
+          &Pano2<float4, float4>::blend_taps,
+          a,
+          b,
+          rig.cameras,
+          [](auto& pano, const auto& inputs, cudaStream_t stream, auto) { return borrow_two(pano, inputs, stream); });
+    }
+#endif
+  }
+}
+
 // The table is built from the maps as a stitcher uploads them: CV_16U, a camera's two the same
 // size, each one run of rows. Any others get no table, and nothing is thrown: a stitcher without
 // a table remaps first, which is what it did with such maps before there were tables.
