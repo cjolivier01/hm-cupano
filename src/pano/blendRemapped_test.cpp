@@ -1072,16 +1072,22 @@ TEST(BlendRemappedTest, NoTableFromMapsThatAreNotAsUploaded) {
       std::cout << out;
     return out;
   };
-  const auto says = [](const std::string& out, const char* what) { return out.find(what) != std::string::npos; };
-  EXPECT_TRUE(says(printed(two, false), "CudaStitchPano: no lone-tap table"));
-  EXPECT_TRUE(says(printed(three, false), "CudaStitchPano3: no lone-tap table"));
-  EXPECT_TRUE(says(printed(four, false), "CudaStitchPanoN: no lone-tap table"));
-  EXPECT_FALSE(says(printed(two, true), "lone-tap"));
-  EXPECT_FALSE(says(printed(three, true), "lone-tap"));
-  EXPECT_FALSE(says(printed(four, true), "lone-tap"));
-  EXPECT_FALSE(says(printed(two_with_a_table, false), "lone-tap"));
-  EXPECT_FALSE(says(printed(three_with_a_table, false), "lone-tap"));
-  EXPECT_FALSE(says(printed(four_with_a_table, false), "lone-tap"));
+  // Whether what a constructor printed names `what`. The text goes with the check, so that the one that fails shows
+  // what was printed instead.
+  const auto expect_says = [&](const auto& build, bool quiet, const char* what, bool expected) {
+    const std::string out = printed(build, quiet);
+    EXPECT_EQ(out.find(what) != std::string::npos, expected)
+        << "\"" << what << "\" in what was printed: \"" << out << "\"";
+  };
+  expect_says(two, false, "CudaStitchPano: no lone-tap table", true);
+  expect_says(three, false, "CudaStitchPano3: no lone-tap table", true);
+  expect_says(four, false, "CudaStitchPanoN: no lone-tap table", true);
+  expect_says(two, true, "lone-tap", false);
+  expect_says(three, true, "lone-tap", false);
+  expect_says(four, true, "lone-tap", false);
+  expect_says(two_with_a_table, false, "lone-tap", false);
+  expect_says(three_with_a_table, false, "lone-tap", false);
+  expect_says(four_with_a_table, false, "lone-tap", false);
 }
 
 // A table with no tap in it blends the same bytes, only slower, so nothing above tells a
