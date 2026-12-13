@@ -12,7 +12,9 @@ or over every fixture at once:
 
 Expect bit-identical weights with the exact distance transform. OpenCV's DIST_MASK_PRECISE is not
 reproducible run to run on every build, so a one-ULP disagreement on a small fraction of elements
-is possible and is reported separately from a real divergence.
+is possible and is reported separately from a real divergence. Where OpenCV's cv::divide is not
+correctly rounded (4.8 on aarch64) the normalized weights also differ from numpy's by a float or
+two at many elements; anything within 2e-7 is reported as one ULP.
 """
 
 from __future__ import annotations

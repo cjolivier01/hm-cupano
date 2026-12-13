@@ -437,7 +437,9 @@ CudaStitchPano3<T_pipeline, T_compute>::CudaStitchPano3(
       if (!stitch_context_->cudaBlendLoneTaps)
         note_missing_tap_table("CudaStitchPano3", "lone-tap", seam_color.size(), quiet);
     }
-    // Alpha mode is a single pass over level 0 and needs no pyramid context.
+    // Alpha mode is a single pass over level 0 and needs no pyramid context. A context allocates at its first
+    // blend, and nothing at the one level a table is built for, so the table above is still the last thing this
+    // constructor asks the device for.
     if (blend.mode == BlendMode::kLaplacian) {
       stitch_context_->laplacian_blend_context =
           std::make_unique<CudaBatchLaplacianBlendContext3<BaseScalar_t<T_compute>>>(

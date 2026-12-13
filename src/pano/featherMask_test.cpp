@@ -720,8 +720,8 @@ TEST(FeatherMaskTest, EightCamerasStayInRange) {
 
 // Where one camera alone has weight, normalizing divides that weight by itself, and the result has to be exactly one:
 // the two- and three-image kernels' shortcuts and their lone-tap tables take a pixel for one camera's only at one, and
-// a kernel that does not normalize loses an 8-bit canvas a count at a weight one float under it (the comment in
-// build_weights() says which). cv::divide() does not promise one. In OpenCV 4.8 on aarch64 it misses for about a
+// a kernel that does not normalize can lose an 8-bit canvas a count at a weight a float off it (the comment in
+// build_weights() says where). cv::divide() does not promise one. In OpenCV 4.8 on aarch64 it misses for about a
 // third of the values, so that is where this test can fail; where the library divides exactly it passes without the
 // line that follows the division in build_weights().
 //

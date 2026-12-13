@@ -106,14 +106,18 @@ kernels' own normalization a no-op.
 
 A pixel with one contributor has to come out of that division at exactly one. The two- and
 three-image kernels' shortcuts and their lone-tap tables take a pixel for one camera's only at
-one, and the three-image kernel asserts that no weight is above it. The N-image kernel and its
-table take any lone positive weight. A weight a float under one lands just under the camera's
-value wherever a kernel uses it without normalizing, and the 8-bit store truncates that to a
-count less. The two-image kernel takes the other weight as `1-m` and never normalizes: over four
-channels it copies the pixel where the other camera's alpha is zero, so it loses the count only
-where the other camera has data too, and over three channels, with no alpha to go by, at every
-such pixel. The three-image kernel normalizes over four channels only and loses the count over
-three. The N-image kernel always normalizes, and a mask of `half` rounds such a weight to one.
+one, and the three-image kernel asserts, over four channels, that no weight is above it. The
+N-image kernel and its table take any lone positive weight. A weight a float off one can also
+cost an 8-bit canvas a count where a kernel uses it without normalizing, because the store
+truncates. The two-image kernel takes the other weight as `1-m` and never normalizes. Over four
+channels it copies the pixel where the other camera's alpha is zero, so the weight counts only
+where the other camera has data too: under one the result is short of the camera's value unless
+the other camera's term rounds it back, and over one, where `1-m` is negative, it can be short
+where the other camera holds the larger value. Over three channels, with no alpha to go by, it
+blends where the other camera has nothing as well, and there a weight under one always loses the
+count. The three-image kernel normalizes over four channels only; over three a weight under one
+always loses the count. The N-image kernel always normalizes, and a mask of `half` rounds such a
+weight to one.
 `cv::divide` does not promise the one: OpenCV 4.8 on aarch64 returns something else for `x / x`,
 above it or below, for about a third of `x`, and a camera that tapers at its own footprint edge,
 with no other weight there, is such a quotient. `build_weights()` therefore sets those weights to
@@ -199,9 +203,12 @@ extra term is zero, leaving existing callers' ROIs untouched.
 `cupano/feather.py` mirrors the C++ step for step and calls the same `cv2.distanceTransform`.
 `scripts/compare_feather_parity.py --all` checks the two element by element over seven rigs (2, 3
 and 8 cameras, a blanketing third, a grazing zero-weight camera, a coverage hole, the hard
-fallback) and reports bit-identical weights, labels and metadata on all of them. Expect one
-float32 ULP on some fraction of elements on some builds rather than exact equality: OpenCV's
-`DIST_MASK_PRECISE` is not reproducible run to run, so neither side can promise bit-identity.
+fallback) and reports bit-identical weights, labels and metadata on all of them where OpenCV
+divides exactly. Expect a float or two of difference on some builds rather than exact equality:
+OpenCV's `DIST_MASK_PRECISE` is not reproducible run to run, so neither side can promise
+bit-identity, and where `cv::divide` is not correctly rounded (OpenCV 4.8 on aarch64) the
+normalized weights differ from numpy's at many elements. The script takes anything within 2e-7
+and reports it as one ULP.
 `Params::fast` selects the 5x5
 chamfer approximation, which differs between OpenCV builds by up to 3e-04 on its own, so the two
 sides are not comparable there; leave it off when they have to agree. `cupano/pano.py` exposes the
@@ -249,14 +256,17 @@ packed `Rgb10A2`, where the pipeline is `half4` - is the input of one of those p
 stitcher of the Vulkan build have no such pair, build no table and pay nothing for it. Nor is
 there a table for maps that are not as the uploader takes them - `CV_16U`, a camera's two the same
 size, rows in one run of memory - or when the device will not allocate or take the table. That
-stitcher remaps first. Its status is still ok, and where no CUDA error was pending the refusal
+stitcher remaps first. (An alpha blend does not get that far with maps that are not `CV_16U`, or
+with a camera's two of different sizes: its weight field is built from the maps before anything
+is uploaded, and the stitcher's status is the builder's refusal. Those two are a one-level
+Laplacian's case.) Its status is still ok, and where no CUDA error was pending the refusal
 leaves none behind for a later call to find; unless it was built quiet the stitcher prints one
 line saying that it goes without the table, since nothing else tells a frame that takes twice as
 long from one that does not. Each constructor asks the device for the table last, after its
 scratch buffers and remap maps, whose allocations it does not check: a device with room for
 everything but the table then refuses the table, which a stitcher can go without, and not a
 buffer it cannot. That holds for what a constructor allocates. A canvas the stitcher allocates
-itself, for a caller that hands `process()` none, is asked for at the first frame, after the
+itself, for a caller that hands `process()` none, is asked for when the frame comes, after the
 table: a device that had room for the table and has none left for that canvas fails the frame
 with an error, where it would have stitched without the table's four bytes a pixel. A frame
 takes the route when the stitcher has a table and the frame's own

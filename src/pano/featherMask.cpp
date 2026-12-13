@@ -308,12 +308,14 @@ Result build_weights(
   // x / x, above it or below, for about a third of x. A pixel with one contributor is such a quotient wherever that
   // camera tapers at its own footprint edge. The two- and three-image kernels' shortcuts and their lone-tap tables
   // take such a pixel only at exactly one (the N-image ones take any lone positive weight), and the three-image
-  // kernel asserts, over four channels, that no weight is above one. A weight a float under one costs an 8-bit canvas
-  // a count wherever a kernel uses it without normalizing: the two-image kernel, which makes the other weight 1 - m,
-  // where the other camera has data too or the compute type has three channels, and the three-image kernel over three
-  // channels. So a plane that is the whole of the total gets its one after the division. Nothing else is clamped: in
-  // that build a plane below its total never divides to more than one (tried for every total of a binade against the
-  // four floats under it).
+  // kernel asserts, over four channels, that no weight is above one. A weight a float off one can also cost an 8-bit
+  // canvas a count where a kernel uses it without normalizing. The two-image kernel makes the other weight 1 - m:
+  // under one the result is short of the camera's value unless the other camera's term rounds it back, and over one,
+  // where 1 - m is negative, it can be short where the other camera holds the larger value. With no other term a
+  // weight under one always loses the count: the two-image kernel over three channels beside no data, and the
+  // three-image kernel over three channels. So a plane that is the whole of the total gets its one after the
+  // division. Nothing else is clamped: in that build a plane below its total never divides to more than one (tried
+  // for every total of a binade against the four floats under it).
   for (cv::Mat& plane : planes) {
     const cv::Mat whole = (plane == divisor);
     cv::divide(plane, divisor, plane);
