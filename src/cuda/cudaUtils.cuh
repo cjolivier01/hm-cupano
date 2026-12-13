@@ -429,7 +429,9 @@ __device__ __forceinline__ void store_pixel_as(
 // never touched.
 //------------------------------------------------------------------------------
 
-// What a remap map holds for a pixel the camera does not cover; cudaRemap.cu has the writer.
+// What a remap map holds for a pixel the camera does not cover. The maps come with it and the
+// control-mask code keeps it through a resize (kUnmappedPositionValue in controlMasks*.cpp); the
+// remap kernels only test for it.
 constexpr int kUnmappedRemapPosition = 65535;
 
 // A vector pixel, which is what a remap computes, as the Pixel a blend kernel works on.
@@ -446,8 +448,11 @@ __device__ __forceinline__ Pixel<T, CHANNELS> as_pixel(const typename PixelVecto
 }
 
 // The pixel batched_remap_kernel_ex_offset() - or, with outsideAlpha 0, the three-camera fused
-// remap - would have left at (x, y) of a buffer that was clear outside the camera's remap grid.
-// Every branch follows that kernel's, so a blend reads the same bits from here as from the buffer.
+// remap - would have left at (x, y) of a buffer that was clear outside the camera's remap grid,
+// called with a zero default pixel. Every branch follows that kernel's, so a blend reads the same
+// bits from here as from the buffer. The default is the one argument of that kernel this has no
+// counterpart for: the colour stored for an entry outside the frame is T_in{} here, which is what
+// every stitcher passes there.
 template <typename T, int CHANNELS, typename T_in>
 __device__ __forceinline__ Pixel<T, CHANNELS> remapped_pixel(const RemapSource<T_in>& source, int b, int x, int y) {
   typename PixelVector<T, CHANNELS>::type value{};
@@ -519,8 +524,10 @@ __device__ __forceinline__ bool lone_tap_pixel(
 
 // The (input, compute) pixel types the alpha blend entry points that take RemapSource are compiled
 // for, and the ones among them that can also write an 8-bit canvas. kAlphaBlendRemaps in
-// cudaMat.h tells the stitchers which pairs these are and has to name the same ones. They are the
-// pairs batched_remap_kernel_ex_offset() is compiled for that a four-channel input reaches.
+// cudaMat.h tells the stitchers which pairs these are and has to name the same ones. Each is a
+// pair batched_remap_kernel_ex_offset() is compiled for. Three of its four-channel pairs are not
+// here: (float4, float3) and (half4, half3), which no stitcher in the tree runs and which remap
+// first if one does, and (uchar4, uchar4), whose compute type the blend kernels have no pixel for.
 #define CUPANO_REMAPPED_ALPHA_PAIRS(X) \
   X(uchar4, float3)                    \
   X(uchar4, float4)                    \
