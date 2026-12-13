@@ -140,6 +140,10 @@ struct CudaBatchLaplacianBlendContext3 {
   // its pyramid. Images 2 and 3 are only read, and their levels are written by the downsample
   // alone, each call, inside each image's extent. The stitcher counts on the first of those to
   // leave their scratch uncleared between frames.
+  //
+  // With one level there is no pyramid to run over and not even image 1 is written: the blend
+  // reads the images and writes the output. The stitcher counts on that too, and leaves image
+  // 1's scratch uncleared after a one-level blend that wrote the canvas.
   const bool reuseInputs;
   /// Where each image can be non-zero at full resolution, one entry per image.
   ///
@@ -318,7 +322,8 @@ cudaError_t cudaBatchedLaplacianBlend3(
  * @param d_image2 Device pointer to the second set of full-resolution images.
  * @param d_image3 Device pointer to the third set of full-resolution images.
  * @param d_mask   Device pointer to the shared **3-channel** mask.
- * @param d_output Device pointer where the final blended images will be stored.
+ * @param d_output Device pointer where the final blended images will be stored. A null one is
+ *        refused with cudaErrorInvalidValue.
  * @param context  Reference to a CudaBatchLaplacianBlendContext3 that holds preallocated buffers and blending
  * parameters.
  * @param channels Number of image channels: 3 for RGB or 4 for RGBA. Anything else returns

@@ -144,9 +144,9 @@ TEST(CudaBlendSmallTest, DisabledMaskPyramidCacheTracksInPlaceUpdates) {
 
 namespace {
 // Bytes a compact workspace saves by aliasing the reconstruction onto the Gaussian pyramid.
-// That is nearly all of what it saves now: a standard workspace no longer allocates the
-// Laplacian pyramids or the blended levels above the deepest one either, because the fused
-// kernels never write them. The ratio between the two is therefore much closer than it was.
+// That is all it saves now. A standard workspace no longer allocates the Laplacian pyramids or
+// the blended levels above the deepest one, because the fused kernels never write them, and the
+// deepest blended level is its own reconstruction: one buffer for every level above the first.
 template <typename Context>
 size_t reconstruction_pyramid_bytes(const Context& context, int channels, int batch, size_t element_size) {
   size_t bytes = 0;
@@ -224,7 +224,7 @@ void check_compact_workspace() {
           } else {
             ASSERT_LT(lean.allocation_size, normal.allocation_size);
           }
-          ASSERT_GE(
+          ASSERT_EQ(
               normal.allocation_size - lean.allocation_size,
               reconstruction_pyramid_bytes(normal, channels, batch, sizeof(T)));
         }
@@ -322,7 +322,7 @@ void check_multi_compact_workspace() {
           } else {
             ASSERT_LT(lean.allocation_size, normal.allocation_size);
           }
-          ASSERT_GE(
+          ASSERT_EQ(
               normal.allocation_size - lean.allocation_size,
               reconstruction_pyramid_bytes(normal, channels, batch, sizeof(T)));
         }
@@ -409,8 +409,8 @@ const std::array<ImageExtent, 6> kExtentShapes = {
     {{5, 3, 40, 30}, {22, 0, 67, 37}, {0, 7, 33, 22}, {31, 11, 32, 12}, {-4, -2, 80, 50}, {70, 40, 90, 60}}};
 
 // The blend of images that are zero outside their extents must not depend on whether the context
-// was told about the extents. A compact workspace writes over its first image, so there each
-// blend gets its own upload.
+// was told about the extents. A compact workspace of more than one level writes over its first
+// image, so each blend gets its own upload.
 template <typename T, int N, Family family>
 void check_image_extents_change_nothing(bool compact) {
   using Blend = ExtentBlend<T, N, family>;
@@ -481,9 +481,12 @@ void check_image_extents_change_nothing(bool compact) {
           ASSERT_EQ(std::memcmp(reference.data(), restricted.data(), bytes), 0)
               << "channels=" << channels << " levels=" << levels << " rotation=" << rotation << " frame=" << frame
               << " compact=" << compact;
-          // A compact workspace writes over its first image and no other; the stitchers skip the
-          // per-frame clear of the rest on the strength of that.
-          for (int camera = 1; camera < N; ++camera) {
+          // A compact workspace writes over its first image and no other, and not over that one
+          // either when it has one level: the blend then reads the images and writes the output.
+          // A standard workspace writes none of them. The stitchers skip the per-frame clear of
+          // every buffer the blend left alone on the strength of this.
+          const int first_untouched = compact && levels > 1 ? 1 : 0;
+          for (int camera = first_untouched; camera < N; ++camera) {
             std::vector<T> after(values);
             CUDA_CHECK(cudaMemcpy(after.data(), device[camera], bytes, cudaMemcpyDeviceToHost));
             ASSERT_EQ(std::memcmp(after.data(), host[camera].data(), bytes), 0)
@@ -885,9 +888,10 @@ struct CanvasBlend {
       int w,
       int h,
       int batch,
-      cudaStream_t stream) {
+      cudaStream_t stream,
+      bool cache_mask) {
     if (context)
-      return Blend::run(images, mask, output, *context, channels, stream);
+      return Blend::run(images, mask, output, *context, channels, stream, cache_mask);
     if constexpr (family == Family::Two) {
       return cudaBatchedAlphaBlend<T, float>(images[0], images[1], mask, output, w, h, channels, batch, stream);
     } else if constexpr (family == Family::Three) {
@@ -910,29 +914,30 @@ struct CanvasBlend {
       int w,
       int h,
       int batch,
-      cudaStream_t stream) {
+      cudaStream_t stream,
+      bool cache_mask) {
     if constexpr (family == Family::Two) {
       if (context)
         return cudaBatchedLaplacianBlendToCanvas<T, uchar4, float>(
-            images[0], images[1], mask, canvas, *context, channels, stream, false);
+            images[0], images[1], mask, canvas, *context, channels, stream, cache_mask);
       return cudaBatchedAlphaBlendToCanvas<T, uchar4, float>(
           images[0], images[1], mask, canvas, w, h, channels, batch, stream);
     } else if constexpr (family == Family::Three) {
       if (context)
         return cudaBatchedLaplacianBlendToCanvas3<T, uchar4, float>(
-            images[0], images[1], images[2], mask, canvas, *context, channels, stream, false);
+            images[0], images[1], images[2], mask, canvas, *context, channels, stream, cache_mask);
       return cudaBatchedAlphaBlendToCanvas3<T, uchar4, float>(
           images[0], images[1], images[2], mask, canvas, w, h, channels, batch, stream);
     } else {
       if (channels == 3) {
         if (context)
           return cudaBatchedLaplacianBlendToCanvasN<T, uchar4, float, N, 3>(
-              images, mask, canvas, *context, stream, false);
+              images, mask, canvas, *context, stream, cache_mask);
         return cudaBatchedAlphaBlendToCanvasN<T, uchar4, float, N, 3>(d_pointers, mask, canvas, w, h, batch, stream);
       }
       if (context)
         return cudaBatchedLaplacianBlendToCanvasN<T, uchar4, float, N, 4>(
-            images, mask, canvas, *context, stream, false);
+            images, mask, canvas, *context, stream, cache_mask);
       return cudaBatchedAlphaBlendToCanvasN<T, uchar4, float, N, 4>(d_pointers, mask, canvas, w, h, batch, stream);
     }
   }
@@ -962,24 +967,32 @@ struct CanvasBlend {
 
 // The canvas a blend wrote must be, byte for byte, the canvas a copy of the flat blend leaves:
 // every pixel, and none of the padding between rows. One context serves both, alternately and in
-// either order, as a stitcher handed canvases of different sizes would use it.
+// either order, as a stitcher handed canvases of different sizes would use it; which of the two
+// initializes it turns on the channel count.
 //
 // The values run from below zero to above 255 in quarters, so the conversion clamps at both ends
-// and rounds ties; the weights include exact zeros and ones, and one camera in seven pixels has
-// all of them, which is the blend kernels' shortcut; and at four channels a fifth of each image
-// is transparent, which is their fallback.
+// and has fractions to drop: it truncates, and a cast that rounded would store other bytes. The
+// weights include exact zeros and ones, and one camera in seven pixels has all of them, which is
+// the blend kernels' shortcut; and at four channels a fifth of each image is transparent, which
+// is their fallback.
+//
+// With `cache_mask` the mask is the same on every frame and both routes are told so, as the
+// stitchers tell them: the context builds its mask pyramid in whichever call comes first and
+// every later one reads it. A second context, which builds the pyramid on every call, says what
+// the canvas should hold.
 template <typename T, int N, Family family>
-void check_canvas_blend_is_the_copied_blend(bool compact) {
+void check_canvas_blend_is_the_copied_blend(bool compact, bool cache_mask = false) {
   using Canvas = CanvasBlend<T, N, family>;
   using Blend = typename Canvas::Blend;
   constexpr int w = kExtentW, h = kExtentH, batch = 2;
   constexpr std::uint32_t pitch = w * sizeof(uchar4) + 12;
   constexpr unsigned char untouched = 0xA5;
   const size_t canvas_bytes = static_cast<size_t>(pitch) * h * batch;
-  // 0 is the alpha composite, which has no pyramid and so no workspace to be compact.
+  // 0 is the alpha composite, which has no pyramid: no workspace to be compact, no mask levels
+  // to keep.
   for (int channels : {3, 4}) {
     for (int levels : {0, 1, 2, 6}) {
-      if (levels == 0 && compact)
+      if (levels == 0 && (compact || cache_mask))
         continue;
       const size_t pixels = static_cast<size_t>(w) * h;
       const size_t values = pixels * batch * channels, bytes = values * sizeof(T);
@@ -987,10 +1000,10 @@ void check_canvas_blend_is_the_copied_blend(bool compact) {
       std::array<T*, N> device{};
       std::vector<const T*> pointers(N);
       std::vector<T> mask(pixels * Blend::mask_channels);
-      std::vector<unsigned char> direct(canvas_bytes), copied(canvas_bytes);
+      std::vector<unsigned char> direct(canvas_bytes), copied(canvas_bytes), rebuilt(canvas_bytes);
       T *d_mask = nullptr, *d_flat = nullptr;
       const T** d_pointers = nullptr;
-      unsigned char *d_direct = nullptr, *d_copied = nullptr;
+      unsigned char *d_direct = nullptr, *d_copied = nullptr, *d_rebuilt = nullptr;
       cudaStream_t stream;
       CUDA_CHECK(cudaStreamCreate(&stream));
       for (int i = 0; i < N; ++i) {
@@ -1003,35 +1016,49 @@ void check_canvas_blend_is_the_copied_blend(bool compact) {
       CUDA_CHECK(cudaMalloc(&d_pointers, N * sizeof(T*)));
       CUDA_CHECK(cudaMalloc(&d_direct, canvas_bytes));
       CUDA_CHECK(cudaMalloc(&d_copied, canvas_bytes));
+      CUDA_CHECK(cudaMalloc(&d_rebuilt, canvas_bytes));
       CUDA_CHECK(cudaMemcpy(d_pointers, pointers.data(), N * sizeof(T*), cudaMemcpyHostToDevice));
       const CudaSurface<uchar4> direct_canvas{reinterpret_cast<uchar4*>(d_direct), w, h, pitch};
       const CudaSurface<uchar4> copied_canvas{reinterpret_cast<uchar4*>(d_copied), w, h, pitch};
+      const CudaSurface<uchar4> rebuilt_canvas{reinterpret_cast<uchar4*>(d_rebuilt), w, h, pitch};
       {
-        std::unique_ptr<typename Canvas::Context> context;
+        std::unique_ptr<typename Canvas::Context> context, uncached;
         if (levels > 0)
           context = std::make_unique<typename Canvas::Context>(w, h, levels, batch, compact);
+        if (cache_mask)
+          uncached = std::make_unique<typename Canvas::Context>(w, h, levels, batch, compact);
+        // A compact workspace of more than one level writes over its first image.
+        const auto upload = [&]() {
+          for (int camera = 0; camera < N; ++camera)
+            CUDA_CHECK(cudaMemcpyAsync(device[camera], host[camera].data(), bytes, cudaMemcpyHostToDevice, stream));
+        };
         for (int frame = 0; frame < 4; ++frame) {
           for (int camera = 0; camera < N; ++camera) {
             for (size_t i = 0; i < values; ++i) {
               const size_t pixel = i / channels;
               host[camera][i] = static_cast<T>(float(int((i * 17 + camera * 131 + frame * 41) % 1279) - 64) / 4.0f);
               if (i % channels == 3) {
-                // Mostly opaque, with holes: in one camera, in every camera at once - where the
-                // blend has nothing to show and stores alpha 0 - and a partial alpha, which has to
-                // reach the canvas as the copy would have rounded it.
+                // Mostly opaque, with holes: in one camera, and in every camera at once, where the
+                // blend has nothing to show and stores alpha 0. Without a pyramid there is a
+                // partial alpha as well, which has to reach the canvas as the copy would have
+                // truncated it. A pyramid gets none: its kernels report every alpha that is
+                // neither 0 nor 255, by the thousand.
                 float alpha = (pixel + camera + frame) % 5 ? 255.0f : 0.0f;
                 if (pixel % 11 == 3)
                   alpha = 0.0f;
-                else if (pixel % 13 == 5)
+                else if (pixel % 13 == 5 && levels <= 1)
                   alpha = 100.5f;
                 host[camera][i] = static_cast<T>(alpha);
               }
             }
           }
+          // Each depth and channel count has a mask of its own: a context that never built the
+          // pyramid it keeps must not find the right one in memory an earlier context freed.
+          const int mask_shift = (cache_mask ? 0 : frame * 11) + channels * 3 + levels;
           for (size_t pixel = 0; pixel < pixels; ++pixel) {
             for (int c = 0; c < Blend::mask_channels; ++c) {
               const size_t i = pixel * Blend::mask_channels + c;
-              float weight = float((i + frame * 11) % 101) / 100.0f;
+              float weight = float((i + mask_shift) % 101) / 100.0f;
               if (pixel % 7 == 0)
                 weight = static_cast<int>(pixel / 7 % N) == c ? 1.0f : 0.0f;
               mask[i] = static_cast<T>(weight);
@@ -1040,27 +1067,51 @@ void check_canvas_blend_is_the_copied_blend(bool compact) {
           CUDA_CHECK(cudaMemcpyAsync(d_mask, mask.data(), mask.size() * sizeof(T), cudaMemcpyHostToDevice, stream));
           CUDA_CHECK(cudaMemsetAsync(d_direct, untouched, canvas_bytes, stream));
           CUDA_CHECK(cudaMemsetAsync(d_copied, untouched, canvas_bytes, stream));
+          CUDA_CHECK(cudaMemsetAsync(d_rebuilt, untouched, canvas_bytes, stream));
           for (int pass = 0; pass < 2; ++pass) {
-            // A compact workspace writes over its first image.
-            for (int camera = 0; camera < N; ++camera)
-              CUDA_CHECK(cudaMemcpyAsync(device[camera], host[camera].data(), bytes, cudaMemcpyHostToDevice, stream));
-            if ((pass == 0) == (frame % 2 == 0)) {
+            upload();
+            if ((pass == 0) == ((frame + channels) % 2 == 0)) {
               ASSERT_EQ(
                   Canvas::to_canvas(
-                      pointers, d_pointers, d_mask, direct_canvas, context.get(), channels, w, h, batch, stream),
+                      pointers,
+                      d_pointers,
+                      d_mask,
+                      direct_canvas,
+                      context.get(),
+                      channels,
+                      w,
+                      h,
+                      batch,
+                      stream,
+                      cache_mask),
                   cudaSuccess);
             } else {
               ASSERT_EQ(
-                  Canvas::to_flat(pointers, d_pointers, d_mask, d_flat, context.get(), channels, w, h, batch, stream),
+                  Canvas::to_flat(
+                      pointers, d_pointers, d_mask, d_flat, context.get(), channels, w, h, batch, stream, cache_mask),
                   cudaSuccess);
               ASSERT_EQ(Canvas::copy(d_flat, copied_canvas, channels, w, h, batch, stream), cudaSuccess);
             }
           }
+          if (uncached) {
+            upload();
+            ASSERT_EQ(
+                Canvas::to_flat(
+                    pointers, d_pointers, d_mask, d_flat, uncached.get(), channels, w, h, batch, stream, false),
+                cudaSuccess);
+            ASSERT_EQ(Canvas::copy(d_flat, rebuilt_canvas, channels, w, h, batch, stream), cudaSuccess);
+          }
           CUDA_CHECK(cudaMemcpyAsync(direct.data(), d_direct, canvas_bytes, cudaMemcpyDeviceToHost, stream));
           CUDA_CHECK(cudaMemcpyAsync(copied.data(), d_copied, canvas_bytes, cudaMemcpyDeviceToHost, stream));
+          CUDA_CHECK(cudaMemcpyAsync(rebuilt.data(), d_rebuilt, canvas_bytes, cudaMemcpyDeviceToHost, stream));
           CUDA_CHECK(cudaStreamSynchronize(stream));
           ASSERT_EQ(std::memcmp(direct.data(), copied.data(), canvas_bytes), 0)
               << "channels=" << channels << " levels=" << levels << " frame=" << frame << " compact=" << compact;
+          if (uncached) {
+            ASSERT_EQ(std::memcmp(direct.data(), rebuilt.data(), canvas_bytes), 0)
+                << "the kept mask pyramid: channels=" << channels << " levels=" << levels << " frame=" << frame
+                << " compact=" << compact;
+          }
           // The comparison would pass on two canvases neither route had written.
           size_t opaque = 0;
           for (size_t i = 0; i < canvas_bytes; ++i)
@@ -1075,6 +1126,7 @@ void check_canvas_blend_is_the_copied_blend(bool compact) {
       CUDA_CHECK(cudaFree(d_pointers));
       CUDA_CHECK(cudaFree(d_direct));
       CUDA_CHECK(cudaFree(d_copied));
+      CUDA_CHECK(cudaFree(d_rebuilt));
       CUDA_CHECK(cudaStreamDestroy(stream));
     }
   }
@@ -1102,6 +1154,16 @@ TEST(CudaBlendCanvasTest, CompactWorkspacesWriteTheCopiedBlend) {
   check_canvas_blend_is_the_copied_blend<__half, 3, Family::Three>(true);
   check_canvas_blend_is_the_copied_blend<float, 4, Family::Many>(true);
   check_canvas_blend_is_the_copied_blend<__half, 6, Family::Many>(true);
+}
+// The stitchers tell the blend its mask does not change. The context then builds the mask pyramid
+// once, in whichever of the two entry points it meets first, and both read it from there on.
+TEST(CudaBlendCanvasTest, KeptMaskPyramidServesBothRoutes) {
+  check_canvas_blend_is_the_copied_blend<float, 2, Family::Two>(false, /*cache_mask=*/true);
+  check_canvas_blend_is_the_copied_blend<__half, 3, Family::Three>(false, /*cache_mask=*/true);
+  check_canvas_blend_is_the_copied_blend<float, 5, Family::Many>(false, /*cache_mask=*/true);
+  check_canvas_blend_is_the_copied_blend<__half, 2, Family::Two>(true, /*cache_mask=*/true);
+  check_canvas_blend_is_the_copied_blend<float, 3, Family::Three>(true, /*cache_mask=*/true);
+  check_canvas_blend_is_the_copied_blend<__half, 4, Family::Many>(true, /*cache_mask=*/true);
 }
 
 // A canvas has to be the size of the blend: the kernels address it by pixel and write all of it.
@@ -1175,6 +1237,124 @@ TEST(CudaBlendCanvasTest, RejectsACanvasOfAnotherSize) {
   CUDA_CHECK(cudaFree(d_image));
   CUDA_CHECK(cudaFree(d_mask));
   CUDA_CHECK(cudaFree(d_canvas));
+}
+
+// The last kernel of a blend stores through the output pointer, at any depth, so a null one is
+// refused before anything is launched or allocated.
+TEST(CudaBlendSmallTest, RejectsANullOutput) {
+  constexpr int w = 16, h = 8, batch = 1, channels = 4;
+  const size_t bytes = static_cast<size_t>(w) * h * batch * channels * sizeof(float);
+  float *d_image = nullptr, *d_mask = nullptr, *d_output = nullptr;
+  CUDA_CHECK(cudaMalloc(&d_image, bytes));
+  CUDA_CHECK(cudaMalloc(&d_mask, bytes));
+  CUDA_CHECK(cudaMalloc(&d_output, bytes));
+  CUDA_CHECK(cudaMemset(d_image, 0, bytes));
+  CUDA_CHECK(cudaMemset(d_mask, 0, bytes));
+  const std::vector<const float*> images = {d_image, d_image};
+  for (int levels : {1, 3}) {
+    SCOPED_TRACE(testing::Message() << "levels=" << levels);
+    CudaBatchLaplacianBlendContext<float> two(w, h, levels, batch);
+    CudaBatchLaplacianBlendContext3<float> three(w, h, levels, batch);
+    CudaBatchLaplacianBlendContextN<float, 2> many(w, h, levels, batch);
+    const auto blend_two = [&](float* output) {
+      return cudaBatchedLaplacianBlendWithContext<float, float>(d_image, d_image, d_mask, output, two, channels, 0);
+    };
+    const auto blend_three = [&](float* output) {
+      return cudaBatchedLaplacianBlendWithContext3<float, float>(
+          d_image, d_image, d_image, d_mask, output, three, channels, 0);
+    };
+    const auto blend_many = [&](float* output) {
+      return cudaBatchedLaplacianBlendWithContextN<float, float, 2, 4>(images, d_mask, output, many, 0);
+    };
+    EXPECT_EQ(blend_two(nullptr), cudaErrorInvalidValue);
+    EXPECT_EQ(blend_three(nullptr), cudaErrorInvalidValue);
+    EXPECT_EQ(blend_many(nullptr), cudaErrorInvalidValue);
+    // Nothing above reached a context, so each is still there for a blend with somewhere to go.
+    EXPECT_FALSE(two.initialized);
+    EXPECT_FALSE(three.initialized);
+    EXPECT_FALSE(many.initialized);
+    EXPECT_EQ(blend_two(d_output), cudaSuccess);
+    EXPECT_EQ(blend_three(d_output), cudaSuccess);
+    EXPECT_EQ(blend_many(d_output), cudaSuccess);
+    CUDA_CHECK(cudaDeviceSynchronize());
+  }
+  CUDA_CHECK(cudaFree(d_image));
+  CUDA_CHECK(cudaFree(d_mask));
+  CUDA_CHECK(cudaFree(d_output));
+}
+
+// -----------------------------------------------------------------------------
+// One level: the blend goes straight to the caller's output and the context keeps none of it.
+namespace {
+// What a diagnostic shows for that level comes from cudaMaterializeLaplacianPyramids(), which
+// runs the blend kernel again over the same images and mask, into a buffer of the context's own.
+// That has to be the output, byte for byte, and each image is its own Laplacian.
+template <typename T>
+void check_one_level_materialize() {
+  constexpr int w = 37, h = 21, batch = 2;
+  for (int channels : {3, 4}) {
+    const size_t pixels = static_cast<size_t>(w) * h;
+    const size_t values = pixels * batch * channels, bytes = values * sizeof(T);
+    std::vector<T> left(values), right(values), mask(pixels), output(values), level(values);
+    for (size_t i = 0; i < values; ++i) {
+      left[i] = static_cast<T>(float((i * 17 + 5) % 1024) / 4.0f);
+      right[i] = static_cast<T>(float((i * 31 + 9) % 1024) / 4.0f);
+      if (channels == 4 && i % 4 == 3) {
+        left[i] = static_cast<T>(float(i % 5 ? 255 : 0));
+        right[i] = static_cast<T>(float(i % 7 ? 255 : 0));
+      }
+    }
+    for (size_t i = 0; i < mask.size(); ++i)
+      mask[i] = static_cast<T>(float(i % 101) / 100.0f);
+    T *d_left = nullptr, *d_right = nullptr, *d_mask = nullptr, *d_output = nullptr;
+    cudaStream_t stream;
+    CUDA_CHECK(cudaStreamCreate(&stream));
+    CUDA_CHECK(cudaMalloc(&d_left, bytes));
+    CUDA_CHECK(cudaMalloc(&d_right, bytes));
+    CUDA_CHECK(cudaMalloc(&d_mask, mask.size() * sizeof(T)));
+    CUDA_CHECK(cudaMalloc(&d_output, bytes));
+    CUDA_CHECK(cudaMemcpy(d_left, left.data(), bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_right, right.data(), bytes, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_mask, mask.data(), mask.size() * sizeof(T), cudaMemcpyHostToDevice));
+    {
+      CudaBatchLaplacianBlendContext<T> context(w, h, 1, batch);
+      ASSERT_EQ(
+          (cudaBatchedLaplacianBlendWithContext<T, float>(
+              d_left, d_right, d_mask, d_output, context, channels, stream, false)),
+          cudaSuccess);
+      ASSERT_EQ(context.allocation_size, 0u);
+      ASSERT_EQ(context.d_blend[0], nullptr);
+      ASSERT_EQ((cudaMaterializeLaplacianPyramids<T, float>(context, channels, stream)), cudaSuccess);
+      // The blended level and a Laplacian for each image, every one the size of the images.
+      ASSERT_EQ(context.allocation_size, 3 * bytes);
+      ASSERT_NE(context.d_blend[0], nullptr);
+      ASSERT_NE(context.d_blend[0], d_output);
+      const auto expect_level = [&](const T* d_level, const std::vector<T>& expected, const char* what) {
+        CUDA_CHECK(cudaMemcpyAsync(level.data(), d_level, bytes, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        EXPECT_EQ(std::memcmp(level.data(), expected.data(), bytes), 0) << what << ", channels=" << channels;
+      };
+      CUDA_CHECK(cudaMemcpyAsync(output.data(), d_output, bytes, cudaMemcpyDeviceToHost, stream));
+      expect_level(context.d_blend[0], output, "blend");
+      expect_level(context.d_lap1[0], left, "lap1");
+      expect_level(context.d_lap2[0], right, "lap2");
+      // The buffers stay with the context, so a second call has nothing to allocate.
+      ASSERT_EQ((cudaMaterializeLaplacianPyramids<T, float>(context, channels, stream)), cudaSuccess);
+      ASSERT_EQ(context.allocation_size, 3 * bytes);
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+    CUDA_CHECK(cudaFree(d_left));
+    CUDA_CHECK(cudaFree(d_right));
+    CUDA_CHECK(cudaFree(d_mask));
+    CUDA_CHECK(cudaFree(d_output));
+    CUDA_CHECK(cudaStreamDestroy(stream));
+  }
+}
+} // namespace
+
+TEST(CudaBlendSmallTest, OneLevelMaterializeRebuildsTheBlend) {
+  check_one_level_materialize<float>();
+  check_one_level_materialize<__half>();
 }
 #endif
 

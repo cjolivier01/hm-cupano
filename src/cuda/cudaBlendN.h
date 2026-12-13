@@ -31,6 +31,10 @@ struct CudaBatchLaplacianBlendContextN {
   // image and its pyramid. The other images are only read, and their levels are written by the
   // downsample alone, each call, inside each image's extent. The stitcher counts on the first of
   // those to leave their scratch uncleared between frames.
+  //
+  // With one level there is no pyramid to run over and not even the first image is written: the
+  // blend reads the images and writes the output. The stitcher counts on that too, and leaves
+  // the first image's scratch uncleared after a one-level blend that wrote the canvas.
   const bool reuseInputs;
   // Where each image can be non-zero at full resolution, one entry per image.
   //
@@ -210,7 +214,8 @@ cudaError_t cudaBatchedLaplacianBlendN(
  *
  * @param d_imagePtrs Device pointers to each input batch image array.
  * @param d_mask      Device pointer to mask array H×W×N_IMAGES.
- * @param d_output    Device pointer for output array batch×H×W×CHANNELS.
+ * @param d_output    Device pointer for output array batch×H×W×CHANNELS. A null one is refused
+ *                    with cudaErrorInvalidValue.
  * @param context     Pre-initialized CudaBatchLaplacianBlendContextN.
  * @param stream      CUDA stream to use.
  * @param cacheMaskPyramid Whether to reuse derived mask levels while the mask pointer is unchanged.

@@ -1534,6 +1534,10 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
     CudaBatchLaplacianBlendContextN<T, N_IMAGES>& context,
     cudaStream_t stream,
     bool cacheMaskPyramid) {
+  // The last kernel stores through this pointer, and a store that faults on the device comes
+  // back, if at all, from some later call.
+  if (!d_output)
+    return cudaErrorInvalidValue;
   return laplacian_blend_with_context_n<T, F_T, N_IMAGES, CHANNELS, T*>(
       d_imagePtrs, d_mask, d_output, context, stream, cacheMaskPyramid);
 }
