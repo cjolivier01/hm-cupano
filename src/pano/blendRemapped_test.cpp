@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <climits>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -738,37 +739,91 @@ TEST(BlendRemappedTest, TheResultGoesWhereTheCanvasCanTakeIt) {
   check_the_result_goes_where_the_canvas_can_take_it<float4, float4, float4>();
 }
 
-// A stitcher's maps can be views of wider images, whose rows are not one run of memory. The
-// table of such maps is the table of the same maps packed.
-TEST(BlendRemappedTest, ATableReadsMapsThatAreViews) {
-  const Rig rig = warped_rig(2);
+// The table is built from the maps as a stitcher uploads them: CV_16U, a camera's two the same
+// size, each one run of rows. Any others get no table, and nothing is thrown: a stitcher without
+// a table remaps first, which is what it did with such maps before there were tables.
+TEST(BlendRemappedTest, NoTableFromMapsThatAreNotAsUploaded) {
+  const Rig rig = warped_rig(3);
   cv::Mat mask;
   two_camera_masks(rig.masks).whole_seam_mask_image.convertTo(mask, CV_32F);
-  std::vector<cv::Point> positions;
-  for (const Camera& c : rig.cameras)
-    positions.emplace_back(c.x, c.y);
+  const std::vector<cv::Mat> xs = {rig.masks.img_col[0], rig.masks.img_col[1]};
+  const std::vector<cv::Mat> ys = {rig.masks.img_row[0], rig.masks.img_row[1]};
+  const std::vector<cv::Point> positions = {
+      cv::Point(rig.cameras[0].x, rig.cameras[0].y), cv::Point(rig.cameras[1].x, rig.cameras[1].y)};
+  const auto table = [&](const std::vector<cv::Mat>& x, const std::vector<cv::Mat>& y, std::vector<cv::Point> at) {
+    Taps taps;
+    EXPECT_NO_THROW(taps = upload_lone_taps(mask, cudaLoneCameraMap, x, y, at));
+    return taps;
+  };
+  ASSERT_TRUE(table(xs, ys, positions) != nullptr);
+
+  // Each stand-in is at least the size of the map it replaces, so a table built from one all the
+  // same would read inside it. A view of a wider image, whose rows are not one run of memory:
   const auto view_of = [](const cv::Mat& map) {
     cv::Mat wide(map.rows + 3, map.cols + 6, CV_16U, cv::Scalar(4321));
     const cv::Rect inside(2, 1, map.cols, map.rows);
     map.copyTo(wide(inside));
     return cv::Mat(wide(inside));
   };
-  std::vector<cv::Mat> views_x, views_y;
-  for (size_t i = 0; i < rig.cameras.size(); ++i) {
-    views_x.push_back(view_of(rig.masks.img_col[i]));
-    views_y.push_back(view_of(rig.masks.img_row[i]));
-    ASSERT_FALSE(views_x.back().isContinuous());
-    ASSERT_FALSE(views_y.back().isContinuous());
-  }
-  const Taps packed = upload_lone_taps(mask, cudaLoneCameraMap, rig.masks.img_col, rig.masks.img_row, positions);
-  const Taps viewed = upload_lone_taps(mask, cudaLoneCameraMap, views_x, views_y, positions);
-  ASSERT_EQ(packed->size(), viewed->size());
-  std::vector<int> expected(packed->size() / sizeof(int)), actual(expected.size());
-  ASSERT_EQ(cudaSuccess, cudaMemcpy(expected.data(), packed->data(), packed->size(), cudaMemcpyDeviceToHost));
-  ASSERT_EQ(cudaSuccess, cudaMemcpy(actual.data(), viewed->data(), viewed->size(), cudaMemcpyDeviceToHost));
-  EXPECT_EQ(expected, actual);
-  // A table without a tap in it would agree with any other.
-  EXPECT_GT(std::count_if(expected.begin(), expected.end(), [](int tap) { return tap != kNoLoneTap; }), 0);
+  const auto taller = [](const cv::Mat& map) {
+    cv::Mat out(map.rows + 1, map.cols, CV_16U, cv::Scalar(0));
+    map.copyTo(out.rowRange(0, map.rows));
+    return out;
+  };
+  const auto as_float = [](const cv::Mat& map) {
+    cv::Mat out;
+    map.convertTo(out, CV_32F);
+    return out;
+  };
+  ASSERT_FALSE(view_of(xs[0]).isContinuous());
+  const std::vector<std::pair<const char*, std::function<cv::Mat(const cv::Mat&)>>> changes = {
+      {"a view", view_of}, {"another size", taller}, {"another element type", as_float}};
+  for (const auto& [what, change] : changes)
+    for (int camera = 0; camera < 2; ++camera)
+      for (bool rows : {false, true}) {
+        SCOPED_TRACE(::testing::Message() << what << ", camera " << camera << (rows ? ", row map" : ", column map"));
+        std::vector<cv::Mat> x = xs, y = ys;
+        cv::Mat& map = (rows ? y : x)[camera];
+        map = change(map);
+        EXPECT_TRUE(table(x, y, positions) == nullptr);
+      }
+  // A list longer than the others.
+  std::vector<cv::Mat> more_x = xs, more_y = ys;
+  more_x.push_back(rig.masks.img_col[2]);
+  more_y.push_back(rig.masks.img_row[2]);
+  std::vector<cv::Point> more_positions = positions;
+  more_positions.emplace_back(rig.cameras[2].x, rig.cameras[2].y);
+  EXPECT_TRUE(table(xs, more_y, positions) == nullptr);
+  EXPECT_TRUE(table(xs, ys, more_positions) == nullptr);
+  EXPECT_TRUE(table(more_x, more_y, positions) == nullptr);
+
+  // A stitcher over such maps is built as it was before, without a table and without an exception.
+  const BlendSettings one_level(1);
+  const auto expect_no_table = [](auto& pano) {
+    EXPECT_TRUE(pano.status().ok()) << pano.status().message();
+    EXPECT_TRUE(pano.blend_taps() == nullptr);
+  };
+  const auto two = [&] {
+    ControlMasks m = two_camera_masks(warped_rig(2).masks);
+    m.img2_row = taller(m.img2_row);
+    Pano2<uchar4, float4> pano(kBatch, one_level, m, true, /*minimize_blend=*/false);
+    expect_no_table(pano);
+  };
+  const auto three = [&] {
+    ControlMasks3 m = three_camera_masks(rig.masks);
+    m.img1_row = taller(m.img1_row);
+    Pano3<uchar4, float4> pano(kBatch, one_level, m, true, 0, /*minimize_blend=*/false);
+    expect_no_table(pano);
+  };
+  const auto four = [&] {
+    ControlMasksN m = warped_rig(4).masks;
+    m.img_row[3] = taller(m.img_row[3]);
+    PanoN<uchar4, float4> pano(kBatch, one_level, m, /*minimize_blend=*/false, true);
+    expect_no_table(pano);
+  };
+  EXPECT_NO_THROW(two());
+  EXPECT_NO_THROW(three());
+  EXPECT_NO_THROW(four());
 }
 
 //------------------------------------------------------------------------------
