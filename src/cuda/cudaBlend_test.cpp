@@ -562,7 +562,9 @@ void check_image_extents_bound_the_pyramid(bool compact) {
 // Once latched, an extent may shrink - the levels are then built wider than they need be - but
 // not grow: the levels are zero outside the old one, and the blend refuses rather than read them.
 // A refused call leaves the context as it found it, so the next blend comes out as it would from
-// a context that was never refused anything.
+// a context that was never refused anything. A smaller extent is not latched in its turn: the
+// levels go on being built over the first one, so a frame that honours the smaller extent blends
+// as it would from a new context too, whatever the frame before it left in the levels.
 template <typename T, int N, Family family>
 void check_extents_cannot_grow(bool compact) {
   using Blend = ExtentBlend<T, N, family>;
@@ -634,38 +636,66 @@ void check_extents_cannot_grow(bool compact) {
           Blend::run(pointers, d_final_mask, d_output, context, channels, stream, cache_mask), cudaErrorInvalidValue);
       context.imageExtents[N - 1] = latched;
     }
-    // Images with something in every pixel of the latched extent and nothing outside it, through
-    // the context all of the above happened to and through one that has seen none of it. A
-    // compact workspace writes over its first image, so each blend gets its own upload.
-    std::array<std::vector<T>, N> host;
+    // Images with something in every pixel of the latched extent and nothing outside it, and the
+    // same images with nothing outside a smaller extent either.
+    const ImageExtent smaller{16, 12, 32, 24};
+    std::array<std::vector<T>, N> host, cropped;
     for (int i = 0; i < N; ++i) {
       host[i].assign(pixels * channels, static_cast<T>(0.0f));
+      cropped[i] = host[i];
       for (int y = latched.y0; y < latched.y1; ++y) {
         for (int x = latched.x0; x < latched.x1; ++x) {
           const size_t pixel = static_cast<size_t>(y) * w + x;
-          for (int c = 0; c < channels; ++c)
-            host[i][pixel * channels + c] =
-                static_cast<T>(c == 3 ? 255.0f : float((pixel * 7 + i * 131 + c * 29) % 251 + 1));
+          for (int c = 0; c < channels; ++c) {
+            const size_t at = pixel * channels + c;
+            host[i][at] = static_cast<T>(c == 3 ? 255.0f : float((pixel * 7 + i * 131 + c * 29) % 251 + 1));
+            if (extent_contains(smaller, x, y))
+              cropped[i][at] = host[i][at];
+          }
         }
       }
     }
-    const auto upload = [&]() {
-      for (int i = 0; i < N; ++i)
-        CUDA_CHECK(cudaMemcpyAsync(device[i], host[i].data(), bytes, cudaMemcpyHostToDevice, stream));
+    // A compact workspace writes over its first image, so each blend gets its own upload. `shrunk`
+    // is the image that gets its cropped frame, if any.
+    const auto upload = [&](int shrunk) {
+      for (int i = 0; i < N; ++i) {
+        const std::vector<T>& image = i == shrunk ? cropped[i] : host[i];
+        CUDA_CHECK(cudaMemcpyAsync(device[i], image.data(), bytes, cudaMemcpyHostToDevice, stream));
+      }
     };
-    typename Blend::Context fresh(w, h, levels, batch, compact);
-    for (int i = 0; i < N; ++i)
-      fresh.imageExtents[i] = latched;
-    upload();
-    ASSERT_EQ(Blend::run(pointers, d_final_mask, d_output, context, channels, stream, cache_mask), cudaSuccess);
-    upload();
-    ASSERT_EQ(Blend::run(pointers, d_final_mask, d_expected, fresh, channels, stream, cache_mask), cudaSuccess);
-    std::vector<T> blended(pixels * channels), expected(pixels * channels);
-    CUDA_CHECK(cudaMemcpyAsync(blended.data(), d_output, bytes, cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaMemcpyAsync(expected.data(), d_expected, bytes, cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-    EXPECT_EQ(std::memcmp(blended.data(), expected.data(), bytes), 0)
-        << "a context that refused a blend no longer blends like a new one, compact=" << compact;
+    // One frame through the context all of the above happened to and through one that has seen
+    // none of it and knows the latched extents only.
+    const auto expect_blends_like_a_new_context = [&](int shrunk) {
+      typename Blend::Context fresh(w, h, levels, batch, compact);
+      for (int i = 0; i < N; ++i)
+        fresh.imageExtents[i] = latched;
+      upload(shrunk);
+      ASSERT_EQ(Blend::run(pointers, d_final_mask, d_output, context, channels, stream, cache_mask), cudaSuccess);
+      upload(shrunk);
+      ASSERT_EQ(Blend::run(pointers, d_final_mask, d_expected, fresh, channels, stream, cache_mask), cudaSuccess);
+      std::vector<T> blended(pixels * channels), expected(pixels * channels);
+      CUDA_CHECK(cudaMemcpyAsync(blended.data(), d_output, bytes, cudaMemcpyDeviceToHost, stream));
+      CUDA_CHECK(cudaMemcpyAsync(expected.data(), d_expected, bytes, cudaMemcpyDeviceToHost, stream));
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      EXPECT_EQ(std::memcmp(blended.data(), expected.data(), bytes), 0);
+    };
+    {
+      SCOPED_TRACE(testing::Message() << N << " images, compact=" << compact << ", after the refused blends");
+      expect_blends_like_a_new_context(-1);
+    }
+    // Each image in turn is told it has shrunk and handed a frame that is zero outside the
+    // smaller extent, straight after a frame that filled the latched one. Levels built inside the
+    // smaller extent only would keep the earlier frame around them.
+    for (int i = 0; i < N; ++i) {
+      SCOPED_TRACE(testing::Message() << N << " images, compact=" << compact << ", image " << i << " shrunk");
+      context.imageExtents[i] = smaller;
+      expect_blends_like_a_new_context(i);
+      context.imageExtents[i] = latched;
+    }
+    {
+      SCOPED_TRACE(testing::Message() << N << " images, compact=" << compact << ", back at the latched extent");
+      expect_blends_like_a_new_context(-1);
+    }
   }
   for (T* p : device)
     CUDA_CHECK(cudaFree(p));
