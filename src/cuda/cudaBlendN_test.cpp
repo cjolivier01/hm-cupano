@@ -694,11 +694,16 @@ void check_unweighted_image_has_no_say_n() {
 // the pixel over at every level. The colours are small integers and every weight is dyadic, so
 // each of those steps is exact.
 //
-// The holes have odd edges, so they cut 2x2 blocks at every level. They stay 32 pixels or more
-// from the cells the seams fall in at the coarsest level: a transparent image that has part of
-// the weight leaves the others' weights to be renormalized, and that quotient need not be exact.
-// One hole is in every image at once: around it the reconstruction's upsample has neighbours it
-// must not keep either.
+// What the upsample has to get right is a neighbour it drops that carried weight. That takes a
+// valid pixel at an odd coordinate whose next 2x2 block lies wholly inside a hole, so the hole's
+// left or top edge has to be even at that level. Most of the holes have odd edges and get there
+// a level or two down. The hole that is in every image at once has both even, so the first step
+// down already drops such a neighbour: in the Laplacian of the image that has the weight, and in
+// the reconstruction, whose upsample finds no image at all inside that hole.
+//
+// The holes stay 32 pixels or more from the cells the seams fall in at the coarsest level: a
+// transparent image that has part of the weight leaves the others' weights to be renormalized,
+// and that quotient need not be exact.
 template <typename T>
 void check_constant_colour_survives_holes_n() {
   constexpr int n = 4, w = 432, h = 52, channels = 4;
@@ -710,7 +715,7 @@ void check_constant_colour_survives_holes_n() {
   };
   constexpr Hole kHoles[] = {
       {9, 7, 27, 25, 0b0001}, // image 0, where it has all the weight
-      {29, 27, 43, 45, 0b1111}, // every image: nothing covers this
+      {30, 28, 43, 45, 0b1111}, // every image: nothing covers this. Even left and top edges.
       {131, 11, 149, 33, 0b0010}, // image 1, where it has all the weight
       {151, 35, 169, 49, 0b1101}, // the other three, where they have none
       {251, 9, 269, 31, 0b0100}, // image 2, where it has all the weight

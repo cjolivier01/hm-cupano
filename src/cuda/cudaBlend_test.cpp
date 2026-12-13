@@ -993,9 +993,14 @@ void check_unweighted_camera_has_no_say_2() {
 // weight handing the pixel over at every level. The colours are small integers and every weight
 // is dyadic, so each of those steps is exact.
 //
-// The holes have odd edges, so they cut 2x2 blocks at every level, and they stay clear of the
-// seam. One of them is in both images at once: around it the reconstruction's upsample has
-// neighbours it must not keep either.
+// What the upsample has to get right is a neighbour it drops that carried weight. That takes a
+// valid pixel at an odd coordinate whose next 2x2 block lies wholly inside a hole, so the hole's
+// left or top edge has to be even at that level. Most of the holes have odd edges and get there
+// a level or two down. The hole that is in both images at once has both even, so the first step
+// down already drops such a neighbour: in the Laplacian of the image that has the weight, and in
+// the reconstruction, whose upsample finds neither image inside that hole.
+//
+// The holes stay clear of the seam.
 template <typename T>
 void check_constant_colour_survives_holes_2() {
   constexpr int w = 176, h = 52, seam = 83, channels = 4;
@@ -1006,7 +1011,7 @@ void check_constant_colour_survives_holes_2() {
   };
   constexpr Hole kHoles[] = {
       {9, 7, 27, 25, true, false}, // image 1, where it has all the weight
-      {29, 27, 43, 45, true, true}, // both: nothing covers this
+      {30, 28, 43, 45, true, true}, // both: nothing covers this. Even left and top edges.
       {131, 11, 149, 33, false, true}, // image 2, where it has all the weight
       {151, 35, 169, 49, true, false}, // image 1, where it has none
   };
