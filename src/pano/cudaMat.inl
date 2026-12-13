@@ -87,8 +87,8 @@ CudaMat<T>::CudaMat(const cv::Mat& mat, bool copy, std::optional<cudaStream_t> s
   size_t total_size = mat.total() * expectedElemSize;
   // Allocate memory on the device (GPU).
   allocate(total_size);
-  // Verify that the cv::Mat data is stored in continuous memory.
-  assert(mat.isContinuous());
+  // The copy reads the cv::Mat's data as one run of rows. Without a copy nothing reads it.
+  assert(!copy || mat.isContinuous());
   // If requested, copy the image data from host to device.
   if (copy) {
     if (stream_) {
