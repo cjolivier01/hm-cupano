@@ -335,11 +335,12 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
   // Which camera owns a pixel and where its maps put the pixel are the same every frame, so the
   // seam map's lone-tap table holds both, and the remap reads a tap and a frame pixel where it
   // would read the seam map, two map entries and the pixel. Frames too large for a tap to
-  // address go by the seam map and the maps.
+  // address go by the seam map and the maps, and so does a canvas that is not the table's size.
   const auto render_hard_seam = [&]() -> CudaStatus {
     if constexpr (kHardSeamTaps<T_input, T_pipeline>) {
       const std::array<CudaSurface<T_input>, 2> frames = {inputs[0]->surface(), inputs[1]->surface()};
-      if (stitch_context.cudaHardSeamTaps && hard_seam_taps_cover(frames.data(), 2)) {
+      if (hard_seam_taps_fit(stitch_context.cudaHardSeamTaps.get(), *canvas) &&
+          hard_seam_taps_cover(frames.data(), 2)) {
         return CudaStatus(
             batched_remap_hard_seam_taps<T_input, T_pipeline>(
                 frames.data(),

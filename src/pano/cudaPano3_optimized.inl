@@ -35,10 +35,11 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano3<T_pipeline, T
   // No canvas clear: the two paths that used to need one - a hard seam, and the hard baseline
   // under minimized blending - both remap over the whole canvas with a kernel that writes every
   // pixel, black where the owning camera has no valid source: the tapped one where this stitcher
-  // has the seam map's lone-tap table for these frames, launchFusedRemapHardSeam3 otherwise.
+  // has the seam map's lone-tap table for these frames and this canvas, launchFusedRemapHardSeam3
+  // otherwise.
   const std::array<const CudaMat<T_input>*, 3> inputs = {&inputImage0, &inputImage1, &inputImage2};
   const auto render_hard_seam = [&]() -> CudaStatus {
-    if (detail3::hard_seam_reads_taps<T_pipeline, T_compute, T_input>(stitch_context, inputs))
+    if (detail3::hard_seam_reads_taps<T_pipeline, T_compute, T_input>(stitch_context, inputs, *canvas))
       return detail3::render_hard_seam_from_taps(stitch_context, inputs, *canvas, stream);
     return launchFusedRemapHardSeam3(
         inputImage0,

@@ -700,14 +700,16 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPanoN<T_pipeline, T
   // seam map's lone-tap table holds both, and the remap reads a tap and a frame pixel where it
   // would read the seam map, the camera's grid, two map entries and the pixel. That kernel takes
   // the frames by value; the one that goes by the seam map and the maps, which is the one for
-  // frames too large for a tap to address, reads them from a device array uploaded every frame.
+  // frames too large for a tap to address and for a canvas that is not the table's size, reads
+  // them from a device array uploaded every frame.
   const auto render_hard_seam = [&]() -> CudaStatus {
     std::vector<CudaSurface<T_input>> h_inputs(stitch_context_->n_images);
     for (int i = 0; i < stitch_context_->n_images; ++i) {
       h_inputs[i] = inputs[i]->surface();
     }
     if constexpr (kHardSeamTaps<T_input, T_pipeline>) {
-      if (stitch_context_->cudaHardSeamTaps && hard_seam_taps_cover(h_inputs.data(), stitch_context_->n_images)) {
+      if (hard_seam_taps_fit(stitch_context_->cudaHardSeamTaps.get(), *canvas) &&
+          hard_seam_taps_cover(h_inputs.data(), stitch_context_->n_images)) {
         return CudaStatus(
             batched_remap_hard_seam_taps<T_input, T_pipeline>(
                 h_inputs.data(),

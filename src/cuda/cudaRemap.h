@@ -182,7 +182,10 @@ inline bool hard_seam_taps_cover(const CudaSurface<T>* frames, int n_images) {
  *                 memory; they go to the kernel by value.
  * @param n_images How many. The frames have to satisfy hard_seam_taps_cover(), or this returns
  *                 cudaErrorInvalidValue.
- * @param d_taps   [dest.height x dest.width], on the device.
+ * @param d_taps   [dest.height x dest.width], on the device. The kernel finds a pixel's tap at
+ *                 `y * dest.width + x` and is not told the table's size: a caller whose table
+ *                 was built for another canvas must not come here (hard_seam_taps_fit(),
+ *                 cudaMat.h).
  */
 template <typename T, typename T_out = T>
 cudaError_t batched_remap_hard_seam_taps(

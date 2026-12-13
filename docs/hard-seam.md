@@ -29,6 +29,16 @@ or higher than 16384 (`kLoneTapCoordLimit`): a map entry the table has no bits f
 every frame, which is what the table takes it to be. `hard_seam_taps_cover()` checks the frames of
 each call, and the stitchers render from the seam map and the remap maps when it fails.
 
+The canvas is checked on each call as well. The table has a tap for each pixel of the panorama and
+the kernel finds a canvas pixel's tap at `y * canvas_width + x`, so on a canvas of another width it
+would read other pixels' taps, and on one with more pixels it would read past the table. The
+stitchers take the route only into a canvas of the table's width and height
+(`hard_seam_taps_fit()`, `cudaMat.h`), padded rows or not. Any other canvas is rendered from the
+seam map and the remap maps and gets the bytes it got before there were tables: the panorama over
+black rows, for one of the panorama's width that is higher. Those kernels read the seam map by the
+canvas's width too, so a canvas of another width is no more right than it was; see
+[low-memory stitching](low-memory-stitching.md).
+
 The other kernels stay for three more cases. A tap numbers eight cameras and the kernel is compiled
 for two to eight, so `upload_hard_seam_taps()` returns no table for any other number, and an
 N-camera stitcher of one camera or of more than eight renders from the seam map. Like

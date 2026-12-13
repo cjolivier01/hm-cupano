@@ -408,6 +408,14 @@ std::unique_ptr<CudaMat<typename Pano::Pipeline>> dirty_canvas(const Pano& pano)
   return canvas;
 }
 
+// The same, of any size.
+template <class Pano>
+std::unique_ptr<CudaMat<typename Pano::Pipeline>> dirty_canvas(const Pano&, int width, int height) {
+  auto canvas = std::make_unique<CudaMat<typename Pano::Pipeline>>(kBatch, width, height);
+  EXPECT_EQ(cudaSuccess, cudaMemset(canvas->data(), 0xA5, canvas->size()));
+  return canvas;
+}
+
 // A canvas larger than the panorama, which no blend writes directly: the result is staged in the
 // stitcher's scratch and copied.
 template <class Pano>
@@ -2085,5 +2093,227 @@ TEST(HardSeamTapsTest, AStitcherOverMapsThatAreNotAsUploadedHasNoTable) {
   EXPECT_NO_THROW(two());
   EXPECT_NO_THROW(three());
   EXPECT_NO_THROW(four());
+}
+
+//------------------------------------------------------------------------------
+// The hard seam: what the table is not for
+//------------------------------------------------------------------------------
+
+// Three stitchers over one rig. The first keeps its table, the second has none, and the third
+// has a table that names no camera anywhere, which leaves black wherever it is read. Where the
+// table is not to be read all three have to return the same bytes, and the third says the most:
+// read, its table would have left the canvas black.
+template <class Pano>
+void part_the_tables(Pano& kept, Pano& removed, Pano& emptied) {
+  for (Pano* pano : {&kept, &removed, &emptied}) {
+    ASSERT_TRUE(pano->status().ok()) << pano->status().message();
+    ASSERT_TRUE(pano->hard_seam_taps() != nullptr);
+    // A stitcher's table is the size of its panorama.
+    ASSERT_EQ(pano->canvas_width(), pano->hard_seam_taps()->width());
+    ASSERT_EQ(pano->canvas_height(), pano->hard_seam_taps()->height());
+  }
+  removed.hard_seam_taps().reset();
+  emptied.hard_seam_taps() = std::make_unique<CudaMat<int>>(
+      cv::Mat(emptied.canvas_height(), emptied.canvas_width(), CV_32S, cv::Scalar(kNoLoneTap)));
+}
+
+// The bytes a stitcher leaves in a canvas it is handed, or none where it fails.
+template <class Pano, class Inputs, class Run>
+std::vector<unsigned char> stitched_into(
+    Pano& pano,
+    const Inputs& inputs,
+    Run run,
+    std::unique_ptr<CudaMat<typename Pano::Pipeline>> canvas) {
+  auto result = run(pano, inputs, nullptr, std::move(canvas));
+  EXPECT_TRUE(result.ok()) << result.status().message();
+  if (!result.ok())
+    return {};
+  EXPECT_EQ(cudaSuccess, cudaDeviceSynchronize());
+  return bytes_of(*result.ConsumeValueOrDie());
+}
+
+// Two blank canvases agree as well, so a comparison wants one of them to hold a picture.
+bool holds_a_picture(const std::vector<unsigned char>& bytes) {
+  return std::count_if(bytes.begin(), bytes.end(), [](unsigned char v) { return v != 0; }) >
+      static_cast<long>(bytes.size() / 4);
+}
+
+// A canvas that is not the table's size. The table holds a tap for each pixel of the panorama and
+// the kernel finds a pixel's tap by the canvas's own width, so on a canvas of another width it
+// would read other pixels' taps and on one with more pixels it would read past the table. Such a
+// canvas goes by the seam map and the remap maps (hard_seam_taps_fit()), as it did before there
+// were tables.
+//
+// Three of them, which differ from the table in height alone, in width alone and in both. One has
+// the panorama's width and a row more, which is what a caller whose surface height is rounded up
+// hands in: it gets the panorama and black under it, the row being outside every camera's grid.
+// One is a column narrower, and one a column wider and a row shorter. Those two are wrong under
+// any kernel, since the seam map is read by the canvas's width as well, but it is the same wrong,
+// and having no more pixels than the panorama they have every label they read inside the map.
+template <typename T_input, class Pano, class Run>
+void expect_another_canvas_goes_by_the_seam_map(
+    Pano& kept,
+    Pano& removed,
+    Pano& emptied,
+    const std::vector<Camera>& cameras,
+    Run run) {
+  using Pixel = typename Pano::Pipeline;
+  part_the_tables(kept, removed, emptied);
+  ASSERT_FALSE(::testing::Test::HasFatalFailure());
+  const int width = kept.canvas_width(), height = kept.canvas_height();
+  struct Size {
+    const char* name;
+    int width, height;
+  };
+  const Size sizes[] = {
+      {"a row more", width, height + 1},
+      {"a column narrower", width - 1, height},
+      {"a column wider and a row shorter", width + 1, height - 1}};
+  ASSERT_LE(sizes[2].width * sizes[2].height, width * height);
+  for (int frame = 0; frame < 2; ++frame) {
+    SCOPED_TRACE(::testing::Message() << "frame " << frame);
+    Frames<T_input> inputs;
+    inputs.fill(cameras, frame, frames_for(kept, true));
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    // The panorama as the seam map renders it, in a canvas of its own size.
+    const std::vector<unsigned char> panorama = stitched_into(removed, inputs.ptrs, run, dirty_canvas(removed));
+    ASSERT_EQ(static_cast<size_t>(kBatch) * width * height * sizeof(Pixel), panorama.size());
+    for (const Size& size : sizes) {
+      SCOPED_TRACE(size.name);
+      const auto into = [&](Pano& pano) {
+        return stitched_into(pano, inputs.ptrs, run, dirty_canvas(pano, size.width, size.height));
+      };
+      const std::vector<unsigned char> with_table = into(kept), without = into(removed), with_no_taps = into(emptied);
+      ASSERT_EQ(static_cast<size_t>(kBatch) * size.width * size.height * sizeof(Pixel), without.size());
+      EXPECT_TRUE(holds_a_picture(without));
+      EXPECT_TRUE(with_table == without) << "the stitcher with a table wrote other bytes than the seam map gives";
+      EXPECT_TRUE(with_no_taps == without) << "a table was read for a canvas that is not its size";
+      if (size.width != width)
+        continue;
+      const size_t row = static_cast<size_t>(width) * sizeof(Pixel);
+      for (int image = 0; image < kBatch; ++image) {
+        const unsigned char* rows = &without[static_cast<size_t>(image) * size.height * row];
+        EXPECT_EQ(0, std::memcmp(rows, &panorama[static_cast<size_t>(image) * height * row], height * row))
+            << "image " << image << " does not start with the panorama";
+        EXPECT_TRUE(std::all_of(rows + height * row, rows + size.height * row, [](unsigned char v) { return v == 0; }))
+            << "image " << image << " is not black under the panorama";
+      }
+    }
+    // The route is chosen for each canvas. Handed one of the table's size again, the same
+    // stitchers read their tables.
+    EXPECT_TRUE(stitched_into(kept, inputs.ptrs, run, dirty_canvas(kept)) == panorama);
+    EXPECT_FALSE(stitched_into(emptied, inputs.ptrs, run, dirty_canvas(emptied)) == panorama)
+        << "the table of no taps was not read for a canvas of its size";
+  }
+}
+
+// A canvas of the panorama's size whose rows are padded is the table's size, and the kernel
+// addresses it a pixel at a time, so it is rendered from the table like any other: the stitcher
+// with a table of no taps leaves it black. Pixel for pixel it holds what the seam map gives. The
+// bytes between its rows are the caller's: the tapped kernel stores pixels and nothing else. Of
+// the kernels that go by the seam map only the three-camera reference route writes them, with
+// the clear that covers the whole buffer.
+template <typename T_input, class Pano, class Run>
+void expect_padded_rows_get_the_seam_maps_pixels(
+    Pano& kept,
+    Pano& removed,
+    Pano& emptied,
+    const std::vector<Camera>& cameras,
+    Run run) {
+  using Pixel = typename Pano::Pipeline;
+  part_the_tables(kept, removed, emptied);
+  ASSERT_FALSE(::testing::Test::HasFatalFailure());
+  const int width = kept.canvas_width(), height = kept.canvas_height();
+  // Outside this the hard seam is all there is.
+  const cv::Rect blended = kept.minimizes_blend() ? kept.write_roi_canvas() : cv::Rect();
+  ASSERT_LT(blended.area(), width * height * 3 / 4);
+  Frames<T_input> inputs;
+  inputs.fill(cameras, 0, frames_for(kept, true));
+  ASSERT_FALSE(::testing::Test::HasFatalFailure());
+  std::vector<std::unique_ptr<CudaMat<unsigned char>>> rows;
+  const auto into = [&](Pano& pano) { return stitched_into(pano, inputs.ptrs, run, padded_canvas(pano, rows)); };
+  const std::vector<unsigned char> with_table = into(kept), without = into(removed), with_no_taps = into(emptied);
+  const size_t pixels = static_cast<size_t>(width) * sizeof(Pixel), pitch = pixels + 5 * sizeof(Pixel);
+  ASSERT_EQ(pitch * height * kBatch, with_table.size());
+  ASSERT_EQ(with_table.size(), without.size());
+  ASSERT_EQ(with_table.size(), with_no_taps.size());
+  long other_pixels = 0, written_padding = 0, lit = 0, picture = 0;
+  for (int image = 0; image < kBatch; ++image)
+    for (int y = 0; y < height; ++y) {
+      const size_t at = (static_cast<size_t>(image) * height + y) * pitch;
+      other_pixels += std::memcmp(with_table.data() + at, without.data() + at, pixels) != 0;
+      const unsigned char* row = with_table.data() + at;
+      written_padding += std::any_of(row + pixels, row + pitch, [](unsigned char v) { return v != 0xA5; });
+      picture += std::count_if(row, row + pixels, [](unsigned char v) { return v != 0; });
+      for (int x = 0; x < width; ++x) {
+        const unsigned char* pixel = &with_no_taps[at + x * sizeof(Pixel)];
+        lit += !blended.contains(cv::Point(x, y)) &&
+            std::any_of(pixel, pixel + sizeof(Pixel), [](unsigned char v) { return v != 0; });
+      }
+    }
+  EXPECT_EQ(0, other_pixels) << "rows whose pixels are not the ones the seam map gives";
+  EXPECT_EQ(0, written_padding) << "rows whose padding the tapped kernel wrote";
+  EXPECT_EQ(0, lit) << "pixels a table of no taps should have left black";
+  EXPECT_GT(picture, static_cast<long>(pixels * height * kBatch / 4));
+}
+
+// Each of those through every route: two cameras, three by the reference and the fused remap, and
+// N, for a hard seam and for the baseline of a minimized blend.
+template <typename P, typename C, class Expect>
+void check_every_route(Expect expect) {
+  for (const SeamCase& seam : table_cases()) {
+    {
+      SCOPED_TRACE(::testing::Message() << seam.name << ", two cameras");
+      const Rig rig = rig_for(seam, 2);
+      const ControlMasks m = two_camera_masks(rig.masks);
+      Pano2<P, C> kept(kBatch, seam.blend, m, true, seam.minimize, 0, false),
+          removed(kBatch, seam.blend, m, true, seam.minimize, 0, false),
+          emptied(kBatch, seam.blend, m, true, seam.minimize, 0, false);
+      ASSERT_EQ(seam.minimize, kept.minimizes_blend());
+      expect(kept, removed, emptied, rig.cameras, run_two);
+    }
+    for (bool fused : {false, true}) {
+      SCOPED_TRACE(
+          ::testing::Message() << seam.name << ", three cameras, " << (fused ? "fused remap" : "reference remap"));
+      const Rig rig = rig_for(seam, 3);
+      const ControlMasks3 m = three_camera_masks(rig.masks);
+      Pano3<P, C> kept(kBatch, seam.blend, m, true, 0, seam.minimize, false),
+          removed(kBatch, seam.blend, m, true, 0, seam.minimize, false),
+          emptied(kBatch, seam.blend, m, true, 0, seam.minimize, false);
+      ASSERT_EQ(seam.minimize, kept.minimizes_blend());
+      expect(kept, removed, emptied, rig.cameras, run_three(fused));
+    }
+    {
+      SCOPED_TRACE(::testing::Message() << seam.name << ", four cameras");
+      const Rig rig = rig_for(seam, 4);
+      PanoN<P, C> kept(kBatch, seam.blend, rig.masks, seam.minimize, true, 0, false),
+          removed(kBatch, seam.blend, rig.masks, seam.minimize, true, 0, false),
+          emptied(kBatch, seam.blend, rig.masks, seam.minimize, true, 0, false);
+      ASSERT_EQ(seam.minimize, kept.minimizes_blend());
+      expect(kept, removed, emptied, rig.cameras, run_n);
+    }
+  }
+}
+
+template <typename P, typename C, typename T_input>
+void check_other_canvases_go_by_the_seam_map() {
+  check_every_route<P, C>([](auto& kept, auto& removed, auto& emptied, const auto& cameras, auto run) {
+    expect_another_canvas_goes_by_the_seam_map<T_input>(kept, removed, emptied, cameras, run);
+  });
+}
+TEST(HardSeamTapsTest, ACanvasThatIsNotTheTablesSizeGoesByTheSeamMap) {
+  check_other_canvases_go_by_the_seam_map<uchar4, float4, uchar4>();
+  check_other_canvases_go_by_the_seam_map<half4, half4, Rgb10A2>();
+}
+
+template <typename P, typename C, typename T_input>
+void check_padded_rows() {
+  check_every_route<P, C>([](auto& kept, auto& removed, auto& emptied, const auto& cameras, auto run) {
+    expect_padded_rows_get_the_seam_maps_pixels<T_input>(kept, removed, emptied, cameras, run);
+  });
+}
+TEST(HardSeamTapsTest, PaddedRowsAreRenderedFromTheTable) {
+  check_padded_rows<uchar4, float4, uchar4>();
+  check_padded_rows<float4, float4, float4>();
 }
 } // namespace

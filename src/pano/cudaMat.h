@@ -771,6 +771,21 @@ inline std::unique_ptr<CudaMat<int>> upload_hard_seam_taps(
 }
 
 /**
+ * @brief Whether a hard seam can be rendered into `canvas` from this lone-tap table: there is a
+ *        table, and the canvas is its width and height.
+ *
+ * batched_remap_hard_seam_taps() finds a canvas pixel's tap at `y * canvas width + x`, in a table
+ * that is the size of the stitcher's seam map. On a canvas of another width it would read other
+ * pixels' taps, and on one with more pixels it would read past the table. Such a canvas is
+ * rendered from the seam map and the remap maps, as it was before there were tables. The canvas's
+ * rows may be padded: the kernel addresses it a pixel at a time.
+ */
+template <typename T_canvas>
+inline bool hard_seam_taps_fit(const CudaMat<int>* taps, const CudaMat<T_canvas>& canvas) {
+  return taps != nullptr && taps->width() == canvas.width() && taps->height() == canvas.height();
+}
+
+/**
  * @brief Whether such a blend over `workspace` can write `canvas`: a pixel type it converts to,
  *        and the same width, height and batch size.
  *
