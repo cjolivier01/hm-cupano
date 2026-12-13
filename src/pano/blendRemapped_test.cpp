@@ -2129,13 +2129,20 @@ TEST(HardSeamTapsTest, AStitcherOverMapsThatAreNotAsUploadedHasNoTable) {
     EXPECT_TRUE(pano->hard_seam_map() != nullptr);
     return out;
   };
-  const auto says = [](const std::string& out, const char* what) { return out.find(what) != std::string::npos; };
+  // Whether what a constructor printed names `what`. The text goes with the check, so that the
+  // one that fails shows what was printed instead.
+  const auto expect_says =
+      [&](const auto& build, const SeamCase& seam, bool table, bool quiet, const char* what, bool expected) {
+        const std::string out = printed(build, seam, table, quiet);
+        EXPECT_EQ(out.find(what) != std::string::npos, expected)
+            << "\"" << what << "\" in what was printed: \"" << out << "\"";
+      };
   // The line, from a stitcher without its table that was not built quiet, and nothing about a
   // table from one that was built quiet or has its table.
   const auto expect_it_says_so = [&](const auto& build, const SeamCase& seam, const char* line) {
-    EXPECT_TRUE(says(printed(build, seam, /*table=*/false, /*quiet=*/false), line)) << line;
-    EXPECT_FALSE(says(printed(build, seam, /*table=*/false, /*quiet=*/true), "tap table")) << line;
-    EXPECT_FALSE(says(printed(build, seam, /*table=*/true, /*quiet=*/false), "tap table")) << line;
+    expect_says(build, seam, /*table=*/false, /*quiet=*/false, line, true);
+    expect_says(build, seam, /*table=*/false, /*quiet=*/true, "tap table", false);
+    expect_says(build, seam, /*table=*/true, /*quiet=*/false, "tap table", false);
   };
   const SeamCase hard_seam{"hard seam", BlendSettings(0), false};
   for (const SeamCase& seam : {hard_seam, SeamCase{"minimized, three levels", BlendSettings(3), true}}) {
@@ -2171,7 +2178,7 @@ TEST(HardSeamTapsTest, AStitcherOverMapsThatAreNotAsUploadedHasNoTable) {
       return std::make_unique<PanoN<uchar4, float4>>(
           kBatch, hard_seam.blend, warped_rig(n).masks, /*minimize_blend=*/false, quiet);
     };
-    EXPECT_FALSE(says(printed(build, hard_seam, /*table=*/false, /*quiet=*/false), "tap table"));
+    expect_says(build, hard_seam, /*table=*/false, /*quiet=*/false, "tap table", false);
   }
 }
 
