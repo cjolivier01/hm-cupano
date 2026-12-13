@@ -47,7 +47,8 @@ struct StitchingContext {
   std::unique_ptr<CudaMat<unsigned char>> cudaBlendHardSeam;
   // The soft-seam mask's lone-tap table (kNoLoneTap, cudaTypes.h). Built when the blend is a
   // single pass over the whole canvas, which is the blend that can read the cameras through
-  // their remap maps, and null otherwise.
+  // their remap maps, for the pixel types it can read them in (kStitcherAlphaBlendRemaps), and
+  // null otherwise.
   std::unique_ptr<CudaMat<int>> cudaBlendLoneTaps;
 
   // Scratch buffers

@@ -829,4 +829,36 @@ TEST(BlendRemappedTest, OnlyABlendOfTheWholeCanvasHasATable) {
     }
   }
 }
+
+// The table is four bytes a canvas pixel, and only a blend that reads the cameras through their
+// maps looks at it. A stitcher that is handed no frames such a blend can read - its pipeline's
+// own, or packed RGB10 where the pipeline is half4 - builds none.
+#if GPU_BACKEND_CUDA || GPU_BACKEND_HIP
+static_assert(
+    kStitcherAlphaBlendRemaps<uchar4, float3> && kStitcherAlphaBlendRemaps<uchar4, float4> &&
+        kStitcherAlphaBlendRemaps<uchar4, half3> && kStitcherAlphaBlendRemaps<float4, float4> &&
+        kStitcherAlphaBlendRemaps<half4, half4>,
+    "a stitcher whose frames the blend can read through their maps has to build the table");
+#endif
+static_assert(
+    !kStitcherAlphaBlendRemaps<uchar3, uchar3> && !kStitcherAlphaBlendRemaps<uchar3, float3> &&
+        !kStitcherAlphaBlendRemaps<float3, float3> && !kStitcherAlphaBlendRemaps<float4, float3> &&
+        !kStitcherAlphaBlendRemaps<half4, half3> && !kStitcherAlphaBlendRemaps<half4, float4> &&
+        !kStitcherAlphaBlendRemaps<uchar4, half4>,
+    "a stitcher none of whose frames the blend can read through their maps has no use for the table");
+TEST(BlendRemappedTest, NoTableForFramesTheBlendCannotReadThroughTheMaps) {
+  for (const auto& [name, blend] : single_pass_blends()) {
+    SCOPED_TRACE(name);
+    const Rig two = warped_rig(2), three = warped_rig(3), four = warped_rig(4);
+    Pano2<uchar3, float3> a(kBatch, blend, two_camera_masks(two.masks), true, /*minimize_blend=*/false);
+    Pano3<uchar3, float3> b(kBatch, blend, three_camera_masks(three.masks), true, 0, /*minimize_blend=*/false);
+    PanoN<uchar3, float3> c(kBatch, blend, four.masks, /*minimize_blend=*/false, true);
+    ASSERT_TRUE(a.status().ok()) << a.status().message();
+    ASSERT_TRUE(b.status().ok()) << b.status().message();
+    ASSERT_TRUE(c.status().ok()) << c.status().message();
+    EXPECT_TRUE(a.blend_taps() == nullptr);
+    EXPECT_TRUE(b.blend_taps() == nullptr);
+    EXPECT_TRUE(c.blend_taps() == nullptr);
+  }
+}
 } // namespace

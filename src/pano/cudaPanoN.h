@@ -55,7 +55,8 @@ struct StitchingContextN {
   std::unique_ptr<BaseScalar_t<T_compute>, CudaFreeDeleter<BaseScalar_t<T_compute>>> cudaBlendSoftSeam;
   // That mask's lone-tap table (kNoLoneTap, cudaTypes.h). Built when the blend is a single pass
   // over the whole canvas, which is the blend that can read the cameras through their remap
-  // maps, and null otherwise.
+  // maps, for the pixel types it can read them in (kStitcherAlphaBlendRemaps), and null
+  // otherwise.
   std::unique_ptr<CudaMat<int>> cudaBlendLoneTaps;
 
   using BlendContextVariant = std::variant<

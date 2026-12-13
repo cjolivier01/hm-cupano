@@ -408,7 +408,8 @@ CudaStitchPano3<T_pipeline, T_compute>::CudaStitchPano3(
     stitch_context_->cudaFull2 = std::make_unique<CudaMat<T_compute>>(batch_size, seam_color.cols, seam_color.rows);
 
     stitch_context_->cudaBlendSoftSeam = std::make_unique<CudaMat<T_compute>>(seam_color);
-    if (blend.is_single_pass() && !stitch_context_->minimizes_blend) {
+    if (kStitcherAlphaBlendRemaps<T_pipeline, T_compute> && blend.is_single_pass() &&
+        !stitch_context_->minimizes_blend) {
       stitch_context_->cudaBlendLoneTaps = upload_lone_taps(
           seam_color,
           cudaLoneCameraMap3,

@@ -599,6 +599,15 @@ inline constexpr bool kAlphaBlendRemaps =
 #endif
 
 /**
+ * @brief Whether a <T_pipeline, T_compute> stitcher has any input it could blend that way: frames
+ *        of the pipeline's own pixel type, or packed RGB10 where the pipeline is half4. A
+ *        stitcher that has none builds no lone-tap table, which nothing would read.
+ */
+template <typename T_pipeline, typename T_compute>
+inline constexpr bool kStitcherAlphaBlendRemaps = kAlphaBlendRemaps<T_pipeline, T_compute> ||
+    (std::is_same_v<T_pipeline, half4> && kAlphaBlendRemaps<Rgb10A2, T_compute>);
+
+/**
  * @brief Uploads the lone-tap table (kNoLoneTap, cudaTypes.h) of a soft-seam mask over cameras
  *        with these remap maps.
  *
