@@ -63,6 +63,8 @@ class BenchmarkResult:
     blend_mode: str = "auto"
     # The C++ stitcher was asked to lend its workspace as the canvas and this configuration can.
     borrow_output: bool = False
+    # Why a failed point has no number, in a line (failure_reason()). `note` has the whole text.
+    reason: str = ""
 
 
 # Input/canvas/compute pixel types the C++ binaries can be asked for. The last three are what
@@ -108,6 +110,36 @@ def binary_environment() -> dict[str, str]:
     return environment
 
 
+class RunFailed(RuntimeError):
+    """A run that left no result.
+
+    `reason` says how it ended and gives the last line it left: of what it wrote to stderr, or of
+    its output if it wrote nothing there. The message is the whole text.
+    """
+
+    def __init__(self, ending: str, output: str, message: str) -> None:
+        super().__init__(message)
+        lines = [line.strip() for line in output.splitlines() if line.strip()]
+        self.reason = f"{ending}: {lines[-1] if lines else 'no output'}"
+
+
+def failure_reason(exc: BaseException) -> str:
+    """Why a point has no number, in a line.
+
+    A run says how it ended (RunFailed). Anything else is an exception: its class, and the first
+    line of its message, which is where torch puts the cause, ahead of its advice. Triton's
+    compile errors open with a place in the source, `at 44:12:`, and put the cause last, so a
+    first line that ends in a colon is followed by the last one.
+    """
+    if isinstance(exc, RunFailed):
+        return exc.reason
+    lines = [line.strip() for line in str(exc).splitlines() if line.strip()]
+    if not lines:
+        return type(exc).__name__
+    cause = f"{lines[0]} {lines[-1]}" if lines[0].endswith(":") and len(lines) > 1 else lines[0]
+    return f"{type(exc).__name__}: {cause}"
+
+
 def run_capture(cmd: list[str], cwd: Path | None = None) -> str:
     print("EXEC:", " ".join(str(part) for part in cmd))
     proc = subprocess.run(
@@ -120,8 +152,12 @@ def run_capture(cmd: list[str], cwd: Path | None = None) -> str:
     )
     output = proc.stdout + proc.stderr
     if proc.returncode != 0:
-        raise RuntimeError(
-            f"Command failed ({proc.returncode}): {' '.join(cmd)}\n{output}"
+        # A negative status is the signal that ended the run: -9 is a kill.
+        status = proc.returncode
+        raise RunFailed(
+            f"signal {-status}" if status < 0 else f"exit {status}",
+            output,
+            f"Command failed ({status}): {' '.join(cmd)}\n{output}",
         )
     return output
 
@@ -385,6 +421,7 @@ def benchmark_python(
                 False,
                 "Triton not installed",
                 blend_mode=blend_mode,
+                reason="Triton not installed",
             )
         if config.generic_python:
             inputs = load_python_inputs_n(directory, device, config.num_images)
@@ -466,6 +503,7 @@ def benchmark_python(
             False,
             str(exc),
             blend_mode=blend_mode,
+            reason=failure_reason(exc),
         )
     finally:
         stitcher = None
@@ -534,7 +572,9 @@ def benchmark_cpp(
         output = run_capture(command, cwd=REPO_ROOT)
         match = re.search(r"Blend speed:\s*([0-9.]+)fps", output)
         if not match:
-            raise RuntimeError(f"Unable to parse C++ benchmark output:\n{output}")
+            raise RunFailed(
+                "no Blend speed line", output, f"Unable to parse C++ benchmark output:\n{output}"
+            )
         fps = float(match.group(1))
         return BenchmarkResult(
             width,
@@ -563,6 +603,7 @@ def benchmark_cpp(
             pixel_types=pixel_types,
             blend_mode=blend_mode,
             borrow_output=lent,
+            reason=failure_reason(exc),
         )
 
 
@@ -664,27 +705,53 @@ def print_table(rows: list[dict[str, object]]) -> None:
         )
 
 
-def failure_lines(results: Iterable[BenchmarkResult]) -> list[str]:
-    """Why each point the table shows a dash for has no number: the last line its run left.
+def point_name(result: BenchmarkResult) -> str:
+    name = f"{result.width}x{result.height} {result.configuration} levels={result.levels}"
+    return f"{name} {result.pixel_types}" if result.engine == "cpp" else name
 
-    The larger sizes are where this happens, when a device has no room for a canvas. Points that
-    failed the same way share a line, which names the first three.
+
+def points_line(what: str, why: str, points: list[str]) -> str:
+    """A line under the table: what happened, at how many points, and the first three."""
+    count = f"{len(points)} point{'s' if len(points) > 1 else ''}"
+    named = ", ".join(points[:3]) + (f" and {len(points) - 3} more" if len(points) > 3 else "")
+    return f"{what} at {count}{why}: {named}"
+
+
+# The longest reason a line under the table shows. The rest is cut.
+REASON_COLUMNS = 110
+
+
+def failure_lines(results: Iterable[BenchmarkResult]) -> list[str]:
+    """Why each failed point has no number: its reason, and the points that share it.
+
+    The larger sizes are where this happens, when a device has no room for a canvas. Reasons
+    that differ only in the numbers of their message, a size's unit included, count as one, as
+    torch's out-of-memory messages do, and the first is the one shown. So do reasons that are
+    the same for as much of them as a line shows. A dash in the table can also be a cell that
+    was never run, and those have no line: the Python engine runs one point for a row's four
+    pixel types.
     """
-    failed: dict[tuple[str, str], list[str]] = {}
+    failed: dict[tuple[str, str], tuple[str, list[str]]] = {}
+    shown: dict[tuple[str, str], tuple[str, str]] = {}
     for result in results:
         if result.ok:
             continue
-        lines = [line.strip() for line in result.note.splitlines() if line.strip()]
-        reason = lines[-1][:200] if lines else "no output"
-        point = f"{result.width}x{result.height} {result.configuration} levels={result.levels}"
-        if result.engine == "cpp":
-            point += f" {result.pixel_types}"
-        failed.setdefault((result.engine, reason), []).append(point)
+        reason = "".join(ch if ch.isprintable() else " " for ch in result.reason)
+        reason = reason or "no reason given"
+        # How the point ended stays as it is: exit 1 and exit 2 are not one reason.
+        ending, colon, message = reason.partition(": ")
+        numbers = r"\d+(\.\d+)?( (bytes|[KMGT]iB))?"
+        same = (ending + colon + re.sub(numbers, "N", message))[:REASON_COLUMNS]
+        if len(reason) > REASON_COLUMNS:
+            reason = reason[: REASON_COLUMNS - 3] + "..."
+        key = (result.engine, same)
+        if key not in failed:
+            # Two reasons that part only past what a line shows would print one line twice.
+            key = shown.setdefault((result.engine, reason), key)
+        failed.setdefault(key, (reason, []))[1].append(point_name(result))
     return [
-        f"{engine} failed at {len(points)} point{'s' if len(points) > 1 else ''} ({reason}): "
-        + ", ".join(points[:3])
-        + (f" and {len(points) - 3} more" if len(points) > 3 else "")
-        for (engine, reason), points in failed.items()
+        points_line(f"{engine} failed", f" ({reason})", points)
+        for (engine, _), (reason, points) in failed.items()
     ]
 
 

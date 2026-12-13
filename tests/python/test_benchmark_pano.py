@@ -205,6 +205,7 @@ def test_cpp_benchmark_passes_blend_mode_and_borrowed_output(
     )
     assert not result.ok
     assert (result.blend_mode, result.borrow_output) == ("alpha", True)
+    assert (result.reason, result.note) == ("RuntimeError: no such option", "no such option")
 
 
 @pytest.mark.parametrize(
@@ -344,6 +345,48 @@ def test_main_hands_blend_mode_and_borrowed_output_to_the_engines(
     ]
 
 
+def test_main_lists_a_failed_point_under_the_table(monkeypatch, tmp_path: Path, capsys) -> None:
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "benchmark_pano.py",
+            "--sizes=256x32",
+            "--configs=2x",
+            "--levels=1",
+            "--pixel-types",
+            "u8-f16",
+            "f16-f16",
+            "--device=cpu",
+            f"--work-dir={tmp_path}",
+            f"--output-json={tmp_path / 'out.json'}",
+        ],
+    )
+    monkeypatch.setattr(
+        benchmark, "ensure_binary", lambda binary, target, build_if_needed: binary
+    )
+
+    def capture(command, cwd):
+        if "--pixel-types=f16-f16" in command:
+            output = "Canvas size: 384 x 32\nout of memory\n"
+            raise benchmark.RunFailed("exit 2", output, f"Command failed (2): x\n{output}")
+        return "Blend speed: 100fps (10 ms/frame)\n"
+
+    monkeypatch.setattr(benchmark, "run_capture", capture)
+    assert benchmark.main() == 0
+
+    out = capsys.readouterr().out.splitlines()
+    rows = [index for index, line in enumerate(out) if line.startswith("256x32")]
+    # The cpp_fps column is third from the end: a number, and a dash for the point that failed.
+    assert [out[index].split()[-3] for index in rows] == ["100.00", "-"]
+    # Its line is under the table, where the reader of a long sweep finds it.
+    line = out.index("cpp failed at 1 point (exit 2: out of memory): 256x32 2x levels=1 f16-f16")
+    assert rows[-1] < line < out.index(f"JSON written to: {tmp_path / 'out.json'}")
+    written = json.loads((tmp_path / "out.json").read_text())["results"]
+    assert [result["reason"] for result in written] == ["", "exit 2: out of memory"]
+    assert written[1]["note"].startswith("Command failed (2): x")
+
+
 def test_binaries_get_the_library_path_the_script_started_with(monkeypatch) -> None:
     # What importing cv2 can leave behind: its own directory in front of what was there.
     monkeypatch.setenv("LD_LIBRARY_PATH", "/python/site-packages/cv2/../../lib:/opt/cuda/lib64")
@@ -353,36 +396,194 @@ def test_binaries_get_the_library_path_the_script_started_with(monkeypatch) -> N
     assert "LD_LIBRARY_PATH" not in benchmark.binary_environment()
     # A command is run with that, and with the rest of the environment as it is.
     monkeypatch.setenv("CUPANO_BENCHMARK_TEST", "kept")
-    show = "import os; print(os.environ.get('LD_LIBRARY_PATH'), os.environ['CUPANO_BENCHMARK_TEST'])"
+    show = "import os; e = os.environ; print(e.get('LD_LIBRARY_PATH'), e['CUPANO_BENCHMARK_TEST'])"
     assert benchmark.run_capture([sys.executable, "-c", show]).split() == ["None", "kept"]
 
 
-def test_failed_points_are_listed_with_the_last_line_they_left() -> None:
-    def failed(configuration: str, engine: str, note: str, pixel_types: str = "u8-f32"):
-        return benchmark.BenchmarkResult(
-            7680, 4320, 6, configuration, engine, None, None, False, note, pixel_types=pixel_types
-        )
+def test_a_failed_run_says_how_it_ended_and_the_last_line_it_left() -> None:
+    def reason(script: str) -> str:
+        with pytest.raises(benchmark.RunFailed) as failed:
+            benchmark.run_capture([sys.executable, "-c", script])
+        # The whole text is still there, command and output, for the JSON.
+        assert str(failed.value).startswith("Command failed (")
+        assert sys.executable in str(failed.value) and sys.executable not in failed.value.reason
+        return failed.value.reason
 
-    out_of_memory = "Command failed (1): test_cuda_blend_n --perf\nloading\nCUDA error: out of memory\n\n"
+    progress = "print('Pixel types: u8-f32'); print('Canvas size: 19200 x 4320', flush=True); "
+    assert reason(f"import sys; {progress}sys.exit(2)") == "exit 2: Canvas size: 19200 x 4320"
+    # Killed after its progress lines: the status says so, whatever the last line is.
+    killed = reason(f"import os; {progress}os.kill(os.getpid(), 9)")
+    assert killed == "signal 9: Canvas size: 19200 x 4320"
+    # What a run wrote to stderr counts as written last.
+    complained = f"import sys; print('out of memory', file=sys.stderr); {progress}sys.exit(1)"
+    assert reason(complained) == "exit 1: out of memory"
+    assert reason("import sys; sys.exit(3)") == "exit 3: no output"
+    # Blank lines after the last line do not hide it.
+    assert reason("import sys; print('bad seam\\n\\n   \\n'); sys.exit(1)") == "exit 1: bad seam"
+
+
+def test_a_cpp_run_without_a_speed_line_is_a_failed_point(monkeypatch, tmp_path: Path) -> None:
+    assert benchmark.cv2.imwrite(
+        str(tmp_path / "left.png"), np.zeros((8, 16, 3), dtype=np.uint8)
+    )
+    monkeypatch.setattr(
+        benchmark,
+        "run_capture",
+        lambda command, cwd: "Pixel types: u8-f32\nCanvas size: 11520 x 4320\n",
+    )
+    result = benchmark.benchmark_cpp(Path("/bin/true"), tmp_path, 6)
+    assert not result.ok
+    assert result.reason == "no Blend speed line: Canvas size: 11520 x 4320"
+    assert result.note.startswith("Unable to parse C++ benchmark output:")
+
+
+def test_an_exception_is_reported_by_its_class_and_first_line() -> None:
+    # torch leads with the cause and follows it with advice.
+    cuda_error = RuntimeError(
+        "CUDA error: out of memory\n"
+        "CUDA kernel errors might be asynchronously reported at some other API call, so the "
+        "stacktrace below might be incorrect.\n"
+        "For debugging consider passing CUDA_LAUNCH_BLOCKING=1\n"
+        "Compile with `TORCH_USE_CUDA_DSA` to enable device-side assertions.\n"
+    )
+    assert benchmark.failure_reason(cuda_error) == "RuntimeError: CUDA error: out of memory"
+    # Triton leads with a place in its source, shows the source, and gives the cause last.
+    compile_error = RuntimeError(
+        "at 44:12:\n    weight = tl.load(weights + offsets)\n            ^\n\n"
+        "ValueError('Cannot load from a non-pointer')\n"
+    )
+    assert benchmark.failure_reason(compile_error) == (
+        "RuntimeError: at 44:12: ValueError('Cannot load from a non-pointer')"
+    )
+    assert benchmark.failure_reason(RuntimeError("at 44:12:\n")) == "RuntimeError: at 44:12:"
+    # An exception with nothing to say still has a name.
+    assert benchmark.failure_reason(MemoryError()) == "MemoryError"
+    assert benchmark.failure_reason(MemoryError(" \n ")) == "MemoryError"
+    run = benchmark.RunFailed("exit 2", "loading\nout of memory\n", "the whole text")
+    assert (benchmark.failure_reason(run), str(run)) == ("exit 2: out of memory", "the whole text")
+
+
+def failed_point(
+    configuration: str,
+    engine: str,
+    reason: str,
+    pixel_types: str = "u8-f32",
+    size: tuple[int, int] = (7680, 4320),
+    levels: int = 6,
+) -> benchmark.BenchmarkResult:
+    return benchmark.BenchmarkResult(
+        *size,
+        levels,
+        configuration,
+        engine,
+        None,
+        None,
+        False,
+        pixel_types=pixel_types,
+        reason=reason,
+    )
+
+
+def test_failed_points_are_listed_with_their_reasons() -> None:
+    uhd = (3840, 2160)
     results = [
         benchmark.BenchmarkResult(7680, 4320, 6, "2x", "cpp", 100.0, 10.0, True),
-        failed("n4", "cpp", out_of_memory),
-        failed("n4", "cpp", out_of_memory, pixel_types="f16-f16"),
-        failed("n4", "python", "Triton not installed"),
-        failed("n3", "cpp", ""),
+        failed_point("n4", "cpp", "exit 1: out of memory"),
+        failed_point("n4", "cpp", "exit 1: out of memory", pixel_types="f16-f16"),
+        failed_point("n4", "python", "Triton not installed"),
+        failed_point("n3", "cpp", "exit 1: no output"),
+        # The same line is another reason from the other engine, and after another ending.
+        failed_point("n3", "python", "exit 1: out of memory"),
+        failed_point("n2", "cpp", "exit 2: out of memory"),
+        failed_point("2x", "cpp", "signal 9: Canvas size: 5760 x 2160", size=uhd, levels=1),
+        failed_point("n2", "cpp", "signal 11: Canvas size: 5760 x 2160", size=uhd),
     ]
     assert benchmark.failure_lines(results) == [
-        "cpp failed at 2 points (CUDA error: out of memory): "
+        "cpp failed at 2 points (exit 1: out of memory): "
         "7680x4320 n4 levels=6 u8-f32, 7680x4320 n4 levels=6 f16-f16",
         "python failed at 1 point (Triton not installed): 7680x4320 n4 levels=6",
-        "cpp failed at 1 point (no output): 7680x4320 n3 levels=6 u8-f32",
+        "cpp failed at 1 point (exit 1: no output): 7680x4320 n3 levels=6 u8-f32",
+        "python failed at 1 point (exit 1: out of memory): 7680x4320 n3 levels=6",
+        "cpp failed at 1 point (exit 2: out of memory): 7680x4320 n2 levels=6 u8-f32",
+        "cpp failed at 1 point (signal 9: Canvas size: 5760 x 2160): "
+        "3840x2160 2x levels=1 u8-f32",
+        "cpp failed at 1 point (signal 11: Canvas size: 5760 x 2160): "
+        "3840x2160 n2 levels=6 u8-f32",
     ]
     assert benchmark.failure_lines(results[:1]) == []
     # A machine without Triton fails every Python point the same way; the line stays short.
-    everywhere = [failed(f"n{count}", "python", "Triton not installed") for count in range(2, 7)]
-    assert benchmark.failure_lines(everywhere) == [
-        "python failed at 5 points (Triton not installed): "
-        "7680x4320 n2 levels=6, 7680x4320 n3 levels=6, 7680x4320 n4 levels=6 and 2 more"
+    for count, more in ((3, ""), (4, " and 1 more"), (5, " and 2 more")):
+        everywhere = [
+            failed_point(f"n{cameras}", "python", "Triton not installed")
+            for cameras in range(2, 2 + count)
+        ]
+        assert benchmark.failure_lines(everywhere) == [
+            f"python failed at {count} points (Triton not installed): "
+            f"7680x4320 n2 levels=6, 7680x4320 n3 levels=6, 7680x4320 n4 levels=6{more}"
+        ]
+
+
+def test_reasons_that_differ_in_their_numbers_share_a_line() -> None:
+    def out_of_memory(tried: str, free: str, used: str) -> str:
+        return (
+            f"OutOfMemoryError: CUDA out of memory. Tried to allocate {tried}. GPU 0 has a total "
+            f"capacity of 23.64 GiB of which {free} is free. Including non-PyTorch memory, this "
+            f"process has {used} memory in use."
+        )
+
+    lines = benchmark.failure_lines(
+        [
+            failed_point("n4", "python", out_of_memory("1.24 GiB", "96.50 MiB", "18.61 GiB")),
+            failed_point("n3", "python", out_of_memory("954.00 MiB", "1.10 GiB", "22.9 GiB")),
+            failed_point("2x", "python", out_of_memory("12.24 GiB", "0 bytes", "23.08 GiB")),
+            # The canvas sizes differ, the way the runs ended does not.
+            failed_point("n3", "cpp", "signal 9: Canvas size: 15360 x 4320"),
+            failed_point("n4", "cpp", "signal 9: Canvas size: 19200 x 4320"),
+        ]
+    )
+    shown = (
+        "OutOfMemoryError: CUDA out of memory. Tried to allocate 1.24 GiB. GPU 0 has a total "
+        "capacity of 23.64 GiB o..."
+    )
+    assert len(shown) == benchmark.REASON_COLUMNS
+    assert lines == [
+        f"python failed at 3 points ({shown}): "
+        "7680x4320 n4 levels=6, 7680x4320 n3 levels=6, 7680x4320 2x levels=6",
+        "cpp failed at 2 points (signal 9: Canvas size: 15360 x 4320): "
+        "7680x4320 n3 levels=6 u8-f32, 7680x4320 n4 levels=6 u8-f32",
+    ]
+
+
+def test_a_reason_is_cut_to_a_line_of_printable_characters() -> None:
+    long = benchmark.failure_lines([failed_point("n4", "cpp", "exit 1: " + "x" * 300)])
+    assert long == [
+        "cpp failed at 1 point (exit 1: " + "x" * 99 + "...): 7680x4320 n4 levels=6 u8-f32"
+    ]
+    coloured = failed_point("n4", "cpp", "exit 1: \x1b[31mfatal:\x1b[0m bad\tseam\x07")
+    assert benchmark.failure_lines([coloured]) == [
+        "cpp failed at 1 point (exit 1:  [31mfatal: [0m bad seam ): 7680x4320 n4 levels=6 u8-f32"
+    ]
+    # A failed result that was given no reason is still listed.
+    assert benchmark.failure_lines([failed_point("n4", "cpp", "")]) == [
+        "cpp failed at 1 point (no reason given): 7680x4320 n4 levels=6 u8-f32"
+    ]
+    # Reasons that part only past the cut are one line: two lines would read the same. With
+    # its number counted as one character, the first of these is compared past where it is
+    # shown, as far as the words that differ.
+    alike = "exit 1: allocating 123456789012 bytes for " + "x" * 70
+    assert len(alike) > benchmark.REASON_COLUMNS > len(alike.replace("123456789012 bytes", "N"))
+    parted = [
+        failed_point("n2", "cpp", alike + " in the remap"),
+        failed_point("n3", "cpp", alike + " in the blend"),
+        failed_point("n4", "cpp", alike + " in the remap"),
+        # Another ending is another reason however much of the rest is the same.
+        failed_point("n4", "cpp", alike.replace("exit 1", "exit 2") + " in the remap"),
+    ]
+    shown = "allocating 123456789012 bytes for " + "x" * 65 + "..."
+    assert benchmark.failure_lines(parted) == [
+        f"cpp failed at 3 points (exit 1: {shown}): "
+        "7680x4320 n2 levels=6 u8-f32, 7680x4320 n3 levels=6 u8-f32, 7680x4320 n4 levels=6 u8-f32",
+        f"cpp failed at 1 point (exit 2: {shown}): 7680x4320 n4 levels=6 u8-f32",
     ]
 
 
@@ -490,6 +691,38 @@ def test_python_n_benchmark_uses_generic_n_api(monkeypatch, tmp_path: Path) -> N
     assert result.ok
     assert Stitcher.instance.kwargs["blend_mode"] == "alpha"
     assert result.blend_mode == "alpha"
+
+    # A frame that raises is a failed point. Its reason is the first line of what was raised.
+    def out_of_memory(self, inputs):
+        raise RuntimeError(
+            "CUDA error: out of memory\nFor debugging consider passing CUDA_LAUNCH_BLOCKING=1\n"
+        )
+
+    monkeypatch.setattr(Stitcher, "process", out_of_memory)
+    result = benchmark.benchmark_python(
+        tmp_path,
+        6,
+        SimpleNamespace(type="cpu"),
+        iterations=2,
+        warmup=1,
+        enable_cuda_graphs=False,
+        config=config,
+    )
+    assert (result.ok, result.fps) == (False, None)
+    assert result.reason == "RuntimeError: CUDA error: out of memory"
+    assert result.note.rstrip().endswith("CUDA_LAUNCH_BLOCKING=1")
+
+    monkeypatch.setattr(benchmark, "triton_available", lambda: False)
+    result = benchmark.benchmark_python(
+        tmp_path,
+        6,
+        SimpleNamespace(type="cpu"),
+        iterations=2,
+        warmup=1,
+        enable_cuda_graphs=False,
+        config=config,
+    )
+    assert (result.ok, result.reason) == (False, "Triton not installed")
 
 
 def test_summary_keeps_camera_configurations_separate() -> None:
