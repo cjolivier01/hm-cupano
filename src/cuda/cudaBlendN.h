@@ -301,3 +301,72 @@ cudaError_t cudaBatchedAlphaBlendToCanvasN(
     int imageHeight,
     int batchSize,
     cudaStream_t stream = 0);
+
+/**
+ * @brief The lone-camera map (kNoLoneCamera, cudaTypes.h) of an N-camera blend mask.
+ *
+ * The one camera with a weight other than zero, where there is one and its weight is above zero,
+ * which is BatchedBlendKernelN's own test for a camera with all the weight; kNoLoneCamera
+ * elsewhere.
+ *
+ * @param weights `cameras` weights a pixel as the device holds them, widened to float: for a half
+ *                mask the halves, not the floats they were rounded from.
+ * @param pixels  How many pixels.
+ * @param cameras How many cameras, at most 254.
+ */
+inline std::vector<unsigned char> cudaLoneCameraMapN(const float* weights, size_t pixels, int cameras) {
+  std::vector<unsigned char> map(pixels, kNoLoneCamera);
+  for (size_t i = 0; i < pixels; ++i) {
+    int only = -1;
+    int contributors = 0;
+    float only_weight = 0.0f;
+    for (int c = 0; c < cameras; ++c) {
+      const float w = weights[i * cameras + c];
+      if (w != 0.0f) {
+        only = c;
+        only_weight = w;
+        ++contributors;
+      }
+    }
+    if (contributors == 1 && only_weight > 0.0f) {
+      map[i] = static_cast<unsigned char>(only);
+    }
+  }
+  return map;
+}
+
+/**
+ * @brief cudaBatchedAlphaBlendN() over N cameras that are remapped as they are read; see
+ *        cudaBatchedAlphaBlendRemapped(). N_IMAGES in [2..8].
+ *
+ * @param images   The cameras, by value: nothing has to outlive the call but what they point to.
+ * @param d_mask   N_IMAGES weights per canvas pixel, [H x W x N_IMAGES], not batched.
+ * @param d_loneTaps cudaLoneTaps() of cudaLoneCameraMapN() of that mask and of these cameras'
+ *                 maps, [H x W], on the device.
+ * @param d_output batch*H*W*channels scalars of @p T_compute.
+ */
+template <typename T_in, typename T_compute, int N_IMAGES, typename F_T = float>
+cudaError_t cudaBatchedAlphaBlendRemappedN(
+    const RemapSources<T_in, N_IMAGES>& images,
+    const BaseScalar_t<T_compute>* d_mask,
+    const int* d_loneTaps,
+    BaseScalar_t<T_compute>* d_output,
+    int imageWidth,
+    int imageHeight,
+    int batchSize,
+    cudaStream_t stream = 0);
+
+/**
+ * @brief cudaBatchedAlphaBlendRemappedN() with the result written to a canvas of another pixel
+ *        type; see cudaBatchedAlphaBlendToCanvasN().
+ */
+template <typename T_in, typename T_compute, typename T_out, int N_IMAGES, typename F_T = float>
+cudaError_t cudaBatchedAlphaBlendRemappedToCanvasN(
+    const RemapSources<T_in, N_IMAGES>& images,
+    const BaseScalar_t<T_compute>* d_mask,
+    const int* d_loneTaps,
+    const CudaSurface<T_out>& canvas,
+    int imageWidth,
+    int imageHeight,
+    int batchSize,
+    cudaStream_t stream = 0);

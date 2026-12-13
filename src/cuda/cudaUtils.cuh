@@ -139,6 +139,19 @@ __device__ __forceinline__ T sole_term(const T& value) {
   return static_cast<T>(static_cast<F_T>(value) + static_cast<F_T>(0));
 }
 
+/// The pixel a camera that has all the weight contributes: each colour through sole_term(), and
+/// its alpha as it is. The blend kernels' shortcuts write this out themselves; the lone-camera
+/// shortcut of the kernels that gather their cameras returns it from here.
+template <typename T, typename F_T, int CHANNELS>
+__device__ __forceinline__ Pixel<T, CHANNELS> sole_pixel(const Pixel<T, CHANNELS>& p) {
+  Pixel<T, CHANNELS> out = p;
+#pragma unroll
+  for (int c = 0; c < (CHANNELS < 3 ? CHANNELS : 3); ++c) {
+    out[c] = sole_term<T, F_T>(p[c]);
+  }
+  return out;
+}
+
 // Whether two pixels are the same bits. Not ==, which calls -0.0 and +0.0 equal and a NaN
 // unequal to itself: this is the test for "storing `a` over `b` would change nothing".
 template <typename T, int CHANNELS>
@@ -405,6 +418,159 @@ __device__ __forceinline__ void store_pixel_as(
   }
   *surface_ptr(canvas, b, x, y) = perform_cast<T_out>(pixel);
 }
+
+//------------------------------------------------------------------------------
+// Images that are remapped as they are read.
+//
+// The alpha blend is one pass over the canvas, and outside the seam band it reads one camera per
+// pixel. Remapping every camera into a buffer of its own first writes each of those buffers end
+// to end and reads most of them back once. A blend kernel whose images are RemapSource instead
+// of flat buffers gathers each pixel it needs through the camera's maps, and the buffers are
+// never touched.
+//------------------------------------------------------------------------------
+
+// What a remap map holds for a pixel the camera does not cover; cudaRemap.cu has the writer.
+constexpr int kUnmappedRemapPosition = 65535;
+
+// A vector pixel, which is what a remap computes, as the Pixel a blend kernel works on.
+template <typename T, int CHANNELS>
+__device__ __forceinline__ Pixel<T, CHANNELS> as_pixel(const typename PixelVector<T, CHANNELS>::type& value) {
+  Pixel<T, CHANNELS> pixel;
+  pixel[0] = value.x;
+  pixel[1] = value.y;
+  pixel[2] = value.z;
+  if constexpr (CHANNELS == 4) {
+    pixel[3] = value.w;
+  }
+  return pixel;
+}
+
+// The pixel batched_remap_kernel_ex_offset() - or, with outsideAlpha 0, the three-camera fused
+// remap - would have left at (x, y) of a buffer that was clear outside the camera's remap grid.
+// Every branch follows that kernel's, so a blend reads the same bits from here as from the buffer.
+template <typename T, int CHANNELS, typename T_in>
+__device__ __forceinline__ Pixel<T, CHANNELS> remapped_pixel(const RemapSource<T_in>& source, int b, int x, int y) {
+  typename PixelVector<T, CHANNELS>::type value{};
+  const int rx = x - source.offsetX;
+  const int ry = y - source.offsetY;
+  if (rx >= 0 && ry >= 0 && rx < source.remapW && ry < source.remapH) {
+    const int mapIdx = ry * source.remapW + rx;
+    const int srcX = static_cast<int>(source.mapX[mapIdx]);
+    const int srcY = static_cast<int>(source.mapY[mapIdx]);
+    if (srcX < static_cast<int>(source.src.width) && srcY < static_cast<int>(source.src.height)) {
+      value = perform_cast<typename PixelVector<T, CHANNELS>::type>(*surface_ptr(source.src, b, srcX, srcY));
+    } else {
+      value = remap_default<typename PixelVector<T, CHANNELS>::type>(T_in{});
+      if constexpr (CHANNELS == 4) {
+        if (srcX == kUnmappedRemapPosition) {
+          value.w = 0;
+        } else {
+          value.w = T(source.outsideAlpha);
+        }
+      }
+    }
+  }
+  return as_pixel<T, CHANNELS>(value);
+}
+
+// `candidate` where `pick`, `current` where not, a field at a time. This is how a kernel takes
+// the surface a run-time camera number names out of a table that is one of its parameters:
+//
+//   CudaSurface<T> src{};
+//   for (int i = 0; i < N; ++i)  // unrolled
+//     src = pick_surface(i == camera, table[i], src);
+//
+// Assigning the surface whole under `if (i == camera)` reads better and costs the table its
+// place in parameter space. For some table sizes the compiler turns that run of ifs into a
+// single read at an address it works out from the camera number, and a parameter read at a
+// run-time address is first copied, all of it, into every thread's stack frame.
+template <typename T>
+__device__ __forceinline__ CudaSurface<T> pick_surface(
+    bool pick,
+    const CudaSurface<T> candidate,
+    const CudaSurface<T> current) {
+  CudaSurface<T> picked;
+  picked.d_ptr = pick ? candidate.d_ptr : current.d_ptr;
+  picked.width = pick ? candidate.width : current.width;
+  picked.height = pick ? candidate.height : current.height;
+  picked.pitch = pick ? candidate.pitch : current.pitch;
+  return picked;
+}
+
+// The pixel a lone tap (kNoLoneTap, cudaTypes.h) names in the frames of the camera it names, and
+// whether it names one inside them: remapped_pixel() for that camera would have read the same
+// position from the maps and, inside the frame, returned this pixel. A tap that points outside
+// leaves `pixel` alone, and so does every tap where `src` holds no frames.
+template <typename T, int CHANNELS, typename T_in>
+__device__ __forceinline__ bool lone_tap_pixel(
+    const CudaSurface<T_in>& src,
+    int tap,
+    int b,
+    Pixel<T, CHANNELS>& pixel) {
+  const int srcX = lone_tap_x(tap);
+  const int srcY = lone_tap_y(tap);
+  if (srcX >= static_cast<int>(src.width) || srcY >= static_cast<int>(src.height)) {
+    return false;
+  }
+  pixel =
+      as_pixel<T, CHANNELS>(perform_cast<typename PixelVector<T, CHANNELS>::type>(*surface_ptr(src, b, srcX, srcY)));
+  return true;
+}
+
+// The (input, compute) pixel types the alpha blend entry points that take RemapSource are compiled
+// for, and the ones among them that can also write an 8-bit canvas. kAlphaBlendRemaps in
+// cudaMat.h tells the stitchers which pairs these are and has to name the same ones. They are the
+// pairs batched_remap_kernel_ex_offset() is compiled for that a four-channel input reaches.
+#define CUPANO_REMAPPED_ALPHA_PAIRS(X) \
+  X(uchar4, float3)                    \
+  X(uchar4, float4)                    \
+  X(uchar4, half3)                     \
+  X(float4, float4)                    \
+  X(half4, half4)                      \
+  X(Rgb10A2, half4)
+#define CUPANO_REMAPPED_ALPHA_CANVAS_PAIRS(X) \
+  X(uchar4, float3)                           \
+  X(uchar4, float4)                           \
+  X(uchar4, half3)
+
+// Whether a camera can be read at all: frames, both maps and a grid that is not negative.
+template <typename T_in>
+inline bool remap_source_is_valid(const RemapSource<T_in>& source) {
+  return source.src.d_ptr && source.mapX && source.mapY && source.remapW >= 0 && source.remapH >= 0;
+}
+
+// Kernels that can read either take their images as a template parameter: a pointer for flat
+// buffers - or, with N of them, for a table of those - and RemapSource<T_in> or
+// RemapSources<T_in, N> for cameras still to be remapped.
+template <typename IN>
+struct IsFlatInput {
+  static constexpr bool value = false;
+};
+template <typename T>
+struct IsFlatInput<T*> {
+  static constexpr bool value = true;
+};
+
+// Such a kernel declares its images as NotDeduced<IN>::type, which keeps IN out of template
+// argument deduction: a launch that does not name IN gets the default, flat buffers, whatever
+// const its pointers carry. Deduced, `T*` and `const T*` arguments would each compile a copy of
+// the kernel.
+template <typename IN>
+struct NotDeduced {
+  using type = IN;
+};
+
+// The pixel type of the frames such cameras are read from.
+template <typename IN>
+struct RemapPixelOf;
+template <typename T_in>
+struct RemapPixelOf<RemapSource<T_in>> {
+  using type = T_in;
+};
+template <typename T_in, int N_IMAGES>
+struct RemapPixelOf<RemapSources<T_in, N_IMAGES>> {
+  using type = T_in;
+};
 
 // Kernels that can do either take the output as a template parameter: `T*` for a flat buffer,
 // CudaSurface<T_out> for a canvas.

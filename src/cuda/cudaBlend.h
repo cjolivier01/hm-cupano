@@ -447,3 +447,72 @@ cudaError_t cudaBatchedAlphaBlendToCanvas(
     int channels,
     int batchSize,
     cudaStream_t stream = 0);
+
+/**
+ * @brief The lone-camera map (kNoLoneCamera, cudaTypes.h) of a two-camera blend mask.
+ *
+ * 0 where camera 1 has all the weight, 1 where camera 2 has, kNoLoneCamera elsewhere, by
+ * BatchedBlendKernel's own test for it: `m == 0` and `1 - m == 0`, in float.
+ *
+ * @param weights Camera 1's weight at each pixel as the device holds it, widened to float: for a
+ *                half mask the halves, not the floats they were rounded from.
+ * @param pixels  How many.
+ */
+inline std::vector<unsigned char> cudaLoneCameraMap(const float* weights, size_t pixels) {
+  std::vector<unsigned char> map(pixels, kNoLoneCamera);
+  for (size_t i = 0; i < pixels; ++i) {
+    const float m = weights[i];
+    if (m == 0.0f) {
+      map[i] = 1;
+    } else if (1.0f - m == 0.0f) {
+      map[i] = 0;
+    }
+  }
+  return map;
+}
+
+/**
+ * @brief cudaBatchedAlphaBlend() over two cameras that are remapped as they are read.
+ *
+ * The result is the one batched_remap_kernel_ex_offset() into two buffers, each clear outside its
+ * camera's remap grid, followed by cudaBatchedAlphaBlend() would give - the same bits - in one
+ * pass over the canvas and without the buffers. Where the mask gives one camera all the weight,
+ * the lone-tap table says which and where in its frame, and that pixel is all that is read.
+ *
+ * Compiled for the pixel types in CUPANO_REMAPPED_ALPHA_PAIRS (cudaUtils.cuh).
+ *
+ * @param image1,image2 The cameras; see RemapSource.
+ * @param d_mask   Weight of image 1 at each canvas pixel, [H x W], not batched.
+ * @param d_loneTaps cudaLoneTaps() of cudaLoneCameraMap() of that mask and of these cameras'
+ *                 maps, [H x W], on the device. A table built from another mask or other maps
+ *                 gives another image.
+ * @param d_output batch*H*W*channels scalars of @p T_compute.
+ */
+template <typename T_in, typename T_compute, typename F_T = float>
+cudaError_t cudaBatchedAlphaBlendRemapped(
+    const RemapSource<T_in>& image1,
+    const RemapSource<T_in>& image2,
+    const BaseScalar_t<T_compute>* d_mask,
+    const int* d_loneTaps,
+    BaseScalar_t<T_compute>* d_output,
+    int imageWidth,
+    int imageHeight,
+    int batchSize,
+    cudaStream_t stream = 0);
+
+/**
+ * @brief cudaBatchedAlphaBlendRemapped() with the result written to a canvas of another pixel
+ *        type; see cudaBatchedAlphaBlendToCanvas(). Compiled for the pixel types in
+ *        CUPANO_REMAPPED_ALPHA_CANVAS_PAIRS.
+ */
+template <typename T_in, typename T_compute, typename T_out, typename F_T = float>
+cudaError_t cudaBatchedAlphaBlendRemappedToCanvas(
+    const RemapSource<T_in>& image1,
+    const RemapSource<T_in>& image2,
+    const BaseScalar_t<T_compute>* d_mask,
+    const int* d_loneTaps,
+    const CudaSurface<T_out>& canvas,
+    int imageWidth,
+    int imageHeight,
+    int batchSize,
+    cudaStream_t stream = 0);

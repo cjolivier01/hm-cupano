@@ -247,10 +247,13 @@ TEST(CudaBlendSmallTest, CompactWorkspaceIsBitExactHalf) {
   check_compact_workspace<__half>();
 }
 
+#include <memory>
+#include <random>
 #include <type_traits>
 #include "cupano/cuda/cudaBlend3.h"
 #include "cupano/cuda/cudaBlendN.h"
 #include "cupano/cuda/cudaMakeFull.h"
+#include "cupano/cuda/cudaRemap.h"
 
 namespace {
 template <typename T, int N, bool three>
@@ -1391,6 +1394,568 @@ TEST(CudaBlendSmallTest, OneLevelMaterializeRebuildsTheBlend) {
   check_one_level_materialize<float>();
   check_one_level_materialize<__half>();
 }
+
+// -----------------------------------------------------------------------------
+// The ...Remapped entry points: the alpha composite reads each camera through its remap maps,
+// where the others blend buffers a remap filled first.
+namespace {
+// Host data on the device for as long as a check runs.
+template <typename V>
+class OnDevice {
+ public:
+  explicit OnDevice(const std::vector<V>& host) : OnDevice(host.size()) {
+    if (data_ && cudaMemcpy(data_, host.data(), bytes_, cudaMemcpyHostToDevice) != cudaSuccess)
+      release();
+  }
+  // Zeroed.
+  explicit OnDevice(size_t count) : bytes_(count * sizeof(V)) {
+    if (cudaMalloc(&data_, bytes_) != cudaSuccess) {
+      data_ = nullptr;
+    } else if (cudaMemset(data_, 0, bytes_) != cudaSuccess) {
+      release();
+    }
+  }
+  OnDevice(const OnDevice&) = delete;
+  OnDevice& operator=(const OnDevice&) = delete;
+  ~OnDevice() {
+    release();
+  }
+  V* get() const {
+    return static_cast<V*>(data_);
+  }
+  std::vector<V> download() const {
+    std::vector<V> host(bytes_ / sizeof(V));
+    if (!data_ || cudaMemcpy(host.data(), data_, bytes_, cudaMemcpyDeviceToHost) != cudaSuccess)
+      host.clear();
+    return host;
+  }
+
+ private:
+  void release() {
+    cudaFree(data_);
+    data_ = nullptr;
+  }
+  void* data_ = nullptr;
+  size_t bytes_ = 0;
+};
+
+// Frame pixels of each input type: colours across the type's range, and an alpha that is opaque
+// for most, transparent for some and neither for a few - below zero included, where the type can
+// hold one, since the kernels do not all read that the same way.
+float frame_colour(std::mt19937& rng) {
+  return (static_cast<int>(rng() % 1209) - 8) * 0.25f;
+}
+float frame_alpha(std::mt19937& rng) {
+  const unsigned pick = rng() % 20;
+  return pick < 14 ? 255.0f : (pick < 18 ? 0.0f : (pick == 18 ? -1.0f : 3.5f));
+}
+void frame_pixel(std::mt19937& rng, uchar4& p) {
+  const unsigned bits = rng();
+  const unsigned pick = rng() % 20;
+  p.x = static_cast<unsigned char>(bits);
+  p.y = static_cast<unsigned char>(bits >> 8);
+  p.z = static_cast<unsigned char>(bits >> 16);
+  p.w = pick < 14 ? 255 : (pick < 18 ? 0 : static_cast<unsigned char>(bits >> 24));
+}
+void frame_pixel(std::mt19937& rng, float4& p) {
+  p.x = frame_colour(rng);
+  p.y = frame_colour(rng);
+  p.z = frame_colour(rng);
+  p.w = frame_alpha(rng);
+}
+void frame_pixel(std::mt19937& rng, half4& p) {
+  p.x = __float2half(frame_colour(rng));
+  p.y = __float2half(frame_colour(rng));
+  p.z = __float2half(frame_colour(rng));
+  p.w = __float2half(frame_alpha(rng));
+}
+void frame_pixel(std::mt19937& rng, Rgb10A2& p) {
+  p.value = rng();
+}
+
+// A camera as a stitcher holds it. Each has frames of a size and a row padding of its own, so a
+// kernel that reads one camera's frames with another's geometry reads the wrong pixel.
+template <typename T_in>
+struct RemappedCamera {
+  int frameW = 0, frameH = 0, remapW = 0, remapH = 0, offsetX = 0, offsetY = 0;
+  std::uint32_t pitch = 0;
+  std::unique_ptr<OnDevice<unsigned char>> frames;
+  // The maps as given, and with every entry that leaves the frame made the unmapped marker.
+  std::unique_ptr<OnDevice<unsigned short>> mapX, mapY, markedX, markedY;
+  // The maps as given, on the host: what a lone-tap table is built from.
+  std::vector<unsigned short> hostMapX, hostMapY;
+
+  CudaSurface<T_in> surface() const {
+    return CudaSurface<T_in>{
+        reinterpret_cast<T_in*>(frames->get()),
+        static_cast<std::uint32_t>(frameW),
+        static_cast<std::uint32_t>(frameH),
+        pitch};
+  }
+  RemapSource<T_in> source(int outside_alpha) const {
+    return RemapSource<T_in>{surface(), mapX->get(), mapY->get(), offsetX, offsetY, remapW, remapH, outside_alpha};
+  }
+  HostRemapMaps host_maps() const {
+    return HostRemapMaps{hostMapX.data(), hostMapY.data(), offsetX, offsetY, remapW, remapH};
+  }
+};
+
+constexpr int kRemappedW = 83, kRemappedH = 45, kRemappedBatch = 2;
+
+// The first camera hangs off the top left of the canvas and the last off the bottom right; the
+// rest land where the seed puts them, over each other and over nothing. A map entry is a frame
+// position, the unmapped marker, or one that leaves the frame by a column, by a row, or by a
+// marker in one coordinate only.
+template <typename T_in>
+RemappedCamera<T_in> make_remapped_camera(int index, int cameras, std::mt19937& rng) {
+  RemappedCamera<T_in> camera;
+  camera.frameW = 40 + 3 * index;
+  camera.frameH = 31 + 2 * index;
+  // Padded by whole pixels of the widest input: a float4 has to sit on sixteen bytes.
+  camera.pitch = static_cast<std::uint32_t>(camera.frameW * sizeof(T_in) + 16 * (index % 3));
+  camera.remapW = 44 + static_cast<int>(rng() % 20);
+  camera.remapH = 30 + static_cast<int>(rng() % 14);
+  if (index == 0) {
+    camera.offsetX = -7;
+    camera.offsetY = -4;
+  } else if (index == cameras - 1) {
+    camera.offsetX = kRemappedW - camera.remapW + 11;
+    camera.offsetY = kRemappedH - camera.remapH + 6;
+  } else {
+    camera.offsetX = static_cast<int>(rng() % (kRemappedW - 20)) - 10;
+    camera.offsetY = static_cast<int>(rng() % (kRemappedH - 10)) - 6;
+  }
+
+  std::vector<unsigned char> frames(static_cast<size_t>(camera.pitch) * camera.frameH * kRemappedBatch, 0x5A);
+  for (int b = 0; b < kRemappedBatch; ++b) {
+    for (int y = 0; y < camera.frameH; ++y) {
+      unsigned char* row = frames.data() + (static_cast<size_t>(b) * camera.frameH + y) * camera.pitch;
+      for (int x = 0; x < camera.frameW; ++x) {
+        T_in pixel;
+        frame_pixel(rng, pixel);
+        std::memcpy(row + x * sizeof(T_in), &pixel, sizeof(T_in));
+      }
+    }
+  }
+  camera.frames = std::make_unique<OnDevice<unsigned char>>(frames);
+
+  const size_t entries = static_cast<size_t>(camera.remapW) * camera.remapH;
+  std::vector<unsigned short> mapX(entries), mapY(entries);
+  for (size_t i = 0; i < entries; ++i) {
+    mapX[i] = static_cast<unsigned short>(rng() % camera.frameW);
+    mapY[i] = static_cast<unsigned short>(rng() % camera.frameH);
+    switch (rng() % 24) {
+      case 0:
+      case 1:
+        mapX[i] = mapY[i] = 65535;
+        break;
+      case 2:
+        mapX[i] = static_cast<unsigned short>(camera.frameW + rng() % 3);
+        break;
+      case 3:
+        mapY[i] = static_cast<unsigned short>(camera.frameH + rng() % 3);
+        break;
+      case 4:
+        mapY[i] = 65535;
+        break;
+      case 5:
+        mapX[i] = 65535;
+        break;
+      default:
+        break;
+    }
+  }
+  std::vector<unsigned short> markedX = mapX, markedY = mapY;
+  for (size_t i = 0; i < entries; ++i) {
+    if (mapX[i] >= camera.frameW || mapY[i] >= camera.frameH)
+      markedX[i] = markedY[i] = 65535;
+  }
+  camera.mapX = std::make_unique<OnDevice<unsigned short>>(mapX);
+  camera.mapY = std::make_unique<OnDevice<unsigned short>>(mapY);
+  camera.hostMapX = mapX;
+  camera.hostMapY = mapY;
+  camera.markedX = std::make_unique<OnDevice<unsigned short>>(markedX);
+  camera.markedY = std::make_unique<OnDevice<unsigned short>>(markedY);
+  return camera;
+}
+
+// Weights in sixty-fourths, which a half holds exactly: one camera with all the weight at about
+// half the pixels, none with any at a tenth, one with a weight that is not 1 and the rest with
+// none at another tenth, and a mix elsewhere. Two cameras share one weight.
+std::vector<float> make_remapped_mask(int cameras, Family family, std::mt19937& rng) {
+  const size_t pixels = static_cast<size_t>(kRemappedW) * kRemappedH;
+  if (family == Family::Two) {
+    std::vector<float> mask(pixels);
+    for (float& m : mask) {
+      const unsigned pick = rng() % 10;
+      m = pick < 3 ? 0.0f : (pick < 6 ? 1.0f : static_cast<float>(1 + rng() % 63) / 64.0f);
+    }
+    return mask;
+  }
+  std::vector<float> mask(pixels * cameras, 0.0f);
+  for (size_t i = 0; i < pixels; ++i) {
+    float* weights = mask.data() + i * cameras;
+    const unsigned pick = rng() % 10;
+    if (pick < 5) {
+      weights[rng() % cameras] = 1.0f;
+    } else if (pick == 5) {
+      weights[rng() % cameras] = 0.25f;
+    } else if (pick > 6) {
+      for (int c = 0; c < cameras; ++c)
+        weights[c] = (rng() % 3 == 0) ? 0.0f : static_cast<float>(1 + rng() % 63) / 64.0f;
+    }
+  }
+  return mask;
+}
+
+template <typename T>
+std::vector<T> as_scalars(const std::vector<float>& values) {
+  std::vector<T> out(values.size());
+  for (size_t i = 0; i < values.size(); ++i) {
+    if constexpr (std::is_same_v<T, __half>) {
+      out[i] = __float2half(values[i]);
+    } else {
+      out[i] = values[i];
+    }
+  }
+  return out;
+}
+
+// The blend of the remapped cameras must be, bit for bit, the blend of buffers the cameras were
+// remapped into first: zero outside each camera's remap grid, as a stitcher keeps them.
+//
+// `outside_alpha` picks the remap to match; see RemapSource. 255 is
+// batched_remap_kernel_ex_offset() as it is. 0 is the three-camera fused remap, which leaves a
+// pixel transparent black wherever its map entry leaves the frame - what
+// batched_remap_kernel_ex_offset() does for the unmapped marker, so that kernel stands in for it
+// over maps with every such entry marked.
+//
+// The same blend runs with other lone-tap tables. One with no taps and one whose taps name a
+// camera the blend does not have must change nothing: a tap is a shortcut, and a kernel that
+// cannot take it goes by the mask and the maps. One whose taps point at other pixels of the
+// right camera must change the image: the shortcut is taken where there is one. And the blend
+// runs into an 8-bit canvas where the input is 8-bit.
+template <typename T_in, typename T_compute, int N, Family family>
+void check_remapped_blend_is_the_blend_of_the_remapped(int outside_alpha) {
+  using T = BaseScalar_t<T_compute>;
+  constexpr int channels = static_cast<int>(sizeof(T_compute) / sizeof(T));
+  constexpr int w = kRemappedW, h = kRemappedH, batch = kRemappedBatch;
+  const size_t pixels = static_cast<size_t>(w) * h;
+  const size_t values = pixels * batch * channels;
+  SCOPED_TRACE(
+      "cameras=" + std::to_string(N) + " channels=" + std::to_string(channels) +
+      " outside_alpha=" + std::to_string(outside_alpha) + " input bytes=" + std::to_string(sizeof(T_in)) +
+      " scalar bytes=" + std::to_string(sizeof(T)));
+  cudaStream_t stream = nullptr;
+  CUDA_CHECK(cudaStreamCreate(&stream));
+
+  std::mt19937 rng(20240611u + 97u * N + 7u * channels + static_cast<unsigned>(sizeof(T_in) + sizeof(T)));
+  std::vector<RemappedCamera<T_in>> cameras;
+  for (int i = 0; i < N; ++i)
+    cameras.push_back(make_remapped_camera<T_in>(i, N, rng));
+  const std::vector<float> weights = make_remapped_mask(N, family, rng);
+  std::vector<unsigned char> lone;
+  if (family == Family::Two) {
+    lone = cudaLoneCameraMap(weights.data(), pixels);
+  } else if (family == Family::Three) {
+    lone = cudaLoneCameraMap3(weights.data(), pixels);
+  } else {
+    lone = cudaLoneCameraMapN(weights.data(), pixels, N);
+  }
+  // The map has to have something to say, and somewhere to say nothing.
+  ASSERT_GT(std::count(lone.begin(), lone.end(), kNoLoneCamera), 0);
+  ASSERT_GT(std::count(lone.begin(), lone.end(), static_cast<unsigned char>(N - 1)), 0);
+  std::vector<HostRemapMaps> host_maps;
+  for (const RemappedCamera<T_in>& camera : cameras)
+    host_maps.push_back(camera.host_maps());
+  const std::vector<int> taps = cudaLoneTaps(lone.data(), w, h, host_maps.data(), N);
+  // So does the table: taps inside a frame, taps that leave it, and lone cameras with no tap.
+  std::vector<int> stray_taps = taps, moved_taps = taps;
+  size_t inside = 0, outside = 0, untapped = 0;
+  for (size_t i = 0; i < pixels; ++i) {
+    if (taps[i] == kNoLoneTap) {
+      untapped += lone[i] != kNoLoneCamera;
+      continue;
+    }
+    const int c = lone_tap_camera(taps[i]);
+    ASSERT_EQ(c, lone[i]);
+    const int x = lone_tap_x(taps[i]), y = lone_tap_y(taps[i]);
+    stray_taps[i] = lone_tap(kLoneTapCameraLimit - 1, x, y);
+    if (x < cameras[c].frameW && y < cameras[c].frameH) {
+      ++inside;
+      moved_taps[i] = lone_tap(c, (x + 1) % cameras[c].frameW, (y + 1) % cameras[c].frameH);
+    } else {
+      ++outside;
+    }
+  }
+  ASSERT_GT(inside, 0u);
+  ASSERT_GT(outside, 0u);
+  ASSERT_GT(untapped, 0u);
+  const OnDevice<T> d_mask(as_scalars<T>(weights));
+  const OnDevice<int> d_taps(taps);
+  const OnDevice<int> d_no_taps(std::vector<int>(pixels, kNoLoneTap));
+  const OnDevice<int> d_stray_taps(stray_taps);
+  const OnDevice<int> d_moved_taps(moved_taps);
+
+  // The reference: remap, then blend.
+  std::vector<std::unique_ptr<OnDevice<T>>> remapped;
+  std::vector<const T*> pointers;
+  for (int i = 0; i < N; ++i) {
+    remapped.push_back(std::make_unique<OnDevice<T>>(values));
+    pointers.push_back(remapped.back()->get());
+    const RemappedCamera<T_in>& camera = cameras[i];
+    const CudaSurface<T_compute> dest{
+        reinterpret_cast<T_compute*>(remapped.back()->get()),
+        static_cast<std::uint32_t>(w),
+        static_cast<std::uint32_t>(h),
+        static_cast<std::uint32_t>(w * sizeof(T_compute))};
+    CUDA_CHECK((batched_remap_kernel_ex_offset<T_in, T_compute>(
+        camera.surface(),
+        dest,
+        outside_alpha == 0 ? camera.markedX->get() : camera.mapX->get(),
+        outside_alpha == 0 ? camera.markedY->get() : camera.mapY->get(),
+        T_in{},
+        batch,
+        camera.remapW,
+        camera.remapH,
+        camera.offsetX,
+        camera.offsetY,
+        /*no_unmapped_write=*/false,
+        stream)));
+  }
+  const OnDevice<const T*> d_pointers(pointers);
+  const OnDevice<T> d_expected(values);
+  if constexpr (family == Family::Two) {
+    CUDA_CHECK((cudaBatchedAlphaBlend<T, float>(
+        pointers[0], pointers[1], d_mask.get(), d_expected.get(), w, h, channels, batch, stream)));
+  } else if constexpr (family == Family::Three) {
+    CUDA_CHECK((cudaBatchedAlphaBlend3<T, float>(
+        pointers[0], pointers[1], pointers[2], d_mask.get(), d_expected.get(), w, h, channels, batch, stream)));
+  } else {
+    CUDA_CHECK((cudaBatchedAlphaBlendN<T, float, N, channels>(
+        d_pointers.get(), d_mask.get(), d_expected.get(), w, h, batch, stream)));
+  }
+
+  // The same in one pass.
+  const auto blend = [&](const int* lone_taps, T* output) -> cudaError_t {
+    if constexpr (family == Family::Two) {
+      return cudaBatchedAlphaBlendRemapped<T_in, T_compute>(
+          cameras[0].source(outside_alpha),
+          cameras[1].source(outside_alpha),
+          d_mask.get(),
+          lone_taps,
+          output,
+          w,
+          h,
+          batch,
+          stream);
+    } else if constexpr (family == Family::Three) {
+      return cudaBatchedAlphaBlendRemapped3<T_in, T_compute>(
+          cameras[0].source(outside_alpha),
+          cameras[1].source(outside_alpha),
+          cameras[2].source(outside_alpha),
+          d_mask.get(),
+          lone_taps,
+          output,
+          w,
+          h,
+          batch,
+          stream);
+    } else {
+      RemapSources<T_in, N> sources{};
+      for (int i = 0; i < N; ++i)
+        sources.image[i] = cameras[i].source(outside_alpha);
+      return cudaBatchedAlphaBlendRemappedN<T_in, T_compute, N>(
+          sources, d_mask.get(), lone_taps, output, w, h, batch, stream);
+    }
+  };
+  const OnDevice<T> d_gathered(values), d_untapped(values), d_stray(values), d_moved(values);
+  CUDA_CHECK(blend(d_taps.get(), d_gathered.get()));
+  CUDA_CHECK(blend(d_no_taps.get(), d_untapped.get()));
+  CUDA_CHECK(blend(d_stray_taps.get(), d_stray.get()));
+  CUDA_CHECK(blend(d_moved_taps.get(), d_moved.get()));
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+
+  const std::vector<T> expected = d_expected.download();
+  const std::vector<T> gathered = d_gathered.download();
+  const std::vector<T> untapped_blend = d_untapped.download();
+  const std::vector<T> stray = d_stray.download();
+  const std::vector<T> moved = d_moved.download();
+  ASSERT_EQ(expected.size(), values);
+  ASSERT_EQ(gathered.size(), values);
+  ASSERT_EQ(untapped_blend.size(), values);
+  ASSERT_EQ(stray.size(), values);
+  ASSERT_EQ(moved.size(), values);
+  // The reference has to have had something to get wrong: pixels that are not zero.
+  ASSERT_FALSE(std::all_of(expected.begin(), expected.end(), [](const T& v) {
+    T zero{};
+    return std::memcmp(&v, &zero, sizeof(T)) == 0;
+  }));
+  EXPECT_EQ(0, std::memcmp(expected.data(), gathered.data(), values * sizeof(T)))
+      << "the remapped blend differs from the blend of the remapped";
+  EXPECT_EQ(0, std::memcmp(expected.data(), untapped_blend.data(), values * sizeof(T)))
+      << "the remapped blend differs without lone taps";
+  // With N_IMAGES at the limit every camera a tap can name is one the blend has.
+  if (N < kLoneTapCameraLimit) {
+    EXPECT_EQ(0, std::memcmp(expected.data(), stray.data(), values * sizeof(T)))
+        << "the remapped blend took a tap that names a camera it does not have";
+  }
+  EXPECT_NE(0, std::memcmp(expected.data(), moved.data(), values * sizeof(T)))
+      << "the remapped blend ignores its lone taps";
+
+  if constexpr (std::is_same_v<T_in, uchar4>) {
+    constexpr std::uint32_t pitch = w * sizeof(uchar4) + 12;
+    constexpr unsigned char untouched = 0xA5;
+    const size_t canvas_bytes = static_cast<size_t>(pitch) * h * batch;
+    const OnDevice<unsigned char> d_direct(std::vector<unsigned char>(canvas_bytes, untouched));
+    const OnDevice<unsigned char> d_copied(std::vector<unsigned char>(canvas_bytes, untouched));
+    const auto canvas = [&](const OnDevice<unsigned char>& bytes) {
+      return CudaSurface<uchar4>{
+          reinterpret_cast<uchar4*>(bytes.get()), static_cast<std::uint32_t>(w), static_cast<std::uint32_t>(h), pitch};
+    };
+    const CudaSurface<T_compute> flat{
+        reinterpret_cast<T_compute*>(d_expected.get()),
+        static_cast<std::uint32_t>(w),
+        static_cast<std::uint32_t>(h),
+        static_cast<std::uint32_t>(w * sizeof(T_compute))};
+    CUDA_CHECK((copy_roi_batched<T_compute, uchar4>(flat, w, h, 0, 0, canvas(d_copied), 0, 0, batch, stream)));
+    if constexpr (family == Family::Two) {
+      CUDA_CHECK((cudaBatchedAlphaBlendRemappedToCanvas<T_in, T_compute, uchar4>(
+          cameras[0].source(outside_alpha),
+          cameras[1].source(outside_alpha),
+          d_mask.get(),
+          d_taps.get(),
+          canvas(d_direct),
+          w,
+          h,
+          batch,
+          stream)));
+    } else if constexpr (family == Family::Three) {
+      CUDA_CHECK((cudaBatchedAlphaBlendRemappedToCanvas3<T_in, T_compute, uchar4>(
+          cameras[0].source(outside_alpha),
+          cameras[1].source(outside_alpha),
+          cameras[2].source(outside_alpha),
+          d_mask.get(),
+          d_taps.get(),
+          canvas(d_direct),
+          w,
+          h,
+          batch,
+          stream)));
+    } else {
+      RemapSources<T_in, N> sources{};
+      for (int i = 0; i < N; ++i)
+        sources.image[i] = cameras[i].source(outside_alpha);
+      CUDA_CHECK((cudaBatchedAlphaBlendRemappedToCanvasN<T_in, T_compute, uchar4, N>(
+          sources, d_mask.get(), d_taps.get(), canvas(d_direct), w, h, batch, stream)));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const std::vector<unsigned char> direct = d_direct.download(), copied = d_copied.download();
+    ASSERT_EQ(direct.size(), canvas_bytes);
+    ASSERT_EQ(copied.size(), canvas_bytes);
+    EXPECT_EQ(direct, copied) << "the canvas the remapped blend wrote differs from the copied blend";
+  }
+  CUDA_CHECK(cudaStreamDestroy(stream));
+}
+
+// Every pixel type pair the entry points are compiled for; see CUPANO_REMAPPED_ALPHA_PAIRS.
+template <int N, Family family>
+void check_remapped_blends(int outside_alpha) {
+  check_remapped_blend_is_the_blend_of_the_remapped<uchar4, float3, N, family>(outside_alpha);
+  check_remapped_blend_is_the_blend_of_the_remapped<uchar4, float4, N, family>(outside_alpha);
+  check_remapped_blend_is_the_blend_of_the_remapped<uchar4, half3, N, family>(outside_alpha);
+  check_remapped_blend_is_the_blend_of_the_remapped<float4, float4, N, family>(outside_alpha);
+  check_remapped_blend_is_the_blend_of_the_remapped<half4, half4, N, family>(outside_alpha);
+  check_remapped_blend_is_the_blend_of_the_remapped<Rgb10A2, half4, N, family>(outside_alpha);
+}
+} // namespace
+
+TEST(CudaBlendRemappedTest, TwoCamerasBlendAsTheRemappedDo) {
+  check_remapped_blends<2, Family::Two>(255);
+  check_remapped_blends<2, Family::Two>(0);
+}
+TEST(CudaBlendRemappedTest, ThreeCamerasBlendAsTheRemappedDo) {
+  check_remapped_blends<3, Family::Three>(255);
+  check_remapped_blends<3, Family::Three>(0);
+}
+TEST(CudaBlendRemappedTest, NCamerasBlendAsTheRemappedDo) {
+  check_remapped_blends<2, Family::Many>(255);
+  check_remapped_blends<3, Family::Many>(255);
+  check_remapped_blends<5, Family::Many>(255);
+  check_remapped_blends<8, Family::Many>(255);
+  check_remapped_blends<4, Family::Many>(0);
+}
+
+// A lone-camera map says what the kernel's own test on the weights says, and no more.
+TEST(CudaBlendRemappedTest, LoneCameraMapsFollowTheKernelsTests) {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  // Two cameras: camera 1's weight; all of it, none of it, or neither.
+  const std::vector<float> two = {1.0f, 0.0f, -0.0f, 0.5f, 0.99999994f, 1.0000001f, nan, -1.0f};
+  EXPECT_EQ(
+      cudaLoneCameraMap(two.data(), two.size()),
+      (std::vector<unsigned char>{0, 1, 1, kNoLoneCamera, kNoLoneCamera, kNoLoneCamera, kNoLoneCamera, kNoLoneCamera}));
+  // Three cameras: a weight of exactly one beside two of exactly zero.
+  const std::vector<float> three = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, -0.0f, 0.0f, 0.0f, 1.0f, 0.5f, 0.0f, 0.0f,
+                                    0.5f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f,  1.0f, 1.0f, 0.0f, nan,  0.0f, 0.0f};
+  EXPECT_EQ(
+      cudaLoneCameraMap3(three.data(), three.size() / 3),
+      (std::vector<unsigned char>{0, 1, 2, kNoLoneCamera, kNoLoneCamera, kNoLoneCamera, kNoLoneCamera, kNoLoneCamera}));
+  // N cameras: one weight that is not zero, and above it.
+  const std::vector<float> many = {0.0f, 0.0f,  1.0f, 0.0f, 0.25f, 0.0f, 0.0f, -0.0f, 0.0f, 0.0f,
+                                   0.0f, 2.0f,  0.0f, 0.0f, 0.0f,  0.0f, 0.5f, 0.5f,  0.0f, 0.0f,
+                                   0.0f, -1.0f, 0.0f, 0.0f, nan,   0.0f, 0.0f, 0.0f};
+  EXPECT_EQ(
+      cudaLoneCameraMapN(many.data(), many.size() / 4, 4),
+      (std::vector<unsigned char>{2, 0, 3, kNoLoneCamera, kNoLoneCamera, kNoLoneCamera, kNoLoneCamera}));
+}
+
+// A lone tap is the lone camera and that camera's map entry for the pixel, where the pixel is on
+// the camera's grid and the entry is a position a tap can hold.
+TEST(CudaBlendRemappedTest, LoneTapsAreTheLoneCamerasMapEntries) {
+  // A tap holds any camera and position up to the limits, and is never kNoLoneTap's sign.
+  const int last = lone_tap(kLoneTapCameraLimit - 1, kLoneTapCoordLimit - 1, kLoneTapCoordLimit - 1);
+  EXPECT_EQ(last, std::numeric_limits<int>::max());
+  EXPECT_EQ(lone_tap_camera(last), kLoneTapCameraLimit - 1);
+  EXPECT_EQ(lone_tap_x(last), kLoneTapCoordLimit - 1);
+  EXPECT_EQ(lone_tap_y(last), kLoneTapCoordLimit - 1);
+  EXPECT_EQ(lone_tap(0, 0, 0), 0);
+  EXPECT_EQ(lone_tap_camera(lone_tap(5, 3, 9)), 5);
+  EXPECT_EQ(lone_tap_x(lone_tap(5, 3, 9)), 3);
+  EXPECT_EQ(lone_tap_y(lone_tap(5, 3, 9)), 9);
+
+  // A 4 x 3 canvas. Camera 0's grid is 3 x 2 at (-1, 0), its first column off the canvas, and
+  // camera 1's is 2 x 2 at (2, 1).
+  const std::vector<unsigned short> x0 = {9, 10, 11, 12, 16383, 16384}, y0 = {1, 2, 3, 4, 5, 6};
+  const std::vector<unsigned short> x1 = {20, 65535, 22, 23}, y1 = {30, 65535, 16383, 16384};
+  const HostRemapMaps cameras[2] = {{x0.data(), y0.data(), -1, 0, 3, 2}, {x1.data(), y1.data(), 2, 1, 2, 2}};
+  const unsigned char none = kNoLoneCamera;
+  const std::vector<unsigned char> lone = {0, 0, 0, 1, 0, 0, 1, 1, none, 0, 1, 1};
+  const int no = kNoLoneTap;
+  // Row 0: two entries of camera 0, then a pixel right of its grid and one above camera 1's.
+  // Row 1: a column at the limit, a column past it, an entry of camera 1, and an unmapped one.
+  // Row 2: no lone camera, a pixel below camera 0's grid, a row at the limit, and a row past it.
+  EXPECT_EQ(
+      cudaLoneTaps(lone.data(), 4, 3, cameras, 2),
+      (std::vector<int>{
+          lone_tap(0, 10, 2),
+          lone_tap(0, 11, 3),
+          no,
+          no,
+          lone_tap(0, 16383, 5),
+          no,
+          lone_tap(1, 20, 30),
+          no,
+          no,
+          no,
+          lone_tap(1, 22, 16383),
+          no}));
+  // A camera the caller did not pass has no taps.
+  EXPECT_EQ(
+      cudaLoneTaps(lone.data(), 4, 3, cameras, 1),
+      (std::vector<int>{
+          lone_tap(0, 10, 2), lone_tap(0, 11, 3), no, no, lone_tap(0, 16383, 5), no, no, no, no, no, no, no}));
+}
+
 #endif
 
 namespace {

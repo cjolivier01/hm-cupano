@@ -426,3 +426,67 @@ cudaError_t cudaBatchedAlphaBlendToCanvas3(
     int channels,
     int batchSize,
     cudaStream_t stream = 0);
+
+/**
+ * @brief The lone-camera map (kNoLoneCamera, cudaTypes.h) of a three-camera blend mask.
+ *
+ * The camera whose weight is exactly 1 where the other two are exactly 0, which is
+ * BatchedBlendKernel3's own test for a camera with all the weight; kNoLoneCamera elsewhere.
+ *
+ * @param weights Three weights a pixel as the device holds them, widened to float: for a half
+ *                mask the halves, not the floats they were rounded from.
+ * @param pixels  How many pixels.
+ */
+inline std::vector<unsigned char> cudaLoneCameraMap3(const float* weights, size_t pixels) {
+  std::vector<unsigned char> map(pixels, kNoLoneCamera);
+  for (size_t i = 0; i < pixels; ++i) {
+    const float m1 = weights[3 * i], m2 = weights[3 * i + 1], m3 = weights[3 * i + 2];
+    if (m1 == 1.0f && m2 == 0.0f && m3 == 0.0f) {
+      map[i] = 0;
+    } else if (m1 == 0.0f && m2 == 1.0f && m3 == 0.0f) {
+      map[i] = 1;
+    } else if (m1 == 0.0f && m2 == 0.0f && m3 == 1.0f) {
+      map[i] = 2;
+    }
+  }
+  return map;
+}
+
+/**
+ * @brief cudaBatchedAlphaBlend3() over three cameras that are remapped as they are read; see
+ *        cudaBatchedAlphaBlendRemapped().
+ *
+ * @param d_mask   Three weights per canvas pixel, [H x W x 3], not batched.
+ * @param d_loneTaps cudaLoneTaps() of cudaLoneCameraMap3() of that mask and of these cameras'
+ *                 maps, [H x W], on the device.
+ * @param d_output batch*H*W*channels scalars of @p T_compute.
+ */
+template <typename T_in, typename T_compute, typename F_T = float>
+cudaError_t cudaBatchedAlphaBlendRemapped3(
+    const RemapSource<T_in>& image1,
+    const RemapSource<T_in>& image2,
+    const RemapSource<T_in>& image3,
+    const BaseScalar_t<T_compute>* d_mask,
+    const int* d_loneTaps,
+    BaseScalar_t<T_compute>* d_output,
+    int imageWidth,
+    int imageHeight,
+    int batchSize,
+    cudaStream_t stream = 0);
+
+/**
+ * @brief cudaBatchedAlphaBlendRemapped3() with the result written to a canvas of another pixel
+ *        type; see cudaBatchedAlphaBlendToCanvas3().
+ */
+template <typename T_in, typename T_compute, typename T_out, typename F_T = float>
+cudaError_t cudaBatchedAlphaBlendRemappedToCanvas3(
+    const RemapSource<T_in>& image1,
+    const RemapSource<T_in>& image2,
+    const RemapSource<T_in>& image3,
+    const BaseScalar_t<T_compute>* d_mask,
+    const int* d_loneTaps,
+    const CudaSurface<T_out>& canvas,
+    int imageWidth,
+    int imageHeight,
+    int batchSize,
+    cudaStream_t stream = 0);
