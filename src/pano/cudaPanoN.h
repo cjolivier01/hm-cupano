@@ -39,8 +39,9 @@ struct StitchingContextN {
 
   // Per-frame clearing of the remap scratch is only needed for buffers something else writes.
   // The remap covers each camera's projected footprint, which the control maps fix for the life
-  // of the stitcher, so pixels outside it keep whatever the first clear left there. The blend
-  // destination is the exception - it is overwritten end to end every frame. A compact workspace
+  // of the stitcher, so pixels outside it keep whatever the first clear left there. A standard
+  // workspace blends into cudaBlendOut, which is not one of these buffers, so none of them is
+  // cleared after the first frame. A compact workspace aliases cudaBlendOut onto cudaFull[0] and
   // goes on clearing all of them every frame, which is more than it has to: its blend runs in
   // place over the first buffer and only reads the others.
   bool scratch_needs_clear{true};

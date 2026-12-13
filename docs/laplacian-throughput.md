@@ -7,9 +7,11 @@ three-camera implementation keeps its own launch geometry.
 
 Reconstruction accumulates the alpha-valid interpolation weight once per pixel,
 then reconstructs the color channels and copies alpha afterward. This preserves
-the addition order and division, while shortening the live state across the
-existing device-side alpha diagnostic. The kernel changes retain the
-workspace allocation sizes, pixel formats and pyramid levels.
+the addition order, while shortening the live state across the existing
+device-side alpha diagnostic. The division by that weight is skipped where all
+four neighbours are kept: the weights then sum to exactly 1 and the quotient is
+the sum itself. The kernel changes retain the workspace allocation sizes, pixel
+formats and pyramid levels.
 
 On SM 12.0, reconstruction uses `__launch_bounds__(128, 12)` to give the compiler
 the register budget for twelve resident blocks (1536 threads). Other architectures

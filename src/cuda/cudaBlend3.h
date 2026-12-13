@@ -327,7 +327,7 @@ cudaError_t cudaBatchedLaplacianBlendOptimized3(
  * Level 0 of the Laplacian blend run once at full resolution: same kernel, same [H x W x 3] mask
  * layout, no pyramid, no context, no device allocation.
  *
- * @param d_output May alias any input: each thread reads channel c of all three before writing it.
+ * @param d_output May alias any input: each thread reads every pixel it needs before it writes.
  */
 template <typename T, typename F_T = float>
 cudaError_t cudaBatchedAlphaBlend3(
