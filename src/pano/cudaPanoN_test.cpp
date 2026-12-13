@@ -47,6 +47,17 @@ bool has_lone_taps(const Stitcher& stitcher) {
   return Probe::of(stitcher);
 }
 
+// Whether a stitcher has put its remap maps on the device. They go up together, so one tells.
+template <class Stitcher>
+bool has_remap_maps(const Stitcher& stitcher) {
+  struct Probe : Stitcher {
+    static bool of(const Stitcher& s) {
+      return (s.*(&Probe::stitch_context_))->remap_x.front() != nullptr;
+    }
+  };
+  return Probe::of(stitcher);
+}
+
 constexpr float kTol = 1e-4f;
 
 // cudaMalloc hands back zeroed pages often enough that a canvas nothing wrote looks exactly like
@@ -884,6 +895,18 @@ TEST(CudaPanoNAlphaTest, RejectsOutOfRangeFeather) {
   const ControlMasksN masks = make_strip_masks(w, h, n, 32);
   hm::pano::cuda::CudaStitchPanoN<float4, float4> pano(1, BlendSettings::Alpha(-0.5f), masks, false, true);
   EXPECT_FALSE(pano.status().ok());
+}
+
+// The field's builder turns the masks down before the constructor uploads a map, so a map that is
+// not 16-bit comes back as its status and no map is left on the device.
+TEST(CudaPanoNAlphaTest, RejectsRemapMapsThatAreNot16Bit) {
+  constexpr int w = 64, h = 16, n = 2;
+  ControlMasksN masks = make_strip_masks(w, h, n, 32);
+  masks.img_col[0].convertTo(masks.img_col[0], CV_32F);
+  hm::pano::cuda::CudaStitchPanoN<float4, float4> pano(1, BlendSettings::Alpha(0.2f), masks, false, true);
+  EXPECT_EQ(pano.status().code(), cudaErrorInvalidValue);
+  EXPECT_NE(pano.status().message().find("CV_16U"), std::string::npos) << pano.status().message();
+  EXPECT_FALSE(has_remap_maps(pano));
 }
 
 // Counterpart to CudaPanoHardSeamTest.UnmappedSamplesComeOutBlackWithoutACanvasClear. The

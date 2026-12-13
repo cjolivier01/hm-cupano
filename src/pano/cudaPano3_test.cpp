@@ -54,6 +54,17 @@ bool has_lone_taps(const Stitcher& stitcher) {
   return Probe::of(stitcher);
 }
 
+// Whether a stitcher has put its remap maps on the device. They go up together, so one tells.
+template <class Stitcher>
+bool has_remap_maps(const Stitcher& stitcher) {
+  struct Probe : Stitcher {
+    static bool of(const Stitcher& s) {
+      return (s.*(&Probe::stitch_context_))->remap_0_x != nullptr;
+    }
+  };
+  return Probe::of(stitcher);
+}
+
 cv::Mat make_identity_map_x(int width, int height) {
   cv::Mat map(height, width, CV_16U);
   for (int y = 0; y < height; ++y) {
@@ -1205,8 +1216,9 @@ TEST(CudaPano3AlphaTest, RejectsOutOfRangeFeather) {
   EXPECT_FALSE(pano.status().ok());
 }
 
-// The field's builder turns the masks down before the constructor asks the device for anything, so
-// maps that are not 16-bit come back as its status, in a build with assertions too.
+// The field's builder turns the masks down before the constructor uploads a map, so a map that is
+// not 16-bit comes back as its status and no map is left on the device. The uploads used to come
+// first, and a build with assertions aborted on the first camera's column map.
 TEST(CudaPano3AlphaTest, RejectsRemapMapsThatAreNot16Bit) {
   constexpr int w = 64, h = 16, stride = 32;
   ControlMasks3 masks = make_strip_masks3(w, h, stride);
@@ -1214,6 +1226,7 @@ TEST(CudaPano3AlphaTest, RejectsRemapMapsThatAreNot16Bit) {
   hm::pano::cuda::CudaStitchPano3<float4, float4> pano(1, BlendSettings::Alpha(0.2f), masks, true, 0, false, false);
   EXPECT_EQ(pano.status().code(), cudaErrorInvalidValue);
   EXPECT_NE(pano.status().message().find("CV_16U"), std::string::npos) << pano.status().message();
+  EXPECT_FALSE(has_remap_maps(pano));
 }
 
 // The reference and fused paths share one blend dispatch, so they must agree in alpha mode too.
