@@ -1240,6 +1240,14 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
     return cudaErrorInvalidValue;
   if (context.numLevels < 1)
     return cudaErrorInvalidValue;
+  // An extent that has grown since it was latched would be blended against levels that are still
+  // zero outside the old one. Refused here, ahead of everything that records this call's
+  // pointers: bound first, the mask's would pass for the one the levels below were built from, and
+  // a later call that cached the mask pyramid would blend with the wrong levels. The first call
+  // latches the extents further down and has nothing to outgrow.
+  if (context.initialized &&
+      !extents_within_latched(context.imageExtents, context.levelExtents, context.imageWidth, context.imageHeight))
+    return cudaErrorInvalidValue;
 
   // This API historically accepts a new mask pointer on every call. Preserve that behavior by
   // rebuilding when the pointer changes even if caching is enabled. Same-pointer in-place updates
@@ -1335,10 +1343,6 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
         extents[lvl] = halve_extent(extents[lvl - 1]);
     }
   }
-  // An extent that has grown since it was latched would be blended against levels that are still
-  // zero outside the old one.
-  if (!extents_within_latched(context.imageExtents, context.levelExtents, context.imageWidth, context.imageHeight))
-    return cudaErrorInvalidValue;
 
   // The table of every level's image pointers; see d_levelPtrs. Level 0 is the caller's images,
   // which this API lets it change from one call to the next, so that row is uploaded again when
@@ -1369,8 +1373,11 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
       if (uploaded != cudaSuccess) {
         // The host copy is the only record of what the device table holds, and its level-0 row
         // now names pointers that never got there. Forgetting them makes the next call upload
-        // the row again whatever it is passed.
+        // the row again whatever it is passed. The mask is in the same position: its pointer is
+        // bound and its levels are not built yet, so it is forgotten too and the next call
+        // builds them.
         std::fill_n(context.h_levelPtrs.begin(), N_IMAGES, nullptr);
+        context.d_maskPyr[0] = nullptr;
         return uploaded;
       }
     }

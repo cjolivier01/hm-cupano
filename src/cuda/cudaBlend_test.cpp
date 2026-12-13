@@ -360,17 +360,18 @@ struct ExtentBlend {
       T* output,
       Context& context,
       int channels,
-      cudaStream_t stream) {
+      cudaStream_t stream,
+      bool cache_mask = false) {
     if constexpr (family == Family::Two) {
       return cudaBatchedLaplacianBlendWithContext<T, float>(
-          images[0], images[1], mask, output, context, channels, stream, false);
+          images[0], images[1], mask, output, context, channels, stream, cache_mask);
     } else if constexpr (family == Family::Three) {
       return cudaBatchedLaplacianBlendWithContext3<T, float>(
-          images[0], images[1], images[2], mask, output, context, channels, stream, false);
+          images[0], images[1], images[2], mask, output, context, channels, stream, cache_mask);
     } else {
       if (channels == 3)
-        return cudaBatchedLaplacianBlendWithContextN<T, float, N, 3>(images, mask, output, context, stream, false);
-      return cudaBatchedLaplacianBlendWithContextN<T, float, N, 4>(images, mask, output, context, stream, false);
+        return cudaBatchedLaplacianBlendWithContextN<T, float, N, 3>(images, mask, output, context, stream, cache_mask);
+      return cudaBatchedLaplacianBlendWithContextN<T, float, N, 4>(images, mask, output, context, stream, cache_mask);
     }
   }
 
@@ -560,17 +561,24 @@ void check_image_extents_bound_the_pyramid(bool compact) {
 
 // Once latched, an extent may shrink - the levels are then built wider than they need be - but
 // not grow: the levels are zero outside the old one, and the blend refuses rather than read them.
+// A refused call leaves the context as it found it, so the next blend comes out as it would from
+// a context that was never refused anything.
 template <typename T, int N, Family family>
 void check_extents_cannot_grow(bool compact) {
   using Blend = ExtentBlend<T, N, family>;
   constexpr int w = kExtentW, h = kExtentH, batch = 1, channels = 4, levels = 3;
   const size_t pixels = static_cast<size_t>(w) * h;
   const size_t bytes = pixels * batch * channels * sizeof(T);
-  // Every image has an equal say, and every image is zero, which honours any extent at all.
-  const std::vector<T> mask(pixels * Blend::mask_channels, static_cast<T>(1.0f / Blend::mask_channels));
+  // Two masks that differ at every level. Every image is zero to begin with, which honours any
+  // extent at all.
+  std::vector<T> mask(pixels * Blend::mask_channels), other_mask(mask.size());
+  for (size_t i = 0; i < mask.size(); ++i) {
+    mask[i] = static_cast<T>(float(i * 7 % 101) / 100.0f);
+    other_mask[i] = static_cast<T>(float((i * 13 + 50) % 101) / 100.0f);
+  }
   std::array<T*, N> device{};
   std::vector<const T*> pointers(N);
-  T *d_mask = nullptr, *d_output = nullptr;
+  T *d_mask = nullptr, *d_other_mask = nullptr, *d_output = nullptr, *d_expected = nullptr;
   cudaStream_t stream;
   CUDA_CHECK(cudaStreamCreate(&stream));
   for (int i = 0; i < N; ++i) {
@@ -580,7 +588,10 @@ void check_extents_cannot_grow(bool compact) {
   }
   CUDA_CHECK(cudaMalloc(&d_mask, mask.size() * sizeof(T)));
   CUDA_CHECK(cudaMemcpy(d_mask, mask.data(), mask.size() * sizeof(T), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMalloc(&d_other_mask, mask.size() * sizeof(T)));
+  CUDA_CHECK(cudaMemcpy(d_other_mask, other_mask.data(), mask.size() * sizeof(T), cudaMemcpyHostToDevice));
   CUDA_CHECK(cudaMalloc(&d_output, bytes));
+  CUDA_CHECK(cudaMalloc(&d_expected, bytes));
   {
     typename Blend::Context context(w, h, levels, batch, compact);
     const ImageExtent latched{8, 6, 40, 30};
@@ -610,12 +621,58 @@ void check_extents_cannot_grow(bool compact) {
       context.imageExtents[i] = latched;
     }
     EXPECT_EQ(blend(), cudaSuccess);
+
+    // Only cudaBatchedLaplacianBlendWithContextN() takes a new mask pointer after its first call,
+    // and builds the mask levels again when it sees one it is asked to cache. Here the pointer
+    // first arrives with a call that is refused, and the levels are still the old mask's.
+    const T* d_final_mask = d_mask;
+    const bool cache_mask = family == Family::Many;
+    if (family == Family::Many) {
+      d_final_mask = d_other_mask;
+      context.imageExtents[N - 1] = ImageExtent{0, 0, w, h};
+      EXPECT_EQ(
+          Blend::run(pointers, d_final_mask, d_output, context, channels, stream, cache_mask), cudaErrorInvalidValue);
+      context.imageExtents[N - 1] = latched;
+    }
+    // Images with something in every pixel of the latched extent and nothing outside it, through
+    // the context all of the above happened to and through one that has seen none of it. A
+    // compact workspace writes over its first image, so each blend gets its own upload.
+    std::array<std::vector<T>, N> host;
+    for (int i = 0; i < N; ++i) {
+      host[i].assign(pixels * channels, static_cast<T>(0.0f));
+      for (int y = latched.y0; y < latched.y1; ++y) {
+        for (int x = latched.x0; x < latched.x1; ++x) {
+          const size_t pixel = static_cast<size_t>(y) * w + x;
+          for (int c = 0; c < channels; ++c)
+            host[i][pixel * channels + c] =
+                static_cast<T>(c == 3 ? 255.0f : float((pixel * 7 + i * 131 + c * 29) % 251 + 1));
+        }
+      }
+    }
+    const auto upload = [&]() {
+      for (int i = 0; i < N; ++i)
+        CUDA_CHECK(cudaMemcpyAsync(device[i], host[i].data(), bytes, cudaMemcpyHostToDevice, stream));
+    };
+    typename Blend::Context fresh(w, h, levels, batch, compact);
+    for (int i = 0; i < N; ++i)
+      fresh.imageExtents[i] = latched;
+    upload();
+    ASSERT_EQ(Blend::run(pointers, d_final_mask, d_output, context, channels, stream, cache_mask), cudaSuccess);
+    upload();
+    ASSERT_EQ(Blend::run(pointers, d_final_mask, d_expected, fresh, channels, stream, cache_mask), cudaSuccess);
+    std::vector<T> blended(pixels * channels), expected(pixels * channels);
+    CUDA_CHECK(cudaMemcpyAsync(blended.data(), d_output, bytes, cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(expected.data(), d_expected, bytes, cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
+    EXPECT_EQ(std::memcmp(blended.data(), expected.data(), bytes), 0)
+        << "a context that refused a blend no longer blends like a new one, compact=" << compact;
   }
   for (T* p : device)
     CUDA_CHECK(cudaFree(p));
   CUDA_CHECK(cudaFree(d_mask));
+  CUDA_CHECK(cudaFree(d_other_mask));
   CUDA_CHECK(cudaFree(d_output));
+  CUDA_CHECK(cudaFree(d_expected));
   CUDA_CHECK(cudaStreamDestroy(stream));
 }
 #endif

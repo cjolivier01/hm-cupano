@@ -336,6 +336,32 @@ TEST(CudaBlendNTest, MaskCachePreservesDynamicMaskCompatibility) {
       cudaSuccess);
   expect_output(100.0f);
 
+  // A call the context refuses must not pass for the one that built the mask levels. The first
+  // image is zero from here on, which honours an extent that leaves its last column out, so that
+  // extent has room to grow. d_mask1 now picks the second image and d_mask2 the third.
+  CUDA_CHECK(cudaMemset(d_image1, 0, h_image1.size() * sizeof(float)));
+  CudaBatchLaplacianBlendContextN<float, N> refused(W, H, L, B);
+  const ImageExtent narrow{0, 0, W - 1, H};
+  refused.imageExtents[0] = narrow;
+  ASSERT_EQ(
+      (cudaBatchedLaplacianBlendWithContextN<float, float, N, C>(
+          d_images, d_mask1, d_output, refused, 0, /*cacheMaskPyramid=*/true)),
+      cudaSuccess);
+  expect_output(50.0f);
+  refused.imageExtents[0] = ImageExtent{0, 0, W, H};
+  ASSERT_EQ(
+      (cudaBatchedLaplacianBlendWithContextN<float, float, N, C>(
+          d_images, d_mask2, d_output, refused, 0, /*cacheMaskPyramid=*/true)),
+      cudaErrorInvalidValue);
+  refused.imageExtents[0] = narrow;
+  // The refused call was the first to see d_mask2. Had it been recorded then, this one would find
+  // nothing new about the mask and blend with the levels d_mask1 left: 50.
+  ASSERT_EQ(
+      (cudaBatchedLaplacianBlendWithContextN<float, float, N, C>(
+          d_images, d_mask2, d_output, refused, 0, /*cacheMaskPyramid=*/true)),
+      cudaSuccess);
+  expect_output(100.0f);
+
   cudaFree(d_image1);
   cudaFree(d_image2);
   cudaFree(d_image3);
