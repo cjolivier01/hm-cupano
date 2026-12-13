@@ -656,10 +656,11 @@ inline void note_missing_tap_table(const char* stitcher, const char* table, cv::
  *         camera into its buffer first, which needs none. The device's refusal is not thrown,
  *         and where no CUDA error was pending before it, it leaves none for a later call to find
  *         (detail::upload_tap_table()); the stitchers say that they go without
- *         (note_missing_tap_table()). They ask for the table after everything else they allocate
- *         at construction, none of which they check, so that a device with room for all but the
- *         table refuses the table and not a scratch buffer or a map. The host arrays the table is
- *         built in are allocated as any other, and a host out of memory throws.
+ *         (note_missing_tap_table()). They ask for the table after the scratch buffers and remap
+ *         maps they allocate at construction, whose results they do not check, so that a device
+ *         with room for all but the table refuses the table and not a scratch buffer or a map. The
+ *         host arrays the table is built in are allocated as any other, and a host out of memory
+ *         throws.
  */
 template <typename LoneCameras>
 inline std::unique_ptr<CudaMat<int>> upload_lone_taps(

@@ -189,6 +189,8 @@ CudaStitchPano<T_pipeline, T_compute>::CudaStitchPano(
         std::make_unique<CudaMat<T_compute>>(stitch_context_->batch_size(), blend_seam.cols, blend_seam.rows);
 
     stitch_context_->cudaBlendSoftSeam = std::make_unique<CudaMat<T_compute>>(blend_seam);
+    // The lone-tap table is the last thing this constructor asks the device for (upload_lone_taps()). The
+    // context below allocates at its first blend, and nothing at the one level a table is built for.
     if (kStitcherAlphaBlendRemaps<T_pipeline, T_compute> && blend.is_single_pass() &&
         !stitch_context_->minimizes_blend) {
       stitch_context_->cudaBlendLoneTaps = upload_lone_taps(

@@ -306,9 +306,14 @@ Result build_weights(
   divisor.setTo(1.0f, total == 0.0f);
   // cv::divide is not correctly rounded in every OpenCV build: 4.8 on aarch64 returns something other than one for
   // x / x, above it or below, for about a third of x. A pixel with one contributor is such a quotient wherever that
-  // camera tapers at its own footprint edge. The blend kernels' shortcuts and the lone-tap table compare a weight with
-  // one, the three-image kernel asserts that none is above it, and the two-image kernel, which makes the other weight
-  // 1 - m, can lose an 8-bit canvas a count. So a plane that is the whole of the total gets its one after the division.
+  // camera tapers at its own footprint edge. The two- and three-image kernels' shortcuts and their lone-tap tables
+  // take such a pixel only at exactly one (the N-image ones take any lone positive weight), and the three-image
+  // kernel asserts, over four channels, that no weight is above one. A weight a float under one costs an 8-bit canvas
+  // a count wherever a kernel uses it without normalizing: the two-image kernel, which makes the other weight 1 - m,
+  // where the other camera has data too or the compute type has three channels, and the three-image kernel over three
+  // channels. So a plane that is the whole of the total gets its one after the division. Nothing else is clamped: in
+  // that build a plane below its total never divides to more than one (tried for every total of a binade against the
+  // four floats under it).
   for (cv::Mat& plane : planes) {
     const cv::Mat whole = (plane == divisor);
     cv::divide(plane, divisor, plane);

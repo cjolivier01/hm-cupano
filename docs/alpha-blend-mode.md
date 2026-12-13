@@ -104,11 +104,16 @@ four-channel compute, and the two-image kernel takes a single-channel mask and s
 second weight as `1-m`. Normalizing once on the host makes all three consistent and makes the
 kernels' own normalization a no-op.
 
-A pixel with one contributor has to come out of that division at exactly one. The blend kernels'
-shortcuts and the lone-tap table take a pixel for one camera's only at one, and the three-image
-kernel asserts that no weight is above it. The two-image kernel takes the other weight as `1-m`
-and does not normalize, so at a weight one float off one it can land just under the camera's
-value where the other camera has data too, and the 8-bit store truncates that to a count less.
+A pixel with one contributor has to come out of that division at exactly one. The two- and
+three-image kernels' shortcuts and their lone-tap tables take a pixel for one camera's only at
+one, and the three-image kernel asserts that no weight is above it. The N-image kernel and its
+table take any lone positive weight. A weight a float under one lands just under the camera's
+value wherever a kernel uses it without normalizing, and the 8-bit store truncates that to a
+count less. The two-image kernel takes the other weight as `1-m` and never normalizes: over four
+channels it copies the pixel where the other camera's alpha is zero, so it loses the count only
+where the other camera has data too, and over three channels, with no alpha to go by, at every
+such pixel. The three-image kernel normalizes over four channels only and loses the count over
+three. The N-image kernel always normalizes, and a mask of `half` rounds such a weight to one.
 `cv::divide` does not promise the one: OpenCV 4.8 on aarch64 returns something else for `x / x`,
 above it or below, for about a third of `x`, and a camera that tapers at its own footprint edge,
 with no other weight there, is such a quotient. `build_weights()` therefore sets those weights to
@@ -250,7 +255,11 @@ line saying that it goes without the table, since nothing else tells a frame tha
 long from one that does not. Each constructor asks the device for the table last, after its
 scratch buffers and remap maps, whose allocations it does not check: a device with room for
 everything but the table then refuses the table, which a stitcher can go without, and not a
-buffer it cannot. A frame takes the route when the stitcher has a table and the frame's own
+buffer it cannot. That holds for what a constructor allocates. A canvas the stitcher allocates
+itself, for a caller that hands `process()` none, is asked for at the first frame, after the
+table: a device that had room for the table and has none left for that canvas fails the frame
+with an error, where it would have stitched without the table's four bytes a pixel. A frame
+takes the route when the stitcher has a table and the frame's own
 pixel type has a pair. Building the table takes host memory for the length of the constructor: a
 float copy of the mask, four bytes per mask channel and pixel, which is released before the taps
 are worked out, and then five bytes per canvas pixel until the table is on the device.
