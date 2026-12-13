@@ -86,6 +86,11 @@ int run(
   canvas.put(blendedCanvasResult.ConsumeValueOrDie());
 
   cudaStreamSynchronize(stream);
+  // The frame that finds the scratch as the allocator left it. With --perf the hash printed at the
+  // end is of the last frame instead, which finds it as the frame before left it.
+  if (options.canvas_hash) {
+    std::cout << "First canvas hash: " << std::hex << hm::bench::canvas_hash(canvas.latest()) << std::dec << std::endl;
+  }
 
   if (options.show) {
     hm::utils::display_scaled_image("canvas", hm::bench::to_writable_mat(canvas.latest().download()), 1, /*wait=*/true);
