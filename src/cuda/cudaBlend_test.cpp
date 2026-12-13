@@ -1999,13 +1999,15 @@ void check_remapped_blend_refusals() {
     SCOPED_TRACE(what);
     Arguments changed = good;
     change(changed);
+    // Turned away by the entry point, that is, and not by a launch that failed. The runtime turns
+    // a launch of no blocks away with the same error, and the entry point hands that on, so the
+    // status cannot tell the two apart. What an entry point prints about a failed launch can.
+    testing::internal::CaptureStderr();
     if (which != kCanvas)
       EXPECT_EQ(cudaErrorInvalidValue, blend(changed));
     if (which != kFlat)
       EXPECT_EQ(cudaErrorInvalidValue, blend_to_canvas(changed));
-    // Turned away by the entry point, that is, and not by a launch that failed: a launch of no
-    // blocks returns the same error, and the runtime remembers that one.
-    EXPECT_EQ(cudaSuccess, cudaGetLastError());
+    EXPECT_EQ("", testing::internal::GetCapturedStderr());
   };
   for (int i = 0; i < N; ++i) {
     const std::string camera = "camera " + std::to_string(i);
