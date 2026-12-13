@@ -19,7 +19,11 @@ blend reads (`cudaLoneTaps()`, one `int` per canvas pixel; see
 two loads, one waiting on the other, where the kernels above load the label, then two map entries,
 then the pixel. One launch covers the canvas for two to eight cameras. The N-camera stitcher no
 longer uploads a table of frames each frame, since the frames go to the kernel by value, and the
-three-camera reference route does in one launch what took a canvas clear and three.
+three-camera reference route does in one launch what took a canvas clear and three. That clear
+covered the whole buffer, so on that route the bytes between the rows of a padded canvas used to
+come back zero. The tapped kernel stores pixels and nothing else, and leaves those bytes as the
+caller handed them in, as the fused route and the other two stitchers always have. No pixel
+changes.
 
 A pixel has no tap where its label belongs to no camera, where the owner's remap grid does not
 reach, where the map entry is the unmapped marker, and where a coordinate does not fit the tap's
@@ -39,20 +43,30 @@ black rows, for one of the panorama's width that is higher. Those kernels read t
 canvas's width too, so a canvas of another width is no more right than it was; see
 [low-memory stitching](low-memory-stitching.md).
 
-The other kernels stay for three more cases. A tap numbers eight cameras and the kernel is compiled
-for two to eight, so `upload_hard_seam_taps()` returns no table for any other number, and an
-N-camera stitcher of one camera or of more than eight renders from the seam map. Like
-`upload_lone_taps()` it also returns none, and throws nothing, for a seam map or remap maps that
-are not as a stitcher uploads them - a camera's two maps of different sizes, say - and a stitcher
-over such maps is built as it was before there were tables. And the entry point is compiled from
-the CUDA sources only, for the pixel pairs in `kHardSeamTaps` (`cudaMat.h`), which are the pairs
-the other hard-seam kernels have. On the Vulkan backend that is no pair, and a stitcher whose
-canvas type no frames can take the route into builds no table (`kHardSeamTapsInto`).
+The other kernels also stay for a stitcher that has no table. A tap numbers eight cameras and the
+kernel is compiled for two to eight, so `upload_hard_seam_taps()` returns no table for any other
+number, and an N-camera stitcher of one camera or of more than eight renders from the seam map.
+Like `upload_lone_taps()` it also returns none, and throws nothing, for a seam map or remap maps
+that are not as a stitcher uploads them - a camera's two maps of different sizes, say, or a seam
+map that is a view of a wider one and so not one run of rows - and a stitcher over such maps is
+built as it was before there were tables. The same goes for a table the device will not take: when
+the allocation or the copy fails there is no table, and the CUDA error is cleared so that the first
+frame's remap does not report it as its own. And the entry point is compiled from the CUDA sources
+only, for the pixel pairs in `kHardSeamTaps` (`cudaMat.h`), which are the pairs the other hard-seam
+kernels have. On the Vulkan backend that is no pair, and a stitcher whose canvas type no frames can
+take the route into builds no table (`kHardSeamTapsInto`).
 
 The table costs four bytes a canvas pixel on the device, in a stitcher built with a hard seam or
-with a minimized blend that engages. A blend asked to minimize that falls back to the whole canvas
-renders no hard baseline, and its stitcher uploads neither the seam map nor the table. The seam
-map and the remap maps stay allocated beside the table for the fallback.
+with a minimized blend that engages, in a compact workspace as in a standard one. A blend asked to
+minimize that falls back to the whole canvas renders no hard baseline, and its stitcher uploads
+neither the seam map nor the table. The seam map and the remap maps stay allocated beside the table
+for the fallback.
+
+Building it takes host memory for as long as the constructor runs: a byte a canvas pixel for the
+camera that owns each pixel and four for the table before it is uploaded, both freed on return.
+At 14468x4190 that is 289 MiB on the host next to the 231 MiB the table takes on the device. On a
+Jetson the two are the same RAM, so construction peaks nine bytes a pixel (520 MiB there) above a
+stitcher without the table and settles at four.
 
 The kernel takes the frames as a parameter table and picks the one a tap names with
 `pick_surface()` (`cudaUtils.cuh`), a field at a time. Assigning the surface whole under
@@ -65,9 +79,19 @@ is first copied, all of it, into every thread's stack frame.
 `HardSeamTapsTest` in `//src/pano:blendRemapped_test`:
 
 - The tapped kernel against `batched_remap_hard_seam_kernel_2()` and `..._n()` on the same frames,
-  maps and seam map, byte for byte: every compiled pixel pair, N of 2 to 8, labels in any order,
-  labels no camera owns, a non-zero default pixel, unmapped entries and entries outside the frame.
-  Every pair launched there has to be one `kHardSeamTaps` names.
+  maps and seam map, byte for byte: all nine pixel pairs at two cameras and six at 2 to 8 (the
+  N-camera kernel is not compiled for the one-channel types), labels in any order, labels no
+  camera owns, a non-zero default pixel, unmapped entries and entries outside the frame. Every
+  pair launched there has to be one `kHardSeamTaps` names.
+- The tapped kernel against its table. Those comparisons build their tables with
+  `upload_hard_seam_taps()`, which writes no tap the kernel has to turn down. This one writes the
+  table by hand and works the canvas out on the host from the table and the frames: the pixel a
+  tap names, and the default pixel for no tap, for another word with its sign bit set, for a
+  camera the launch does not have and for a column or a row outside that camera's frame. All nine
+  pairs at every count from two to eight, so each of the 63 kernels is launched, and frames are
+  handed in for all eight cameras whatever the count, so a kernel launched for another count, or
+  one that reads a camera it was not given, shows a pixel where the default belongs or the other
+  way round.
 - Each stitcher built twice, with the table taken away from one, over a hard seam and over
   minimized alpha and Laplacian blends, standard and compact workspaces, both three-camera routes.
   The canvases start dirty and must come back the same.
@@ -83,7 +107,21 @@ is first copied, all of it, into every thread's stack frame.
   stitcher and one for each three-camera route, over four pixel pairs, so a stitcher that stops
   asking for the table, or a pair `kHardSeamTaps` leaves out, fails the test of every stitcher it
   sends by the seam map.
-- Frames wider than a tap can address must go by the seam map and give the same bytes.
+- Frames a tap cannot address, the first camera's too wide or the last one's too high, must go by
+  the seam map and give the same bytes. A stitcher handed such frames and ordinary ones in turn
+  takes the right route for each call: with a table of no taps it leaves black for the ordinary
+  ones and the seam map's bytes for the others.
+- A canvas that is not the table's size goes by the seam map, through every stitcher and both
+  three-camera routes, for a hard seam and under a minimized blend. There are three, which differ
+  from the table in height alone, in width alone and in both: one of the panorama's width with a
+  row more, which has to come back as the panorama over a black row, one a column narrower, and
+  one a column wider and a row shorter. A stitcher with its table, one without and one with a
+  table of no taps have to write the same bytes there; read, that last table would leave the
+  canvas black.
+- A canvas of the panorama's size with padded rows is rendered from the table, pixel for pixel
+  what the seam map gives, and the bytes between its rows are not written.
+- A hard seam under `max_output_width`: the table comes from the scaled maps and seam map, is the
+  scaled canvas's size, is read, and gives the seam map's bytes.
 - A seam map that stops short of the canvas is stretched over it before the two- and N-camera
   stitchers upload it, and the table has to come from the stretched map.
 - A blend asked to minimize over a rig it cannot minimize over keeps no seam map and no table, and
@@ -95,7 +133,12 @@ is first copied, all of it, into every thread's stack frame.
 - Each stitcher's hard seam against the canvas worked out on the host, which is the one check here
   that is not of one route against another: `uchar4`, `float4` and `half4` frames of bits, two
   cameras, three by both routes, and N of 1, 4, 8 and 9, of which 1 and 9 have no table.
-- `hard_seam_taps_cover()` at its limits, the entry point refusing frames it cannot serve, a null
-  frame array and a null table, and a table only for the numbers of cameras the kernel takes.
+- `hard_seam_taps_cover()` at its limits for each of the frames it is asked about, in width and in
+  height, and not for the frame after them; the entry point refusing frames it cannot serve, a
+  null frame array and a null table, and a table only for the numbers of cameras the kernel takes.
 - No table and no exception from a seam map or remap maps that are not as a stitcher uploads them,
-  and a stitcher over such maps built with its seam map and without a table.
+  a seam map that is a view of a wider one included, and a stitcher over such maps built with its
+  seam map and without a table.
+- In `cudaPano_test`, `cudaPano3_test` and `cudaPanoN_test`, the tests that hold unmapped samples
+  to black on a canvas nobody cleared run each stitcher twice, with its table and with the table
+  taken away, so the tapped kernel and the kernels that go by the seam map are both held to it.
