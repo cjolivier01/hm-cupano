@@ -746,8 +746,10 @@ inline constexpr bool kHardSeamTapsInto = kHardSeamTaps<T_output, T_output> || k
  *         cameras that kernel does not take (fewer than two, or more than a tap can number), a
  *         seam map that is not as above, or whatever leaves upload_lone_taps() without one, a
  *         table the device will not take included. A stitcher without a table renders the seam
- *         from the seam map and the remap maps. Nothing is thrown or reported, and no CUDA error
- *         is left for a later call to find (detail::upload_tap_table()).
+ *         from the seam map and the remap maps, and says that it goes without where it has a
+ *         number of cameras that kernel takes (note_missing_tap_table()). As there, the device's
+ *         refusal is not thrown and leaves no CUDA error of its own for a later call to find
+ *         (detail::upload_tap_table()), and a host out of memory throws.
  */
 inline std::unique_ptr<CudaMat<int>> upload_hard_seam_taps(
     const cv::Mat& labels,

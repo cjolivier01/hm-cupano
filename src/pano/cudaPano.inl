@@ -103,6 +103,8 @@ CudaStitchPano<T_pipeline, T_compute>::CudaStitchPano(
           {masks.img1_col, masks.img2_col},
           {masks.img1_row, masks.img2_row},
           canvas_manager_->canvas_positions());
+      if (!stitch_context_->cudaHardSeamTaps)
+        note_missing_tap_table("CudaStitchPano", "hard-seam tap", full_seam.size(), quiet);
     }
   };
 

@@ -50,11 +50,15 @@ Like `upload_lone_taps()` it also returns none, and throws nothing, for a seam m
 that are not as a stitcher uploads them - a camera's two maps of different sizes, say, or a seam
 map that is a view of a wider one and so not one run of rows - and a stitcher over such maps is
 built as it was before there were tables. The same goes for a table the device will not take: when
-the allocation or the copy fails there is no table, and the CUDA error is cleared so that the first
-frame's remap does not report it as its own. And the entry point is compiled from the CUDA sources
-only, for the pixel pairs in `kHardSeamTaps` (`cudaMat.h`), which are the pairs the other hard-seam
-kernels have. On the Vulkan backend that is no pair, and a stitcher whose canvas type no frames can
-take the route into builds no table (`kHardSeamTapsInto`).
+the allocation or the copy fails there is no table, and the failure leaves no CUDA error of its own
+behind for the first frame's remap to report as its own. A stitcher that goes without its table
+for either reason has an ok status and stitches the same bytes, so unless it was built quiet it
+prints one line saying so (`note_missing_tap_table()`, `cudaMat.h`), as it does for the blend's
+table. One whose number of cameras never has a table prints nothing. And the entry point is
+compiled from the CUDA sources only, for the pixel pairs in `kHardSeamTaps` (`cudaMat.h`), which
+are the pairs the other hard-seam kernels have. On the Vulkan backend that is no pair, and a
+stitcher whose canvas type no frames can take the route into builds no table
+(`kHardSeamTapsInto`).
 
 The table costs four bytes a canvas pixel on the device, in a stitcher built with a hard seam or
 with a minimized blend that engages, in a compact workspace as in a standard one. A blend asked to
@@ -138,7 +142,9 @@ is first copied, all of it, into every thread's stack frame.
   null frame array and a null table, and a table only for the numbers of cameras the kernel takes.
 - No table and no exception from a seam map or remap maps that are not as a stitcher uploads them,
   a seam map that is a view of a wider one included, and a stitcher over such maps built with its
-  seam map and without a table.
+  seam map and without a table, for a hard seam and for the baseline of a minimized blend. It
+  prints the line that says so unless it was built quiet; a stitcher that has its table, and an
+  N-camera one of one camera or of nine, print nothing about a table.
 - In `cudaPano_test`, `cudaPano3_test` and `cudaPanoN_test`, the tests that hold unmapped samples
   to black on a canvas nobody cleared run each stitcher twice, with its table and with the table
   taken away, so the tapped kernel and the kernels that go by the seam map are both held to it.

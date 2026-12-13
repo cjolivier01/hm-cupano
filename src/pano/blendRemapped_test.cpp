@@ -2092,40 +2092,87 @@ TEST(HardSeamTapsTest, AHardSeamAskedToMinimizeIsAHardSeam) {
 
 // A stitcher over maps no table is built from (NoTableFromASeamMapOrMapsThatAreNotAsUploaded) is
 // built as it was before there were tables: without one, without an exception, and with the seam
-// map its hard seam then goes by.
+// map its hard seam, or the baseline of its minimized blend, then goes by. Unless it is built
+// quiet it says that it goes without, as a stitcher without the blend's table does
+// (NoTableFromMapsThatAreNotAsUploaded): its status is ok and its frames come out the same, only
+// slower. One that has its table has nothing to say about it.
+//
+// The map that is not as uploaded is a row map a row too tall. Where the blend minimizes it is
+// the map of a camera between the seams: a blend does not minimize over a rig where a camera
+// that owns pixels outside the seam region has maps of two sizes. Both cameras of a two-camera
+// rig own such pixels, so no minimized blend of two cameras gets here. The N-camera stitcher
+// takes its canvas height from the row maps, so its camera is one that stops short of the bottom
+// of the canvas by more than that row.
 TEST(HardSeamTapsTest, AStitcherOverMapsThatAreNotAsUploadedHasNoTable) {
-  const BlendSettings hard_seam(0);
   const auto taller = [](const cv::Mat& map) {
     cv::Mat out(map.rows + 1, map.cols, CV_16U, cv::Scalar(0));
     map.copyTo(out.rowRange(0, map.rows));
     return out;
   };
-  const auto expect_no_table = [](auto& pano) {
-    EXPECT_TRUE(pano.status().ok()) << pano.status().message();
-    EXPECT_TRUE(pano.hard_seam_taps() == nullptr);
-    EXPECT_TRUE(pano.hard_seam_map() != nullptr);
+  // What a constructor prints. The stitcher is looked at once the capture is over: a failure
+  // reported during it would go where the constructor's output goes.
+  const auto printed = [](const auto& build, const SeamCase& seam, bool table, bool quiet) {
+    decltype(build(table, quiet)) pano;
+    testing::internal::CaptureStdout();
+    try {
+      pano = build(table, quiet);
+    } catch (...) {
+    }
+    const std::string out = testing::internal::GetCapturedStdout();
+    if (!pano) {
+      ADD_FAILURE() << "the constructor threw";
+      return out;
+    }
+    EXPECT_TRUE(pano->status().ok()) << pano->status().message();
+    EXPECT_EQ(seam.minimize, pano->minimizes_blend());
+    EXPECT_EQ(table, pano->hard_seam_taps() != nullptr);
+    EXPECT_TRUE(pano->hard_seam_map() != nullptr);
+    return out;
   };
-  const auto two = [&] {
-    ControlMasks m = two_camera_masks(warped_rig(2).masks);
-    m.img2_row = taller(m.img2_row);
-    Pano2<uchar4, float4> pano(kBatch, hard_seam, m, true, /*minimize_blend=*/false);
-    expect_no_table(pano);
+  const auto says = [](const std::string& out, const char* what) { return out.find(what) != std::string::npos; };
+  // The line, from a stitcher without its table that was not built quiet, and nothing about a
+  // table from one that was built quiet or has its table.
+  const auto expect_it_says_so = [&](const auto& build, const SeamCase& seam, const char* line) {
+    EXPECT_TRUE(says(printed(build, seam, /*table=*/false, /*quiet=*/false), line)) << line;
+    EXPECT_FALSE(says(printed(build, seam, /*table=*/false, /*quiet=*/true), "tap table")) << line;
+    EXPECT_FALSE(says(printed(build, seam, /*table=*/true, /*quiet=*/false), "tap table")) << line;
   };
-  const auto three = [&] {
-    ControlMasks3 m = three_camera_masks(warped_rig(3).masks);
-    m.img1_row = taller(m.img1_row);
-    Pano3<uchar4, float4> pano(kBatch, hard_seam, m, true, 0, /*minimize_blend=*/false);
-    expect_no_table(pano);
-  };
-  const auto four = [&] {
-    ControlMasksN m = warped_rig(4).masks;
-    m.img_row[3] = taller(m.img_row[3]);
-    PanoN<uchar4, float4> pano(kBatch, hard_seam, m, /*minimize_blend=*/false, true);
-    expect_no_table(pano);
-  };
-  EXPECT_NO_THROW(two());
-  EXPECT_NO_THROW(three());
-  EXPECT_NO_THROW(four());
+  const SeamCase hard_seam{"hard seam", BlendSettings(0), false};
+  for (const SeamCase& seam : {hard_seam, SeamCase{"minimized, three levels", BlendSettings(3), true}}) {
+    SCOPED_TRACE(seam.name);
+    const auto two = [&](bool table, bool quiet) {
+      ControlMasks m = two_camera_masks(rig_for(seam, 2).masks);
+      if (!table)
+        m.img2_row = taller(m.img2_row);
+      return std::make_unique<Pano2<uchar4, float4>>(kBatch, seam.blend, m, quiet, seam.minimize);
+    };
+    const auto three = [&](bool table, bool quiet) {
+      ControlMasks3 m = three_camera_masks(rig_for(seam, 3).masks);
+      if (!table)
+        m.img1_row = taller(m.img1_row);
+      return std::make_unique<Pano3<uchar4, float4>>(kBatch, seam.blend, m, quiet, 0, seam.minimize);
+    };
+    const auto four = [&](bool table, bool quiet) {
+      ControlMasksN m = rig_for(seam, 4).masks;
+      if (!table)
+        m.img_row[1] = taller(m.img_row[1]);
+      return std::make_unique<PanoN<uchar4, float4>>(kBatch, seam.blend, m, seam.minimize, quiet);
+    };
+    if (!seam.minimize)
+      expect_it_says_so(two, seam, "CudaStitchPano: no hard-seam tap table");
+    expect_it_says_so(three, seam, "CudaStitchPano3: no hard-seam tap table");
+    expect_it_says_so(four, seam, "CudaStitchPanoN: no hard-seam tap table");
+  }
+  // An N-camera stitcher of one camera or of nine never has a table (a tap numbers eight cameras
+  // and the kernel takes two or more), so it has none to go without and says nothing.
+  for (int n : {1, kLoneTapCameraLimit + 1}) {
+    SCOPED_TRACE(::testing::Message() << n << " cameras");
+    const auto build = [&](bool, bool quiet) {
+      return std::make_unique<PanoN<uchar4, float4>>(
+          kBatch, hard_seam.blend, warped_rig(n).masks, /*minimize_blend=*/false, quiet);
+    };
+    EXPECT_FALSE(says(printed(build, hard_seam, /*table=*/false, /*quiet=*/false), "tap table"));
+  }
 }
 
 //------------------------------------------------------------------------------
