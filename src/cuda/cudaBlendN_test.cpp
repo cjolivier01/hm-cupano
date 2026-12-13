@@ -374,20 +374,28 @@ TEST(CudaBlendNTest, MaskCachePreservesDynamicMaskCompatibility) {
 }
 
 // The context uploads its table of image pointers once. Level 0 of that table is the caller's
-// images, and a later call is free to pass different ones.
+// images, and a later call is free to pass different ones. A compact context also blends in place
+// over the first image, which has to be the first image of the call in hand and not of an earlier
+// one. Neither keeps the output pointer: level 0 is reconstructed into the output each call is
+// passed.
 TEST(CudaBlendNTest, ContextFollowsTheImagesItIsHanded) {
   constexpr int W = 9, H = 7, C = 3, B = 1, L = 3, N = 3;
   constexpr size_t values = W * H * C * B;
   constexpr size_t bytes = values * sizeof(float);
 
+  std::array<std::vector<float>, 2 * N> h_images;
   std::array<float*, 2 * N> d_images{};
   for (int i = 0; i < 2 * N; ++i) {
-    std::vector<float> h_image(values);
+    h_images[i].resize(values);
     for (size_t v = 0; v < values; ++v)
-      h_image[v] = static_cast<float>((v * 7 + i * 29) % 97);
+      h_images[i][v] = static_cast<float>((v * 7 + i * 29) % 97);
     CUDA_CHECK(cudaMalloc(&d_images[i], bytes));
-    CUDA_CHECK(cudaMemcpy(d_images[i], h_image.data(), bytes, cudaMemcpyHostToDevice));
   }
+  // A compact context writes over one of the images, so every blend gets its own upload.
+  const auto upload = [&]() {
+    for (int i = 0; i < 2 * N; ++i)
+      CUDA_CHECK(cudaMemcpy(d_images[i], h_images[i].data(), bytes, cudaMemcpyHostToDevice));
+  };
   std::vector<float> h_mask(W * H * N);
   for (size_t i = 0; i < h_mask.size(); ++i)
     h_mask[i] = static_cast<float>(i % 5) / 4.0f;
@@ -403,13 +411,27 @@ TEST(CudaBlendNTest, ContextFollowsTheImagesItIsHanded) {
       {d_images[4], d_images[1], d_images[3]},
       {d_images[0], d_images[1], d_images[2]},
   }};
-  {
-    CudaBatchLaplacianBlendContextN<float, N> reused(W, H, L, B);
+  for (const bool compact : {false, true}) {
+    CudaBatchLaplacianBlendContextN<float, N> reused(W, H, L, B, compact);
     for (size_t call = 0; call < sets.size(); ++call) {
-      CudaBatchLaplacianBlendContextN<float, N> fresh(W, H, L, B);
+      SCOPED_TRACE(testing::Message() << (compact ? "compact" : "standard") << " context, call " << call);
+      CudaBatchLaplacianBlendContextN<float, N> fresh(W, H, L, B, compact);
+      upload();
       ASSERT_EQ(
           (cudaBatchedLaplacianBlendWithContextN<float, float, N, C>(sets[call], d_mask, d_output, reused, 0)),
           cudaSuccess);
+      CUDA_CHECK(cudaDeviceSynchronize());
+      EXPECT_EQ(reused.d_reconstruct[0], nullptr);
+      // A standard context writes none of the caller's images, and a compact one only the first
+      // of those this call was handed.
+      for (int i = 0; i < 2 * N; ++i) {
+        if (compact && d_images[i] == sets[call][0])
+          continue;
+        std::vector<float> h_after(values);
+        CUDA_CHECK(cudaMemcpy(h_after.data(), d_images[i], bytes, cudaMemcpyDeviceToHost));
+        EXPECT_EQ(std::memcmp(h_after.data(), h_images[i].data(), bytes), 0) << "image " << i << " was written";
+      }
+      upload();
       ASSERT_EQ(
           (cudaBatchedLaplacianBlendWithContextN<float, float, N, C>(sets[call], d_mask, d_expected, fresh, 0)),
           cudaSuccess);
@@ -417,7 +439,7 @@ TEST(CudaBlendNTest, ContextFollowsTheImagesItIsHanded) {
       std::vector<float> h_output(values), h_expected(values);
       CUDA_CHECK(cudaMemcpy(h_output.data(), d_output, bytes, cudaMemcpyDeviceToHost));
       CUDA_CHECK(cudaMemcpy(h_expected.data(), d_expected, bytes, cudaMemcpyDeviceToHost));
-      ASSERT_EQ(std::memcmp(h_output.data(), h_expected.data(), bytes), 0) << "call " << call;
+      ASSERT_EQ(std::memcmp(h_output.data(), h_expected.data(), bytes), 0);
     }
   }
 
