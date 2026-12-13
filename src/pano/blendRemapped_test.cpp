@@ -224,18 +224,30 @@ Rig holed_rig(int n) {
   return minimized_rig(n, cv::Range(0, INT_MAX));
 }
 
-// The first camera's frame is a column wider than a tap can address, and a column of its grid
-// maps to that last column. A table has no tap for such an entry: under any frame it serves, the
-// entry is outside the frame.
-Rig oversize_rig(int n) {
-  std::vector<Camera> cameras;
-  for (int i = 0; i < n; ++i)
-    cameras.push_back(camera(i));
-  cameras[0].frame_w = kLoneTapCoordLimit + 1;
-  Rig rig = rig_of(std::move(cameras), 45, 30, cv::Range(0, INT_MAX));
-  for (int y = 0; y < rig.cameras[0].grid_h; ++y) {
-    rig.masks.img_col[0].at<uint16_t>(y, 7) = static_cast<uint16_t>(kLoneTapCoordLimit);
-    rig.masks.img_row[0].at<uint16_t>(y, 7) = static_cast<uint16_t>(y % rig.cameras[0].frame_h);
+// One camera's frame is past what a tap can address: the first camera's a column too wide, or
+// the last camera's a row too high. The maps are the warped rig's, made for frames a tap can
+// address, but for one column of that camera's grid, among the pixels it owns, which maps to the
+// column or the row only the larger frame has. A table has no tap for such an entry: under any
+// frame it serves, the entry is outside the frame.
+enum class Oversize { kFirstWider, kLastHigher };
+constexpr const char* kOversizeNames[] = {"the first camera's frame too wide", "the last camera's frame too high"};
+Rig oversize_rig(int n, Oversize which) {
+  Rig rig = warped_rig(n);
+  if (which == Oversize::kFirstWider) {
+    Camera& first = rig.cameras[0];
+    for (int y = 0; y < first.grid_h; ++y) {
+      rig.masks.img_col[0].at<uint16_t>(y, 7) = static_cast<uint16_t>(kLoneTapCoordLimit);
+      rig.masks.img_row[0].at<uint16_t>(y, 7) = static_cast<uint16_t>(y % first.frame_h);
+    }
+    first.frame_w = kLoneTapCoordLimit + 1;
+  } else {
+    Camera& last = rig.cameras[n - 1];
+    const int column = last.grid_w - 9;
+    for (int y = 0; y < last.grid_h; ++y) {
+      rig.masks.img_col[n - 1].at<uint16_t>(y, column) = static_cast<uint16_t>(y % last.frame_w);
+      rig.masks.img_row[n - 1].at<uint16_t>(y, column) = static_cast<uint16_t>(kLoneTapCoordLimit);
+    }
+    last.frame_h = kLoneTapCoordLimit + 1;
   }
   return rig;
 }
@@ -1573,22 +1585,33 @@ TEST(HardSeamTapsTest, TheTappedKernelWritesTheNCameraKernelsBytes) {
 }
 
 TEST(HardSeamTapsTest, NoTapsForCamerasOrFramesATapCannotName) {
-  std::vector<CudaSurface<uchar4>> frames(kLoneTapCameraLimit + 1, CudaSurface<uchar4>{nullptr, 8, 8, 32});
-  EXPECT_FALSE(hard_seam_taps_cover(frames.data(), 1));
-  EXPECT_TRUE(hard_seam_taps_cover(frames.data(), 2));
-  EXPECT_TRUE(hard_seam_taps_cover(frames.data(), kLoneTapCameraLimit));
-  EXPECT_FALSE(hard_seam_taps_cover(frames.data(), kLoneTapCameraLimit + 1));
-  frames[1].width = frames[1].height = kLoneTapCoordLimit;
-  EXPECT_TRUE(hard_seam_taps_cover(frames.data(), 2));
-  frames[1].width = kLoneTapCoordLimit + 1;
-  EXPECT_FALSE(hard_seam_taps_cover(frames.data(), 2));
-  frames[1].width = 8;
-  frames[1].height = kLoneTapCoordLimit + 1;
-  EXPECT_FALSE(hard_seam_taps_cover(frames.data(), 2));
-  // The frames after the ones asked about are not looked at.
-  EXPECT_TRUE(hard_seam_taps_cover(frames.data() + 2, 2));
+  const std::vector<CudaSurface<uchar4>> small(kLoneTapCameraLimit + 1, CudaSurface<uchar4>{nullptr, 8, 8, 32});
+  EXPECT_FALSE(hard_seam_taps_cover(small.data(), 1));
+  EXPECT_TRUE(hard_seam_taps_cover(small.data(), 2));
+  EXPECT_TRUE(hard_seam_taps_cover(small.data(), kLoneTapCameraLimit));
+  EXPECT_FALSE(hard_seam_taps_cover(small.data(), kLoneTapCameraLimit + 1));
+  // Every one of the frames asked about counts, the last as much as the first, in width and in
+  // height, and the frame after them does not.
+  for (int n : {2, 3, kLoneTapCameraLimit}) {
+    for (int i = 0; i < n; ++i) {
+      SCOPED_TRACE(::testing::Message() << "frame " << i << " of " << n);
+      std::vector<CudaSurface<uchar4>> frames = small;
+      frames[i].width = frames[i].height = kLoneTapCoordLimit;
+      EXPECT_TRUE(hard_seam_taps_cover(frames.data(), n));
+      frames[i].width = kLoneTapCoordLimit + 1;
+      EXPECT_FALSE(hard_seam_taps_cover(frames.data(), n));
+      frames[i].width = 8;
+      frames[i].height = kLoneTapCoordLimit + 1;
+      EXPECT_FALSE(hard_seam_taps_cover(frames.data(), n));
+    }
+    std::vector<CudaSurface<uchar4>> frames = small;
+    frames[n].width = frames[n].height = kLoneTapCoordLimit + 1;
+    EXPECT_TRUE(hard_seam_taps_cover(frames.data(), n)) << "the frame after the " << n << " asked about was looked at";
+  }
 
   // The kernel does not launch over frames it cannot serve.
+  std::vector<CudaSurface<uchar4>> frames = small;
+  frames[1].height = kLoneTapCoordLimit + 1;
   const OnDevice<int> taps = on_device(std::vector<int>(64, kNoLoneTap));
   const OnDevice<uchar4> canvas = on_device(std::vector<uchar4>(64));
   const CudaSurface<uchar4> dest{canvas.get(), 8, 8, 32};
@@ -1611,7 +1634,6 @@ TEST(HardSeamTapsTest, NoTapsForCamerasOrFramesATapCannotName) {
 
   // And there is a table for the numbers of cameras the kernel takes and for no other.
   const cv::Mat labels = cv::Mat::zeros(8, 8, CV_8U);
-  const std::vector<CudaSurface<uchar4>> small(kLoneTapCameraLimit + 1, CudaSurface<uchar4>{nullptr, 8, 8, 32});
   for (int n : {1, 2, kLoneTapCameraLimit, kLoneTapCameraLimit + 1}) {
     const std::vector<cv::Mat> maps(n, cv::Mat::zeros(8, 8, CV_16U));
     std::vector<unsigned char> camera_labels(n);
@@ -1889,32 +1911,36 @@ TEST(HardSeamTapsTest, NCamerasReadTheirTable) {
 }
 
 // The stitcher that still has its table has to notice the frame and go by the maps as well: from
-// the table, the column that maps past what a tap can address would come out black.
+// the table, the column that maps past what a tap can address would come out black. It has to
+// notice whichever camera's frame it is, the last one's as much as the first's.
 TEST(HardSeamTapsTest, FramesATapCannotAddressGoByTheMaps) {
   const BlendSettings hard_seam(0);
-  {
-    SCOPED_TRACE("two cameras");
-    const Rig rig = oversize_rig(2);
-    const ControlMasks m = two_camera_masks(rig.masks);
-    Pano2<uchar4, float4> a(kBatch, hard_seam, m, true, false, 0, false),
-        b(kBatch, hard_seam, m, true, false, 0, false);
-    expect_the_same_bytes_without<uchar4>(&Pano2<uchar4, float4>::hard_seam_taps, a, b, rig.cameras, run_two, true);
-  }
-  for (bool fused : {false, true}) {
-    SCOPED_TRACE(fused ? "three cameras, fused remap" : "three cameras, reference remap");
-    const Rig rig = oversize_rig(3);
-    const ControlMasks3 m = three_camera_masks(rig.masks);
-    Pano3<uchar4, float4> a(kBatch, hard_seam, m, true, 0, false, false),
-        b(kBatch, hard_seam, m, true, 0, false, false);
-    expect_the_same_bytes_without<uchar4>(
-        &Pano3<uchar4, float4>::hard_seam_taps, a, b, rig.cameras, run_three(fused), true);
-  }
-  {
-    SCOPED_TRACE("N cameras");
-    const Rig rig = oversize_rig(4);
-    PanoN<uchar4, float4> a(kBatch, hard_seam, rig.masks, false, true, 0, false),
-        b(kBatch, hard_seam, rig.masks, false, true, 0, false);
-    expect_the_same_bytes_without<uchar4>(&PanoN<uchar4, float4>::hard_seam_taps, a, b, rig.cameras, run_n, true);
+  for (const Oversize which : {Oversize::kFirstWider, Oversize::kLastHigher}) {
+    SCOPED_TRACE(kOversizeNames[static_cast<int>(which)]);
+    {
+      SCOPED_TRACE("two cameras");
+      const Rig rig = oversize_rig(2, which);
+      const ControlMasks m = two_camera_masks(rig.masks);
+      Pano2<uchar4, float4> a(kBatch, hard_seam, m, true, false, 0, false),
+          b(kBatch, hard_seam, m, true, false, 0, false);
+      expect_the_same_bytes_without<uchar4>(&Pano2<uchar4, float4>::hard_seam_taps, a, b, rig.cameras, run_two, true);
+    }
+    for (bool fused : {false, true}) {
+      SCOPED_TRACE(fused ? "three cameras, fused remap" : "three cameras, reference remap");
+      const Rig rig = oversize_rig(3, which);
+      const ControlMasks3 m = three_camera_masks(rig.masks);
+      Pano3<uchar4, float4> a(kBatch, hard_seam, m, true, 0, false, false),
+          b(kBatch, hard_seam, m, true, 0, false, false);
+      expect_the_same_bytes_without<uchar4>(
+          &Pano3<uchar4, float4>::hard_seam_taps, a, b, rig.cameras, run_three(fused), true);
+    }
+    {
+      SCOPED_TRACE("N cameras");
+      const Rig rig = oversize_rig(4, which);
+      PanoN<uchar4, float4> a(kBatch, hard_seam, rig.masks, false, true, 0, false),
+          b(kBatch, hard_seam, rig.masks, false, true, 0, false);
+      expect_the_same_bytes_without<uchar4>(&PanoN<uchar4, float4>::hard_seam_taps, a, b, rig.cameras, run_n, true);
+    }
   }
 }
 
@@ -2322,6 +2348,123 @@ void check_padded_rows() {
 TEST(HardSeamTapsTest, PaddedRowsAreRenderedFromTheTable) {
   check_padded_rows<uchar4, float4, uchar4>();
   check_padded_rows<float4, float4, float4>();
+}
+
+bool is_black(const std::vector<unsigned char>& bytes) {
+  return std::all_of(bytes.begin(), bytes.end(), [](unsigned char v) { return v == 0; });
+}
+
+// Whether the frames are ones a tap can address is asked of each call, not of the stitcher: the
+// one stitcher is handed frames inside the limit and then frames past it, and back. The first
+// kind are rendered from the table, so a table of no taps leaves them black, and the second kind
+// from the seam map, table or no table.
+template <class Pano, class Run>
+void expect_each_call_is_asked(Pano& kept, Pano& removed, Pano& emptied, const Rig& rig, Run run) {
+  part_the_tables(kept, removed, emptied);
+  ASSERT_FALSE(::testing::Test::HasFatalFailure());
+  // The rig's frames, and frames of the sizes its maps were made for.
+  std::vector<Camera> small = rig.cameras;
+  for (size_t i = 0; i < small.size(); ++i) {
+    small[i].frame_w = camera(static_cast<int>(i)).frame_w;
+    small[i].frame_h = camera(static_cast<int>(i)).frame_h;
+  }
+  for (int frame = 0; frame < 5; ++frame) {
+    const bool oversize = frame % 2 == 1;
+    SCOPED_TRACE(
+        ::testing::Message() << "frame " << frame
+                             << (oversize ? ", past what a tap can address" : ", frames a tap can address"));
+    Frames<uchar4> inputs;
+    inputs.fill(oversize ? rig.cameras : small, frame, Fill::kBits);
+    ASSERT_FALSE(::testing::Test::HasFatalFailure());
+    const auto into = [&](Pano& pano) { return stitched_into(pano, inputs.ptrs, run, dirty_canvas(pano)); };
+    const std::vector<unsigned char> with_table = into(kept), without = into(removed), with_no_taps = into(emptied);
+    EXPECT_TRUE(holds_a_picture(without));
+    EXPECT_TRUE(with_table == without);
+    if (oversize) {
+      EXPECT_TRUE(with_no_taps == without) << "the table was read for frames it cannot serve";
+    } else {
+      EXPECT_TRUE(is_black(with_no_taps)) << "the table was not read for frames it serves";
+    }
+  }
+}
+TEST(HardSeamTapsTest, EachCallIsAskedWhetherATapCanAddressItsFrames) {
+  const BlendSettings hard_seam(0);
+  for (const Oversize which : {Oversize::kFirstWider, Oversize::kLastHigher}) {
+    SCOPED_TRACE(kOversizeNames[static_cast<int>(which)]);
+    {
+      SCOPED_TRACE("two cameras");
+      const Rig rig = oversize_rig(2, which);
+      const ControlMasks m = two_camera_masks(rig.masks);
+      Pano2<uchar4, float4> kept(kBatch, hard_seam, m, true, false, 0, false),
+          removed(kBatch, hard_seam, m, true, false, 0, false), emptied(kBatch, hard_seam, m, true, false, 0, false);
+      expect_each_call_is_asked(kept, removed, emptied, rig, run_two);
+    }
+    for (bool fused : {false, true}) {
+      SCOPED_TRACE(fused ? "three cameras, fused remap" : "three cameras, reference remap");
+      const Rig rig = oversize_rig(3, which);
+      const ControlMasks3 m = three_camera_masks(rig.masks);
+      Pano3<uchar4, float4> kept(kBatch, hard_seam, m, true, 0, false, false),
+          removed(kBatch, hard_seam, m, true, 0, false, false), emptied(kBatch, hard_seam, m, true, 0, false, false);
+      expect_each_call_is_asked(kept, removed, emptied, rig, run_three(fused));
+    }
+    {
+      SCOPED_TRACE("N cameras");
+      const Rig rig = oversize_rig(4, which);
+      PanoN<uchar4, float4> kept(kBatch, hard_seam, rig.masks, false, true, 0, false),
+          removed(kBatch, hard_seam, rig.masks, false, true, 0, false),
+          emptied(kBatch, hard_seam, rig.masks, false, true, 0, false);
+      expect_each_call_is_asked(kept, removed, emptied, rig, run_n);
+    }
+  }
+}
+
+// max_output_width scales the maps, the seam map and the positions before anything is built from
+// them. The hard seam's table has to come from the scaled ones, as the blend's does
+// (AScaledPanoramaGetsTheRemapFirstBytes), and be the scaled canvas's size, or the stitcher would
+// go by the seam map for every frame and these comparisons would be of that route with itself.
+template <class Pano, class Run>
+void expect_the_seam_maps_bytes_scaled(Pano& a, Pano& b, Pano& emptied, const Rig& rig, int full_width, Run run) {
+  ASSERT_TRUE(a.status().ok()) << a.status().message();
+  ASSERT_LT(a.canvas_width(), full_width) << "the panorama was meant to be scaled down";
+  ASSERT_TRUE(a.hard_seam_taps() != nullptr);
+  EXPECT_EQ(a.canvas_width(), a.hard_seam_taps()->width());
+  EXPECT_EQ(a.canvas_height(), a.hard_seam_taps()->height());
+  expect_the_same_bytes_without<uchar4>(&Pano::hard_seam_taps, a, b, rig.cameras, run, true);
+  expect_black_from_an_empty_table<uchar4>(emptied, rig.cameras, run);
+}
+TEST(HardSeamTapsTest, AScaledPanoramaGetsTheSeamMapsBytes) {
+  using P = uchar4;
+  using C = float4;
+  const BlendSettings hard_seam(0);
+  {
+    SCOPED_TRACE("two cameras");
+    const Rig rig = warped_rig(2);
+    const ControlMasks m = two_camera_masks(rig.masks);
+    const int full = static_cast<int>(m.canvas_width()), narrower = full * 3 / 4;
+    Pano2<P, C> a(kBatch, hard_seam, m, true, /*minimize_blend=*/false, narrower),
+        b(kBatch, hard_seam, m, true, /*minimize_blend=*/false, narrower),
+        emptied(kBatch, hard_seam, m, true, /*minimize_blend=*/false, narrower);
+    expect_the_seam_maps_bytes_scaled(a, b, emptied, rig, full, run_two);
+  }
+  for (bool fused : {false, true}) {
+    SCOPED_TRACE(fused ? "three cameras, fused remap" : "three cameras, reference remap");
+    const Rig rig = warped_rig(3);
+    const ControlMasks3 m = three_camera_masks(rig.masks);
+    const int full = static_cast<int>(m.canvas_width()), narrower = full * 3 / 4;
+    Pano3<P, C> a(kBatch, hard_seam, m, true, narrower, /*minimize_blend=*/false),
+        b(kBatch, hard_seam, m, true, narrower, /*minimize_blend=*/false),
+        emptied(kBatch, hard_seam, m, true, narrower, /*minimize_blend=*/false);
+    expect_the_seam_maps_bytes_scaled(a, b, emptied, rig, full, run_three(fused));
+  }
+  {
+    SCOPED_TRACE("four cameras");
+    const Rig rig = warped_rig(4);
+    const int full = static_cast<int>(rig.masks.canvas_width()), narrower = full * 3 / 4;
+    PanoN<P, C> a(kBatch, hard_seam, rig.masks, /*minimize_blend=*/false, true, narrower),
+        b(kBatch, hard_seam, rig.masks, /*minimize_blend=*/false, true, narrower),
+        emptied(kBatch, hard_seam, rig.masks, /*minimize_blend=*/false, true, narrower);
+    expect_the_seam_maps_bytes_scaled(a, b, emptied, rig, full, run_n);
+  }
 }
 
 //------------------------------------------------------------------------------
