@@ -27,8 +27,9 @@ struct CudaBatchLaplacianBlendContextN {
   // Destructive scratch mode: writable inputs must be refilled before every call.
   //
   // What it writes is the first image: the blend and the reconstruction run in place over that
-  // image and its pyramid. The other images and their pyramids are only read, and the stitcher
-  // counts on that to leave their scratch uncleared between frames.
+  // image and its pyramid. The other images are only read, and their levels are written by the
+  // downsample alone, each call, inside each image's extent. The stitcher counts on the first of
+  // those to leave their scratch uncleared between frames.
   const bool reuseInputs;
   // Where each image can be non-zero at full resolution, one entry per image.
   //
@@ -36,9 +37,10 @@ struct CudaBatchLaplacianBlendContextN {
   // every call - can say so here before the first blend, and the Gaussian pyramid is then built
   // only inside it. Past the rectangle a level would average zeros to zero; the level buffers
   // start out zeroed and nothing else writes them, so the result is the same without the work.
-  // Defaults to the whole image. Latched by the first blend. With reuseInputs set, the first
-  // image is built whole all the same: the blend runs in place over its levels, so they do not
-  // stay zero.
+  // Defaults to the whole image. Latched by the first blend; an entry made larger after that
+  // fails the blend with cudaErrorInvalidValue, and one made smaller changes nothing. With
+  // reuseInputs set, the first image is built whole all the same: the blend runs in place over
+  // its levels, so they do not stay zero.
   std::array<ImageExtent, N_IMAGES> imageExtents;
   // imageExtents carried down the pyramid, one per level; filled in by the first blend.
   std::array<std::vector<ImageExtent>, N_IMAGES> levelExtents;

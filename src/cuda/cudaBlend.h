@@ -124,8 +124,9 @@ struct CudaBatchLaplacianBlendContext {
   // Gaussian, Laplacian, blend, and reconstruction values are not retained for diagnostics.
   //
   // What it writes is image 1: the blend and the reconstruction run in place over that image and
-  // its pyramid. Image 2 and its pyramid are only read, and the stitcher counts on that to leave
-  // image 2's scratch uncleared between frames.
+  // its pyramid. Image 2 is only read, and its levels are written by the downsample alone, each
+  // call, inside the image's extent. The stitcher counts on the first of those to leave image
+  // 2's scratch uncleared between frames.
   const bool reuseInputs;
   /// Where each image can be non-zero at full resolution: [0] for image 1, [1] for image 2.
   ///
@@ -133,9 +134,10 @@ struct CudaBatchLaplacianBlendContext {
   /// every call - can say so here before the first blend, and the Gaussian pyramid is then built
   /// only inside it. Past the rectangle a level would average zeros to zero; the level buffers
   /// start out zeroed and nothing else writes them, so the result is the same without the work.
-  /// Defaults to the whole image. Latched by the first blend, like the level-0 pointers. With
-  /// reuseInputs set, image 1 is built whole all the same: the blend runs in place over its
-  /// levels, so they do not stay zero.
+  /// Defaults to the whole image. Latched by the first blend, like the level-0 pointers; an
+  /// entry made larger after that fails the blend with cudaErrorInvalidValue, and one made
+  /// smaller changes nothing. With reuseInputs set, image 1 is built whole all the same: the
+  /// blend runs in place over its levels, so they do not stay zero.
   std::array<ImageExtent, 2> imageExtents;
   /// imageExtents carried down the pyramid, one per level; filled in by the first blend.
   std::array<std::vector<ImageExtent>, 2> levelExtents;
@@ -157,7 +159,9 @@ struct CudaBatchLaplacianBlendContext {
   std::vector<T*> d_lap1; ///< First image set.
   std::vector<T*> d_lap2; ///< Second image set.
   std::vector<T*> d_blend; ///< Blend of the two.
-  std::vector<T*> d_resonstruct; ///< Device pointers for temporary reconstruction buffers.
+  /// Device pointers for temporary reconstruction buffers. Level 0 is the caller's output, which
+  /// is not kept, so [0] stays null.
+  std::vector<T*> d_resonstruct;
   bool initialized{false}; ///< Flag indicating whether the context has been initialized.
 
   // Must link to utils for this
@@ -278,9 +282,10 @@ cudaError_t cudaBatchedLaplacianBlend(
  *
  * @p d_image1, @p d_image2 and @p d_mask are all latched as pyramid level 0 on the first call (the
  * one that initializes @p context); on later calls the arguments are ignored and the latched
- * pointers are used instead. When @p context has a single level, @p d_output is latched as well. A
- * debug build asserts if @p d_image1, @p d_image2 or @p d_mask changes. Note the assert only
- * catches a changed *pointer* - changed buffer *contents* are not detected.
+ * pointers are used instead. @p d_output is not: every call writes the buffer it is given, and
+ * the context keeps no record of it. A debug build asserts if @p d_image1, @p d_image2 or
+ * @p d_mask changes. Note the assert only catches a changed *pointer* - changed buffer *contents*
+ * are not detected.
  *
  * @p channels is effectively latched too, though nothing checks it: every buffer in @p context is
  * sized from the initializing call's value. Passing a larger value later overruns those buffers
@@ -337,8 +342,9 @@ cudaError_t cudaBatchedLaplacianBlendWithContext(
  * builds, so `d_lap1` and `d_lap2` reproduce what the unfused path used to leave behind — with
  * one exception. A caller that passes the same buffer as `d_image1` and `d_output` has overwritten
  * `context.d_gauss1[0]`, which aliases it, with the reconstructed result; `d_lap1[0]` and
- * `d_blend[0]` are then rebuilt from that result rather than from image 1. `CudaStitchPano` does
- * alias the two, so its dump carries the caveat at level 0 and nowhere else.
+ * `d_blend[0]` are then rebuilt from that result rather than from image 1. `CudaStitchPano`
+ * aliases the two unless the canvas could take the blend directly, so its dump carries the
+ * caveat at level 0 and nowhere else.
  *
  * `d_blend[0 .. numLevels - 2]` is rebuilt with the fused Laplacian+blend kernel. Where one image
  * has all the weight it returns that image's Laplacian as it stands; BatchedBlendKernel, which the

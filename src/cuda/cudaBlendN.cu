@@ -1,5 +1,6 @@
 // cudaBlendN.cu
 #include <cupano/gpu/gpu_runtime.h>
+#include <algorithm>
 #include <iostream>
 #include <vector>
 #include "cudaBlendN.h"
@@ -1334,6 +1335,10 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
         extents[lvl] = halve_extent(extents[lvl - 1]);
     }
   }
+  // An extent that has grown since it was latched would be blended against levels that are still
+  // zero outside the old one.
+  if (!extents_within_latched(context.imageExtents, context.levelExtents, context.imageWidth, context.imageHeight))
+    return cudaErrorInvalidValue;
 
   // The table of every level's image pointers; see d_levelPtrs. Level 0 is the caller's images,
   // which this API lets it change from one call to the next, so that row is uploaded again when
@@ -1359,8 +1364,15 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
       }
     }
     if (uploadBytes) {
-      CUDA_CHECK(cudaMemcpyAsync(
-          context.d_levelPtrs, context.h_levelPtrs.data(), uploadBytes, cudaMemcpyHostToDevice, stream));
+      const cudaError_t uploaded =
+          cudaMemcpyAsync(context.d_levelPtrs, context.h_levelPtrs.data(), uploadBytes, cudaMemcpyHostToDevice, stream);
+      if (uploaded != cudaSuccess) {
+        // The host copy is the only record of what the device table holds, and its level-0 row
+        // now names pointers that never got there. Forgetting them makes the next call upload
+        // the row again whatever it is passed.
+        std::fill_n(context.h_levelPtrs.begin(), N_IMAGES, nullptr);
+        return uploaded;
+      }
     }
   }
   const auto levelPtrs = [&context](int lvl) { return context.d_levelPtrs + lvl * N_IMAGES; };

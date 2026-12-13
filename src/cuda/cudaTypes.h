@@ -276,6 +276,33 @@ inline ImageExtent clip_extent(const ImageExtent& extent, int width, int height)
   return (clipped.x0 < clipped.x1 && clipped.y0 < clipped.y1) ? clipped : ImageExtent{0, 0, 0, 0};
 }
 
+/// Whether a clipped `inner` lies inside `outer`; an empty one lies inside anything.
+inline bool extent_within(const ImageExtent& inner, const ImageExtent& outer) {
+  return inner.x0 >= inner.x1 || inner.y0 >= inner.y1 ||
+      (inner.x0 >= outer.x0 && inner.y0 >= outer.y0 && inner.x1 <= outer.x1 && inner.y1 <= outer.y1);
+}
+
+/**
+ * @brief Whether every image still lies inside the extent its pyramid was first built for.
+ *
+ * A blend context zeroes its levels once and from then on builds them inside `levelExtents`,
+ * which the first blend derives from `imageExtents`. That stays right for an image that is zero
+ * outside the level-0 extent, so a caller may shrink an entry of `imageExtents` afterwards, which
+ * changes nothing, but not grow one: the levels would stay zero where the image no longer is.
+ */
+template <typename ImageExtents, typename LevelExtents>
+inline bool extents_within_latched(
+    const ImageExtents& imageExtents,
+    const LevelExtents& levelExtents,
+    int width,
+    int height) {
+  for (size_t i = 0; i < imageExtents.size(); i++) {
+    if (!extent_within(clip_extent(imageExtents[i], width, height), levelExtents[i][0]))
+      return false;
+  }
+  return true;
+}
+
 /**
  * @brief The extent one pyramid level down from a clipped `extent`.
  *

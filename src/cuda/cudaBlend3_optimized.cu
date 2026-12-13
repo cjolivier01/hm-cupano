@@ -449,6 +449,11 @@ cudaError_t cudaBatchedLaplacianBlendOptimized3(
   // enforce.
   if (channels < 3 || channels > 4)
     return cudaErrorInvalidValue;
+  // This blender takes no notice of imageExtents: it writes every pixel of every level, so what
+  // the reference blender latched no longer says where the levels are zero. Without them its
+  // next call builds whole levels again, as it does on a context this blender initialized.
+  for (std::vector<ImageExtent>& extents : context.levelExtents)
+    extents.clear();
   // Initialize context if needed
   if (!context.initialized) {
     int maxLevels = context.numLevels;

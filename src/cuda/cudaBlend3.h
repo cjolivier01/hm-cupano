@@ -136,18 +136,23 @@ struct CudaBatchLaplacianBlendContext3 {
   // Destructive scratch mode: writable inputs must be refilled before every call.
   //
   // What it writes is image 1: the blend and the reconstruction run in place over that image and
-  // its pyramid. Images 2 and 3 and their pyramids are only read, and the stitcher counts on
-  // that to leave their scratch uncleared between frames.
+  // its pyramid. Images 2 and 3 are only read, and their levels are written by the downsample
+  // alone, each call, inside each image's extent. The stitcher counts on the first of those to
+  // leave their scratch uncleared between frames.
   const bool reuseInputs;
   /// Where each image can be non-zero at full resolution, one entry per image.
   ///
   /// A caller that knows an image is zero outside a rectangle - every channel, alpha included, on
   /// every call - can say so here before the first blend, and the Gaussian pyramid is then built
   /// only inside it. Past the rectangle a level would average zeros to zero; the level buffers
-  /// start out zeroed and nothing else writes them, so the result is the same without the work.
-  /// Defaults to the whole image. Latched by the first cudaBatchedLaplacianBlendWithContext3().
-  /// With reuseInputs set, image 1 is built whole all the same: the blend runs in place over its
-  /// levels, so they do not stay zero.
+  /// start out zeroed and the reference blender writes them nowhere else, so the result is the
+  /// same without the work. Defaults to the whole image. Latched by the first
+  /// cudaBatchedLaplacianBlendWithContext3(); an entry made larger after that fails the blend
+  /// with cudaErrorInvalidValue, and one made smaller changes nothing. With reuseInputs set,
+  /// image 1 is built whole all the same: the blend runs in place over its levels, so they do
+  /// not stay zero.
+  /// cudaBatchedLaplacianBlendOptimized3() ignores the extents and writes every level whole; a
+  /// context it has run on builds whole levels from then on.
   std::array<ImageExtent, 3> imageExtents;
   /// imageExtents carried down the pyramid, one per level; filled in by the first blend.
   std::array<std::vector<ImageExtent>, 3> levelExtents;

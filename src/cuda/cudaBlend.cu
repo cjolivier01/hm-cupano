@@ -1413,6 +1413,10 @@ cudaError_t cudaBatchedLaplacianBlendWithContext(
       }
     }
   }
+  // An extent that has grown since it was latched would be blended against levels that are still
+  // zero outside the old one.
+  if (!extents_within_latched(context.imageExtents, context.levelExtents, context.imageWidth, context.imageHeight))
+    return cudaErrorInvalidValue;
 
   dim3 block(32, 4, 1);
 
@@ -1557,9 +1561,10 @@ cudaError_t cudaBatchedLaplacianBlendWithContext(
       assert(!context.d_resonstruct[last]);
       context.d_resonstruct[last] = d_reconstruct;
     } else {
+      // One level, and the output is the caller's to free or to swap for another next call, so
+      // it is not recorded: d_resonstruct[0] stays null here as it does at every other depth.
       d_reconstruct = d_output;
       assert(last == 0);
-      context.d_resonstruct[last] = d_reconstruct;
     }
   } else {
     assert(last >= 0);

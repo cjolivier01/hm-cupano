@@ -1416,8 +1416,9 @@ cudaError_t cudaBatchedLaplacianBlendWithContext3(
         CUDA_CHECK(cudaMallocAsync((void**)&context.d_gauss3[level], sizeImg, stream));
         context.allocation_size += sizeImg;
         // The downsample only ever writes inside levelExtents, and this is the zero it leaves
-        // the rest holding. Once, here: nothing else writes a Gaussian level, apart from a
-        // compact workspace's blend over image 1's, which are built whole for that reason.
+        // the rest holding. Once, here. Two other things write a Gaussian level: a compact
+        // workspace's blend, over image 1's, which are built whole for that reason, and
+        // cudaBatchedLaplacianBlendOptimized3(), which drops the extents when it does.
         if (!context.reuseInputs)
           CUDA_CHECK(cudaMemsetAsync(context.d_gauss1[level], 0, sizeImg, stream));
         CUDA_CHECK(cudaMemsetAsync(context.d_gauss2[level], 0, sizeImg, stream));
@@ -1432,9 +1433,6 @@ cudaError_t cudaBatchedLaplacianBlendWithContext3(
         context.d_gauss1[0] = const_cast<T*>(d_image1);
         context.d_gauss2[0] = const_cast<T*>(d_image2);
         context.d_gauss3[0] = const_cast<T*>(d_image3);
-
-        // The output pointer will be used for reconstruction when level==0
-        context.d_reconstruct[0] = d_output;
       }
       if (context.reuseInputs) {
         context.d_lap1[level] = context.d_gauss1[level];
@@ -1452,9 +1450,10 @@ cudaError_t cudaBatchedLaplacianBlendWithContext3(
   // SHOWIMGLVL(d_gauss3, 0);
 
   // Outside the block above because cudaBatchedLaplacianBlendOptimized3() may have initialized
-  // this context first. The levels it allocated were never zeroed, so they are rebuilt whole
-  // whatever the caller knows about the images. So are image 1's in a compact workspace, which
-  // blends and reconstructs in place over them; images 2 and 3's only ever hold their Gaussians.
+  // this context first, or run on it since. The levels it allocates are never zeroed and the
+  // ones it finds it writes end to end, so after it they are rebuilt whole whatever the caller
+  // knows about the images. So are image 1's in a compact workspace, which blends and
+  // reconstructs in place over them; images 2 and 3's only ever hold their Gaussians.
   if (context.levelExtents[0].empty()) {
     const ImageExtent whole{0, 0, context.imageWidth, context.imageHeight};
     for (size_t i = 0; i < context.levelExtents.size(); i++) {
@@ -1467,6 +1466,10 @@ cudaError_t cudaBatchedLaplacianBlendWithContext3(
       }
     }
   }
+  // An extent that has grown since it was latched would be blended against levels that are still
+  // zero outside the old one.
+  if (!extents_within_latched(context.imageExtents, context.levelExtents, context.imageWidth, context.imageHeight))
+    return cudaErrorInvalidValue;
 
   dim3 block(32, 4, 1);
 
