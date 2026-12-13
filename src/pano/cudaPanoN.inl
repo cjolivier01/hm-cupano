@@ -626,7 +626,7 @@ CudaStatus CudaStitchPanoN<T_pipeline, T_compute>::blend_alpha_remapped(
       sources.image[i].outsideAlpha = 255;
     }
     using BlendContext = CudaBatchLaplacianBlendContextN<BaseScalar_t<T_compute>, N>;
-    const bool pyramid = blend_.mode == BlendMode::kLaplacian && blend_.num_levels > 1;
+    const bool pyramid = blend_.is_pyramid();
     BlendContext* const context =
         pyramid ? std::get_if<BlendContext>(&stitch_context_->laplacian_blend_context) : nullptr;
     if (pyramid && !context)
@@ -975,7 +975,7 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPanoN<T_pipeline, T
   // output, and that is all.
   stitch_context_->blend_wrote_scratch =
       (!convert_to_canvas && blend_out == stitch_context_->cudaFull[0]->data_raw()) ||
-      (compact_workspace_ && blend_.mode == BlendMode::kLaplacian && blend_.num_levels > 1);
+      (compact_workspace_ && blend_.is_pyramid());
   {
     CudaStatus s = blend_soft_dispatch(stream, cv::Point(0, 0), blend_out, convert_to_canvas ? canvas.get() : nullptr);
     if (!s.ok())

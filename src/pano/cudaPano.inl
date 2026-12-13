@@ -404,8 +404,7 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
   // as the buffer a compact Laplacian blends level 0 into; either way the blend wrote it.
   if constexpr (kAlphaBlendRemaps<T_input, T_compute>) {
     if (stitch_context.cudaBlendLoneTaps) {
-      const bool pyramid =
-          stitch_context.blend().mode == BlendMode::kLaplacian && stitch_context.blend().num_levels > 1;
+      const bool pyramid = stitch_context.blend().is_pyramid();
       if (pyramid && !stitch_context.laplacian_blend_context->initialized) {
         // A camera is zero outside its remap grid, so its pyramid has nothing to build there.
         for (size_t i = 0; i < inputs.size(); ++i) {
@@ -587,8 +586,7 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
   // result goes. With one level there is no pyramid: the blend reads cudaFull1 and writes the
   // output, and that is all.
   stitch_context.blend_wrote_scratch = (!convert_to_canvas && blend_out == blended.data_raw()) ||
-      (stitch_context.compact_workspace && stitch_context.blend().mode == BlendMode::kLaplacian &&
-       stitch_context.blend().num_levels > 1);
+      (stitch_context.compact_workspace && stitch_context.blend().is_pyramid());
   if (stitch_context.blend().mode == BlendMode::kAlpha) {
     if (convert_to_canvas) {
       if constexpr (kBlendConvertsTo<T_pipeline, T_compute>) {

@@ -80,6 +80,12 @@ struct BlendSettings {
     return mode == BlendMode::kAlpha || (mode == BlendMode::kLaplacian && num_levels == 1);
   }
 
+  /// True when the blend builds pyramids: a Laplacian of more than one level, the one soft blend
+  /// that is not is_single_pass().
+  constexpr bool is_pyramid() const {
+    return mode == BlendMode::kLaplacian && num_levels > 1;
+  }
+
   /// Number of pyramid levels the blend ROI must account for. Alpha and hard seam are pointwise.
   constexpr int roi_levels() const {
     return mode == BlendMode::kLaplacian ? num_levels : 0;

@@ -66,9 +66,8 @@ TEST(BlendSettingsTest, AlphaValidatesItsFraction) {
   EXPECT_EQ(alpha.roi_levels(), 0);
 }
 
-// The blends that are one kernel over the full-resolution images, which a stitcher can run with
-// each camera read through its remap maps: alpha at any feather, and a Laplacian of exactly one
-// level.
+// The blends that are one kernel over the full-resolution images: alpha at any feather, and a
+// Laplacian of exactly one level. A Laplacian of more builds pyramids, and no other blend does.
 TEST(BlendSettingsTest, OnlyAlphaAndOneLevelAreASinglePass) {
   EXPECT_TRUE(BlendSettings::Alpha(0.0f).is_single_pass());
   EXPECT_TRUE(BlendSettings::Alpha(0.2f).is_single_pass());
@@ -80,6 +79,18 @@ TEST(BlendSettingsTest, OnlyAlphaAndOneLevelAreASinglePass) {
   EXPECT_FALSE(BlendSettings::Laplacian(0).is_single_pass());
   for (int levels : {2, 3, 11})
     EXPECT_FALSE(BlendSettings(levels).is_single_pass()) << levels;
+}
+TEST(BlendSettingsTest, OnlyALaplacianOfMoreThanOneLevelIsAPyramid) {
+  for (int levels : {2, 3, 11}) {
+    EXPECT_TRUE(BlendSettings(levels).is_pyramid()) << levels;
+    EXPECT_TRUE(BlendSettings::Laplacian(levels).is_pyramid()) << levels;
+  }
+  EXPECT_FALSE(BlendSettings(1).is_pyramid());
+  EXPECT_FALSE(BlendSettings::Laplacian(1).is_pyramid());
+  EXPECT_FALSE(BlendSettings(0).is_pyramid());
+  EXPECT_FALSE(BlendSettings::HardSeam().is_pyramid());
+  EXPECT_FALSE(BlendSettings::Alpha(0.0f).is_pyramid());
+  EXPECT_FALSE(BlendSettings::Alpha(0.2f).is_pyramid());
 }
 
 TEST(BlendSettingsTest, HardSeamFactoryMatchesTheBareZero) {

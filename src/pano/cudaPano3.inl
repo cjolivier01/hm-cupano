@@ -53,8 +53,7 @@ CudaStatusOr<bool> blend_soft(
   // result goes. With one level there is no pyramid: the blend reads cudaFull0 and writes the
   // output, and that is all.
   stitch_context.blend_wrote_scratch = (!convert_to_canvas && blend_out == blended.data_raw()) ||
-      (stitch_context.compact_workspace && stitch_context.blend().mode == BlendMode::kLaplacian &&
-       stitch_context.blend().num_levels > 1);
+      (stitch_context.compact_workspace && stitch_context.blend().is_pyramid());
   // A borrowed canvas is a view of cudaFull0's memory, which the blend has just written. It is
   // returned as it is: there is nothing to copy. The view has the canvas's shape and cudaFull0
   // the seam image's, which nothing holds to the canvas's size. With a seam image of another
@@ -217,7 +216,7 @@ CudaStatus blend_alpha_remapped(
       sources[i].remapH = remap_x[i]->height();
       sources[i].outsideAlpha = outside_alpha;
     }
-    const bool pyramid = stitch_context.blend().mode == BlendMode::kLaplacian && stitch_context.blend().num_levels > 1;
+    const bool pyramid = stitch_context.blend().is_pyramid();
     if (pyramid && !stitch_context.laplacian_blend_context->initialized) {
       // A camera is zero outside its remap grid, so its pyramid has nothing to build there.
       for (size_t i = 0; i < inputs.size(); ++i) {
