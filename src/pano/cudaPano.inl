@@ -93,21 +93,6 @@ CudaStitchPano<T_pipeline, T_compute>::CudaStitchPano(
   full_seam = full_seam.clone();
   cv::Mat blend_seam = full_seam;
 
-  // The hard-seam map and its lone-tap table.
-  const auto upload_hard_seam = [&]() {
-    stitch_context_->cudaBlendHardSeam = std::make_unique<CudaMat<unsigned char>>(full_seam);
-    if constexpr (kHardSeamTapsInto<T_pipeline>) {
-      stitch_context_->cudaHardSeamTaps = upload_hard_seam_taps(
-          full_seam,
-          {detail2::kSeamLabels[0], detail2::kSeamLabels[1]},
-          {masks.img1_col, masks.img2_col},
-          {masks.img1_row, masks.img2_row},
-          canvas_manager_->canvas_positions());
-      if (!stitch_context_->cudaHardSeamTaps)
-        note_missing_tap_table("CudaStitchPano", "hard-seam tap", full_seam.size(), quiet);
-    }
-  };
-
   // Two-image seam labels double as blend weights: label 1 owns image 1, label 0 owns image 2, and
   // the kernel computes m*image1 + (1-m)*image2. Order the feather inputs to match, so channel 1 is
   // image 1's weight.
@@ -168,7 +153,7 @@ CudaStitchPano<T_pipeline, T_compute>::CudaStitchPano(
     }
 
     if (minimizes_blend()) {
-      upload_hard_seam();
+      stitch_context_->cudaBlendHardSeam = std::make_unique<CudaMat<unsigned char>>(full_seam);
       blend_seam = full_seam(blend_roi_canvas_).clone();
       if (!feather_weight_full.empty()) {
         feather_weight_full = feather_weight_full(blend_roi_canvas_).clone();
@@ -234,7 +219,26 @@ CudaStitchPano<T_pipeline, T_compute>::CudaStitchPano(
     }
   } else {
     assert(full_seam.type() == CV_8U);
-    upload_hard_seam();
+    stitch_context_->cudaBlendHardSeam = std::make_unique<CudaMat<unsigned char>>(full_seam);
+  }
+
+  // The hard-seam tap table, where this stitcher has a hard-seam map to render from. It is the
+  // last thing this constructor asks the device for, after the seam map, the scratch buffers and
+  // mask of a blend that minimizes and the remap maps, none of whose allocations is checked
+  // (upload_hard_seam_taps()). No stitcher gets this table and the blend's: that one is for a
+  // blend of the whole canvas, this one for a hard seam or under a blend that minimizes. In each
+  // of the three stitchers the blend's is asked for first all the same.
+  if constexpr (kHardSeamTapsInto<T_pipeline>) {
+    if (stitch_context_->cudaBlendHardSeam) {
+      stitch_context_->cudaHardSeamTaps = upload_hard_seam_taps(
+          full_seam,
+          {detail2::kSeamLabels[0], detail2::kSeamLabels[1]},
+          {masks.img1_col, masks.img2_col},
+          {masks.img1_row, masks.img2_row},
+          canvas_manager_->canvas_positions());
+      if (!stitch_context_->cudaHardSeamTaps)
+        note_missing_tap_table("CudaStitchPano", "hard-seam tap", full_seam.size(), quiet);
+    }
   }
 }
 

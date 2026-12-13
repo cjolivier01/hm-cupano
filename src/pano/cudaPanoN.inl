@@ -93,23 +93,9 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
   // the end of this constructor.
   cv::Mat lone_tap_mask;
 
-  // The hard-seam map and its lone-tap table: camera i owns the pixels labelled i.
-  const auto upload_hard_seam = [&]() {
-    stitch_context_->cudaBlendHardSeam = std::make_unique<CudaMat<unsigned char>>(seam_index_padded);
-    if constexpr (kHardSeamTapsInto<T_pipeline>) {
-      std::vector<unsigned char> camera_labels(n);
-      std::iota(camera_labels.begin(), camera_labels.end(), static_cast<unsigned char>(0));
-      stitch_context_->cudaHardSeamTaps = upload_hard_seam_taps(
-          seam_index_padded, camera_labels, masks.img_col, masks.img_row, canvas_manager_->canvas_positions());
-      // A stitcher of one camera, or of more than a tap can number, has no table to go without.
-      if (!stitch_context_->cudaHardSeamTaps && n >= 2 && n <= kLoneTapCameraLimit)
-        note_missing_tap_table("CudaStitchPanoN", "hard-seam tap", seam_index_padded.size(), quiet);
-    }
-  };
-
   // Seam mask setup
   if (stitch_context_->is_hard_seam()) {
-    upload_hard_seam();
+    stitch_context_->cudaBlendHardSeam = std::make_unique<CudaMat<unsigned char>>(seam_index_padded);
   } else {
     // Soft seam mask as base scalars [H x W x N], optionally cropped to the blend ROI.
     //
@@ -189,7 +175,7 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
       // The hard baseline is rendered only under a blend that did minimize; one that fell back to
       // the whole canvas never reads the seam map or its table.
       if (minimizes_blend())
-        upload_hard_seam();
+        stitch_context_->cudaBlendHardSeam = std::make_unique<CudaMat<unsigned char>>(seam_index_padded);
     }
 
     // Either a one-hot CV_8U partition or the CV_32F feathered field; both convert below.
@@ -441,6 +427,24 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
         canvas_manager_->canvas_positions());
     if (!stitch_context_->cudaBlendLoneTaps)
       note_missing_tap_table("CudaStitchPanoN", "lone-tap", lone_tap_mask.size(), quiet);
+  }
+
+  // The hard-seam tap table, where this stitcher has a hard-seam map to render from: camera i owns
+  // the pixels labelled i. It is the last thing this constructor asks the device for, after the
+  // seam map, the scratch buffers and mask of a blend that minimizes and the remap maps, none of
+  // whose allocations is checked (upload_hard_seam_taps()). No stitcher gets this table and the
+  // blend's: that one is for a blend of the whole canvas, this one for a hard seam or under a blend
+  // that minimizes. In each of the three stitchers the blend's is asked for first all the same.
+  if constexpr (kHardSeamTapsInto<T_pipeline>) {
+    if (stitch_context_->cudaBlendHardSeam) {
+      std::vector<unsigned char> camera_labels(n);
+      std::iota(camera_labels.begin(), camera_labels.end(), static_cast<unsigned char>(0));
+      stitch_context_->cudaHardSeamTaps = upload_hard_seam_taps(
+          seam_index_padded, camera_labels, masks.img_col, masks.img_row, canvas_manager_->canvas_positions());
+      // A stitcher of one camera, or of more than a tap can number, has no table to go without.
+      if (!stitch_context_->cudaHardSeamTaps && n >= 2 && n <= kLoneTapCameraLimit)
+        note_missing_tap_table("CudaStitchPanoN", "hard-seam tap", seam_index_padded.size(), quiet);
+    }
   }
 }
 

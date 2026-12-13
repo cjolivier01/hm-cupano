@@ -50,11 +50,15 @@ Like `upload_lone_taps()` it also returns none, and throws nothing, for a seam m
 that are not as a stitcher uploads them - a camera's two maps of different sizes, say, or a seam
 map that is a view of a wider one and so not one run of rows - and a stitcher over such maps is
 built as it was before there were tables. The same goes for a table the device will not take: when
-the allocation or the copy fails there is no table, and the failure leaves no CUDA error of its own
-behind for the first frame's remap to report as its own. A stitcher that goes without its table
-for either reason has an ok status and stitches the same bytes, so unless it was built quiet it
-prints one line saying so (`note_missing_tap_table()`, `cudaMat.h`), as it does for the blend's
-table. One whose number of cameras never has a table prints nothing. And the entry point is
+the allocation or the copy fails there is no table, and where no CUDA error was pending the failure
+leaves none behind for the first frame's remap to report as its own. A stitcher that goes without
+its table for either reason has an ok status and stitches the same bytes, so unless it was built
+quiet it prints one line saying so (`note_missing_tap_table()`, `cudaMat.h`), as it does for the
+blend's table. One whose number of cameras never has a table prints nothing. Each constructor
+asks the device for the table last, after the seam map, the scratch buffers and mask of a blend
+that minimizes and the remap maps, whose allocations it does not check: a device with room for
+everything but the table then refuses the table, which a stitcher can go without, and not a
+buffer it cannot. No stitcher has this table and the blend's. And the entry point is
 compiled from the CUDA sources only, for the pixel pairs in `kHardSeamTaps` (`cudaMat.h`), which
 are the pairs the other hard-seam kernels have. On the Vulkan backend that is no pair, and a
 stitcher whose canvas type no frames can take the route into builds no table
