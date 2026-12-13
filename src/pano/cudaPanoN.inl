@@ -611,7 +611,10 @@ CudaStatus CudaStitchPanoN<T_pipeline, T_compute>::blend_alpha_remapped(
         blended.height(),
         stitch_context_->batch_size(),
         stream);
-    if (blend_error != cudaSuccess || canvas_is_output)
+    // A borrowed canvas is a view of cudaBlendOut's memory, which the blend has just written. It
+    // is returned as it is, as on the route that remaps first: there is nothing to copy.
+    if (blend_error != cudaSuccess || canvas_is_output ||
+        static_cast<const void*>(canvas.data_raw()) == blended.data_raw())
       return CudaStatus(blend_error);
     return CudaStatus(
         copy_roi_batched<T_compute, T_pipeline>(

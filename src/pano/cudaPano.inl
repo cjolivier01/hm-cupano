@@ -392,7 +392,9 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
           blended.height(),
           stitch_context.batch_size(),
           stream)));
-      if (canvas_is_output)
+      // A borrowed canvas is a view of cudaFull1's memory, which the blend has just written. It is
+      // returned as it is, as on the route that remaps first: there is nothing to copy.
+      if (canvas_is_output || static_cast<const void*>(canvas->data_raw()) == blended.data_raw())
         return std::move(canvas);
       const CudaStatus copied = copy_roi_batched<T_compute, T_pipeline>(
           blended.surface(),
