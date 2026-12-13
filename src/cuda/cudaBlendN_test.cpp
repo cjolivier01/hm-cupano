@@ -685,8 +685,93 @@ void check_unweighted_image_has_no_say_n() {
   }
 }
 
+// A pyramid with holes in it, against an answer worked out by hand instead of by a second route
+// through the same kernels. Every image is one constant colour. Every Gaussian level is then that
+// colour wherever it has a valid pixel under it, because the downsample averages valid pixels
+// only; every Laplacian is exactly zero, because the upsample renormalizes over the neighbours it
+// keeps; and the blend has to come back as that colour with alpha 255 wherever any image is
+// valid, which takes an image that is transparent where the mask gives it all the weight handing
+// the pixel over at every level. The colours are small integers and every weight is dyadic, so
+// each of those steps is exact.
+//
+// The holes have odd edges, so they cut 2x2 blocks at every level. They stay 32 pixels or more
+// from the cells the seams fall in at the coarsest level: a transparent image that has part of
+// the weight leaves the others' weights to be renormalized, and that quotient need not be exact.
+// One hole is in every image at once: around it the reconstruction's upsample has neighbours it
+// must not keep either.
+template <typename T>
+void check_constant_colour_survives_holes_n() {
+  constexpr int n = 4, w = 432, h = 52, channels = 4;
+  constexpr std::array<int, n + 1> edges = {0, 83, 213, 339, w};
+  constexpr float kColour[3] = {40.0f, 80.0f, 120.0f};
+  struct Hole {
+    int x0, y0, x1, y1;
+    unsigned images; // bit i: image i is transparent here
+  };
+  constexpr Hole kHoles[] = {
+      {9, 7, 27, 25, 0b0001}, // image 0, where it has all the weight
+      {29, 27, 43, 45, 0b1111}, // every image: nothing covers this
+      {131, 11, 149, 33, 0b0010}, // image 1, where it has all the weight
+      {151, 35, 169, 49, 0b1101}, // the other three, where they have none
+      {251, 9, 269, 31, 0b0100}, // image 2, where it has all the weight
+      {381, 9, 399, 31, 0b1000}, // image 3, where it has all the weight
+      {401, 33, 419, 47, 0b1110}, // image 3 where it has all the weight, and two more with it
+  };
+  const auto in_hole = [&](int image, int x, int y) {
+    for (const Hole& hole : kHoles) {
+      if ((hole.images >> image & 1u) && x >= hole.x0 && x < hole.x1 && y >= hole.y0 && y < hole.y1)
+        return true;
+    }
+    return false;
+  };
+
+  std::vector<std::vector<float>> images(n);
+  std::vector<float> mask(static_cast<size_t>(w) * h * n);
+  for (int image = 0; image < n; ++image) {
+    images[image].resize(static_cast<size_t>(w) * h * channels);
+    for (int y = 0; y < h; ++y) {
+      for (int x = 0; x < w; ++x) {
+        float* pixel = &images[image][(static_cast<size_t>(y) * w + x) * channels];
+        const bool hole = in_hole(image, x, y);
+        // A transparent pixel holds another colour, which must not show anywhere.
+        for (int c = 0; c < 3; ++c)
+          pixel[c] = hole ? 200.0f : kColour[c];
+        pixel[3] = hole ? 0.0f : 255.0f;
+        mask[(static_cast<size_t>(y) * w + x) * n + image] = (x >= edges[image] && x < edges[image + 1]) ? 1.0f : 0.0f;
+      }
+    }
+  }
+
+  for (int levels : {1, 2, 4}) {
+    for (bool reuse_inputs : {false, true}) {
+      SCOPED_TRACE("levels=" + std::to_string(levels) + " reuse_inputs=" + std::to_string(reuse_inputs));
+      const std::vector<float> out = run_blend_n<T, n, channels>(images, mask, w, h, levels, 1, reuse_inputs);
+      ASSERT_EQ(out.size(), images[0].size());
+      for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+          bool covered = false;
+          for (int image = 0; image < n; ++image)
+            covered = covered || !in_hole(image, x, y);
+          if (!covered)
+            continue;
+          for (int c = 0; c < channels; ++c) {
+            const float want = c == 3 ? 255.0f : kColour[c];
+            const float got = out[(static_cast<size_t>(y) * w + x) * channels + c];
+            ASSERT_TRUE(same_bits(got, want))
+                << "pixel (" << x << "," << y << ") channel " << c << ": got " << got << ", want " << want;
+          }
+        }
+      }
+    }
+  }
+}
+
 } // namespace
 
+// What these expect is the rule the CUDA kernels follow for an image the mask gives no weight and
+// for a transparent one. The Vulkan backend's CPU-side blend multiplies every image by its weight
+// and pools alpha, so they are not its tests.
+#if GPU_BACKEND_CUDA || GPU_BACKEND_HIP
 TEST(CudaBlendNAlphaTest, LoneWeightIsThatImageWhateverItsSize) {
   check_lone_weight_is_that_image_n<float, 2, 4>();
   check_lone_weight_is_that_image_n<float, 3, 3>();
@@ -705,3 +790,10 @@ TEST(CudaBlendNWeightTest, UnweightedImageHasNoSayHalf) {
   check_unweighted_image_has_no_say_n<__half, 3>();
   check_unweighted_image_has_no_say_n<__half, 4>();
 }
+TEST(CudaBlendNAlphaTest, ConstantColourSurvivesHolesAtEveryLevel) {
+  check_constant_colour_survives_holes_n<float>();
+}
+TEST(CudaBlendNAlphaTest, ConstantColourSurvivesHolesAtEveryLevelHalf) {
+  check_constant_colour_survives_holes_n<__half>();
+}
+#endif

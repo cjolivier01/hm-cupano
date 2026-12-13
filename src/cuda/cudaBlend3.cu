@@ -522,11 +522,14 @@ __global__ void BatchedBlendKernel3(
   // expression below is the one this kernel has always evaluated, so it is contracted into the
   // same multiply-adds and every non-zero result keeps its last bit - re-associating it into an
   // accumulator, as the N-camera kernel is written, would not promise that. What the zero pixel
-  // does change is `0 * value` into `0 * 0`: -0.0 into +0.0 wherever the value was negative. So
-  // a result that is exactly zero can change sign, and only when a contributor behind a zero
-  // weight is negative. The stitcher passes images and Gaussian levels here, never a negative;
-  // the contextless Laplacian entry point passes signed data and then reconstructs it through a
-  // sum that returns the same bits for either zero.
+  // does change is `0 * value` into `0 * 0`: -0.0 into +0.0 wherever the value was negative or
+  // a negative zero, and NaN into +0.0 wherever it was not finite. So a result that is exactly
+  // zero can change sign, and a result that used to be NaN is now the blend of the weighted
+  // contributors, and only when one behind a zero weight is negative, -0.0 or not finite. The
+  // stitcher passes images and Gaussian levels here: never a negative, and neither of the other
+  // two unless a floating-point frame holds one. The contextless Laplacian entry point passes
+  // signed data and then reconstructs it through a sum that returns the same bits for either
+  // zero.
   if constexpr (channels == 4) {
     // An image whose alpha is zero here is invalid and loses its mask weight; the survivors are
     // then renormalized. One scalar alpha per weighted contributor, so one that fails the test

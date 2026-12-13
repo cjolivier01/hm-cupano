@@ -618,20 +618,23 @@ __global__ void BatchedBlendKernel(
   //
   // The result is sole_term() of the weighted camera's channel, the sum with the other camera's
   // term left out - the rule BatchedBlendKernel3 and BatchedBlendKernelN follow for a lone
-  // contributor. It matches the two-term sum this kernel used to evaluate for every finite input
-  // but one. Where the weighted camera's channel is -0.0, that sum came out -0.0 if the other
-  // camera's channel was negative or -0.0 itself and +0.0 otherwise; this is +0.0 either way. So
-  // the two can differ in the sign of a zero, and only when the weighted camera holds a negative
-  // zero - which an image or a Gaussian level, all the stitcher ever passes here, does not.
-  // (`0 * inf` is NaN, so a non-finite pixel behind a zero weight no longer reaches the result
-  // either.)
+  // contributor. It is what this kernel used to return for every finite input except a weighted
+  // channel of -0.0, which now always comes out +0.0. The two-term sum made that -0.0 if the
+  // other camera's channel was negative or -0.0 itself and +0.0 otherwise; and at four channels,
+  // beside a transparent camera, the weighted pixel used to be copied as it stood, -0.0
+  // included. So the sign of a zero can change, and only where the weighted camera holds a
+  // negative zero. An 8-bit or packed 10-bit frame never does, nor does a Gaussian level built
+  // from one; a floating-point frame does only if the caller put one there.
+  // (`0 * inf` is NaN, so a non-finite pixel behind a zero weight used to turn the result into
+  // NaN and no longer reaches it.)
   //
   // With alpha, the pixel also takes the weighted camera's alpha. The both-valid branch below
   // writes camera 2's instead, whichever camera carries the weight, on the stated assumption
-  // that two valid alphas are the same value - and they are: a valid pixel's alpha is 255 and
-  // anything else is what PRINT_STRANGE_ALPHAS reports. Under that contract the two agree, and
-  // camera 2 need not be read just to copy a value camera 1 already holds. A transparent
-  // weighted camera hands the pixel to the other one and falls through to the general path.
+  // that two valid alphas are the same value. That is the caller's contract - a valid pixel's
+  // alpha is 255 - and under it the two agree, and camera 2 need not be read just to copy a
+  // value camera 1 already holds. Nothing in this kernel checks it: PRINT_STRANGE_ALPHAS reports
+  // other alphas from the pyramid kernels only. A transparent weighted camera hands the pixel
+  // to the other one and falls through to the general path.
   //
   // Blending in place over the weighted camera - the stitcher does, over image 1 - the result is
   // almost always the pixel already there, and storing the same bits again would only cost the
@@ -762,8 +765,8 @@ __device__ __forceinline__ Pixel<T, CHANNELS> blend_laplacian_pixel(
   // blend for nothing, so the Laplacian is returned as it comes.
   //
   // With alpha, the result carries the weighted image's alpha where the both-valid branch below
-  // writes image 2's. Those are the same value wherever both are valid: a valid alpha is 255,
-  // and anything else is what PRINT_STRANGE_ALPHAS reports. See BatchedBlendKernel.
+  // writes image 2's. Those are the same value wherever both are valid, by the caller's
+  // contract that a valid alpha is 255. See BatchedBlendKernel.
   if (m == F_T(0)) {
     bool valid = true;
     if constexpr (channels == 4) {

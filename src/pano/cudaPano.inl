@@ -467,10 +467,10 @@ CudaStatus CudaStitchPano<T_pipeline, T_compute>::dump_soft_blend_pyramid(
   //
   //  - At level 0, d_gauss1[0] is cudaFull1, which the blend also used as its output. lap1 and
   //    blend at level 0 are therefore rebuilt from the panorama, not from image 1.
-  //  - The blend levels are rebuilt with FusedBatchedLaplacianBlendKernel, which substitutes a
-  //    zero pixel for a contributor the mask gave no weight. The unfused path ran the Laplacian
-  //    and the blend separately and multiplied the real value by zero, so where the product is a
-  //    negative zero the two differ in that sign. Nothing else differs.
+  //  - The blend levels are rebuilt with FusedBatchedLaplacianBlendKernel. Where one image has
+  //    all the weight it returns that image's Laplacian as it stands; BatchedBlendKernel, which
+  //    the unfused path ran over the two Laplacians, returns sole_term() of it. So where that
+  //    Laplacian is a negative zero the two differ in its sign. Nothing else differs.
   //
   // The Laplacian levels themselves run the same kernel on the same inputs as the unfused path.
   //

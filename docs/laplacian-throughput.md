@@ -28,7 +28,8 @@ workspaces keep the two-pass route. The fused kernels carry no SM 12.0 bound.
 They also compute the Laplacian and the blend, so they need more registers -
 with CUDA 13.2 at `sm_120`, worst instantiation, 49 for two cameras against 38,
 56 for three against 38, and 53 for N against 34 - and the twelve-block budget
-is 42. Forcing the bound on the two-camera kernel does bring it to 40, but at
+is 42 by division, 40 if registers are handed out eight to a thread there as
+they are on Orin. Forcing the bound on the two-camera kernel does bring it to 40, but at
 `<float, float, 4>` its stack frame goes from 8 bytes to 32 and it spills 16
 bytes each way, which it does not without the bound. Measuring that trade needs
 an SM 12.0 part.

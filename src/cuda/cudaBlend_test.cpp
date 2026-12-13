@@ -862,36 +862,44 @@ std::vector<T> alpha_blend_row_2(
 // alpha, and the other camera is not consulted. The two-term sum would not hand all of these
 // back: `1 * -0.0 + 0 * -5` is -0.0, `0 * NaN` is NaN, and with alpha the both-valid branch
 // writes camera 2's. The three- and N-camera kernels answer a lone contributor the same way.
+//
+// At four channels the other camera is tried transparent as well as opaque. Beside a transparent
+// camera the weighted pixel used to be copied as it stood, so a -0.0 kept its sign there; it is
+// +0.0 now, as it is beside an opaque one.
 template <typename T>
 void check_sole_weighted_camera_is_its_own_sum_2() {
   const float nan = std::numeric_limits<float>::quiet_NaN();
   constexpr float kWeightedAlpha = 128.0f;
-  constexpr float kOtherAlpha = 255.0f;
   for (int channels : {1, 3, 4}) {
-    for (bool in_place : {false, true}) {
-      std::vector<float> image1, image2, mask, expected;
-      for (float weighted : {-0.0f, 0.0f, 7.5f, -2.0f}) {
-        for (float other : {5.0f, -5.0f, -0.0f, nan}) {
-          for (float m : {1.0f, 0.0f}) {
-            std::vector<float>& weighted_image = m == 1.0f ? image1 : image2;
-            std::vector<float>& other_image = m == 1.0f ? image2 : image1;
-            for (int c = 0; c < channels; ++c) {
-              const bool alpha = channels == 4 && c == 3;
-              weighted_image.push_back(alpha ? kWeightedAlpha : weighted);
-              other_image.push_back(alpha ? kOtherAlpha : other);
-              expected.push_back(alpha ? kWeightedAlpha : weighted + 0.0f);
+    for (float other_alpha : {255.0f, 0.0f}) {
+      if (channels != 4 && other_alpha == 0.0f)
+        continue;
+      for (bool in_place : {false, true}) {
+        std::vector<float> image1, image2, mask, expected;
+        for (float weighted : {-0.0f, 0.0f, 7.5f, -2.0f}) {
+          for (float other : {5.0f, -5.0f, -0.0f, 0.0f, nan}) {
+            for (float m : {1.0f, 0.0f}) {
+              std::vector<float>& weighted_image = m == 1.0f ? image1 : image2;
+              std::vector<float>& other_image = m == 1.0f ? image2 : image1;
+              for (int c = 0; c < channels; ++c) {
+                const bool alpha = channels == 4 && c == 3;
+                weighted_image.push_back(alpha ? kWeightedAlpha : weighted);
+                other_image.push_back(alpha ? other_alpha : other);
+                expected.push_back(alpha ? kWeightedAlpha : weighted + 0.0f);
+              }
+              mask.push_back(m);
             }
-            mask.push_back(m);
           }
         }
-      }
-      const std::vector<T> out = alpha_blend_row_2<T>(image1, image2, mask, channels, in_place);
-      const std::vector<T> want = narrow<T>(expected);
-      ASSERT_EQ(out.size(), want.size());
-      for (size_t i = 0; i < out.size(); ++i) {
-        EXPECT_TRUE(same_bits(out[i], want[i]))
-            << "channels=" << channels << " in_place=" << in_place << " pixel " << i / channels << " channel "
-            << i % channels << ": got " << to_float(out[i]) << ", want " << to_float(want[i]);
+        const std::vector<T> out = alpha_blend_row_2<T>(image1, image2, mask, channels, in_place);
+        const std::vector<T> want = narrow<T>(expected);
+        ASSERT_EQ(out.size(), want.size());
+        for (size_t i = 0; i < out.size(); ++i) {
+          EXPECT_TRUE(same_bits(out[i], want[i]))
+              << "channels=" << channels << " other_alpha=" << other_alpha << " in_place=" << in_place << " pixel "
+              << i / channels << " channel " << i % channels << ": got " << to_float(out[i]) << ", want "
+              << to_float(want[i]);
+        }
       }
     }
   }
@@ -976,8 +984,85 @@ void check_unweighted_camera_has_no_say_2() {
   }
 }
 
+// A pyramid with holes in it, against an answer worked out by hand instead of by a second route
+// through the same kernels. Both images are one constant colour. Every Gaussian level is then
+// that colour wherever it has a valid pixel under it, because the downsample averages valid
+// pixels only; every Laplacian is exactly zero, because the upsample renormalizes over the
+// neighbours it keeps; and the blend has to come back as that colour with alpha 255 wherever
+// either image is valid, which takes an image that is transparent where the mask gives it all the
+// weight handing the pixel over at every level. The colours are small integers and every weight
+// is dyadic, so each of those steps is exact.
+//
+// The holes have odd edges, so they cut 2x2 blocks at every level, and they stay clear of the
+// seam. One of them is in both images at once: around it the reconstruction's upsample has
+// neighbours it must not keep either.
+template <typename T>
+void check_constant_colour_survives_holes_2() {
+  constexpr int w = 176, h = 52, seam = 83, channels = 4;
+  constexpr float kColour[3] = {40.0f, 80.0f, 120.0f};
+  struct Hole {
+    int x0, y0, x1, y1;
+    bool in1, in2;
+  };
+  constexpr Hole kHoles[] = {
+      {9, 7, 27, 25, true, false}, // image 1, where it has all the weight
+      {29, 27, 43, 45, true, true}, // both: nothing covers this
+      {131, 11, 149, 33, false, true}, // image 2, where it has all the weight
+      {151, 35, 169, 49, true, false}, // image 1, where it has none
+  };
+  const auto in_hole = [&](int image, int x, int y) {
+    for (const Hole& hole : kHoles) {
+      if ((image == 0 ? hole.in1 : hole.in2) && x >= hole.x0 && x < hole.x1 && y >= hole.y0 && y < hole.y1)
+        return true;
+    }
+    return false;
+  };
+
+  std::array<std::vector<float>, 2> images;
+  std::vector<float> mask(static_cast<size_t>(w) * h);
+  for (int image = 0; image < 2; ++image) {
+    images[image].resize(mask.size() * channels);
+    for (int y = 0; y < h; ++y) {
+      for (int x = 0; x < w; ++x) {
+        float* pixel = &images[image][(static_cast<size_t>(y) * w + x) * channels];
+        const bool hole = in_hole(image, x, y);
+        // A transparent pixel holds another colour, which must not show anywhere.
+        for (int c = 0; c < 3; ++c)
+          pixel[c] = hole ? 200.0f : kColour[c];
+        pixel[3] = hole ? 0.0f : 255.0f;
+        mask[static_cast<size_t>(y) * w + x] = x < seam ? 1.0f : 0.0f;
+      }
+    }
+  }
+
+  for (int levels : {1, 2, 4}) {
+    for (bool reuse_inputs : {false, true}) {
+      SCOPED_TRACE("levels=" + std::to_string(levels) + " reuse_inputs=" + std::to_string(reuse_inputs));
+      const std::vector<float> out =
+          run_blend_2<T>(images[0], images[1], mask, w, h, channels, levels, 1, reuse_inputs);
+      ASSERT_EQ(out.size(), images[0].size());
+      for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+          if (in_hole(0, x, y) && in_hole(1, x, y))
+            continue;
+          for (int c = 0; c < channels; ++c) {
+            const float want = c == 3 ? 255.0f : kColour[c];
+            const float got = out[(static_cast<size_t>(y) * w + x) * channels + c];
+            ASSERT_TRUE(same_bits(got, want))
+                << "pixel (" << x << "," << y << ") channel " << c << ": got " << got << ", want " << want;
+          }
+        }
+      }
+    }
+  }
+}
+
 } // namespace
 
+// What these expect is the rule the CUDA kernels follow for a camera the mask gives no weight and
+// for a transparent one. The Vulkan backend's CPU-side blend multiplies every camera by its
+// weight and pools alpha, so they are not its tests.
+#if GPU_BACKEND_CUDA || GPU_BACKEND_HIP
 TEST(CudaBlendAlphaTest, SoleWeightedCameraIsItsOwnWeightedSum) {
   check_sole_weighted_camera_is_its_own_sum_2<float>();
 }
@@ -996,6 +1081,13 @@ TEST(CudaBlendWeightTest, UnweightedCameraHasNoSay) {
 TEST(CudaBlendWeightTest, UnweightedCameraHasNoSayHalf) {
   check_unweighted_camera_has_no_say_2<__half>();
 }
+TEST(CudaBlendAlphaTest, ConstantColourSurvivesHolesAtEveryLevel) {
+  check_constant_colour_survives_holes_2<float>();
+}
+TEST(CudaBlendAlphaTest, ConstantColourSurvivesHolesAtEveryLevelHalf) {
+  check_constant_colour_survives_holes_2<__half>();
+}
+#endif
 
 // The pyramid launches dispatch on a channel count in [1, 4]. Anything else used to fall through
 // DISPATCH_CHANNELS, launch nothing at all and still report success, so the caller got an
