@@ -1622,9 +1622,9 @@ TEST(HardSeamTapsTest, NoTapsForCamerasOrFramesATapCannotName) {
 }
 
 // Like the blend's table (NoTableFromMapsThatAreNotAsUploaded), this one is built from what a
-// stitcher uploads: a CV_8U seam map, a label a camera and the maps as they are there. Anything
-// else gets no table, and nothing is thrown: a stitcher without one renders the seam from the
-// seam map and the maps, which is what it did before there were tables.
+// stitcher uploads: a CV_8U seam map in one run of rows, a label a camera and the maps as they
+// are there. Anything else gets no table, and nothing is thrown: a stitcher without one renders
+// the seam from the seam map and the maps, which is what it did before there were tables.
 TEST(HardSeamTapsTest, NoTableFromASeamMapOrMapsThatAreNotAsUploaded) {
   const cv::Mat labels = cv::Mat::zeros(8, 8, CV_8U);
   const std::vector<cv::Mat> maps(2, cv::Mat::zeros(8, 8, CV_16U));
@@ -1640,6 +1640,13 @@ TEST(HardSeamTapsTest, NoTableFromASeamMapOrMapsThatAreNotAsUploaded) {
   EXPECT_TRUE(table(cv::Mat::zeros(8, 8, CV_16U), owners, maps) == nullptr);
   EXPECT_TRUE(table(labels, {0, 1, 2}, maps) == nullptr);
   EXPECT_TRUE(table(labels, owners, {maps[0], cv::Mat::zeros(9, 8, CV_16U)}) == nullptr);
+  // A seam map that is a view of a wider one. The table would follow its rows, and the uploader
+  // copies the bytes from its first pixel on as one run, which holds the parent's other columns.
+  const cv::Mat wider = cv::Mat::zeros(8, 12, CV_8U);
+  const cv::Mat view = wider(cv::Rect(2, 0, 8, 8));
+  ASSERT_FALSE(view.isContinuous());
+  EXPECT_TRUE(table(view, owners, maps) == nullptr);
+  EXPECT_TRUE(table(view.clone(), owners, maps) != nullptr);
 }
 
 // A hard seam, and the blends that leave everything outside the seam region to one. The canvases

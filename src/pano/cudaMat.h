@@ -737,15 +737,17 @@ inline constexpr bool kHardSeamTapsInto = kHardSeamTaps<T_output, T_output> || k
  * @brief Uploads the lone-tap table of a hard-seam map over cameras with these remap maps, for
  *        batched_remap_hard_seam_taps().
  *
- * @param labels        The seam map as it is uploaded (CV_8U), one label per canvas pixel.
+ * @param labels        The seam map as it is uploaded: CV_8U, one label per canvas pixel, in one
+ *                      run of rows, which is how the uploader copies it.
  * @param camera_labels The label each camera owns, in the order the remap takes the cameras. A
  *                      pixel with any other label belongs to no camera.
  * @param remap_x,remap_y,positions As for upload_lone_taps().
- * @return The table, or null where there is none to be had: a number of cameras that kernel does
- *         not take (fewer than two, or more than a tap can number), a seam map that is not as
- *         above, or whatever leaves upload_lone_taps() without one. A stitcher without a table
- *         renders the seam from the seam map and the remap maps, and nothing is thrown or
- *         reported.
+ * @return The table, the size of the seam map, or null where there is none to be had: a number of
+ *         cameras that kernel does not take (fewer than two, or more than a tap can number), a
+ *         seam map that is not as above, or whatever leaves upload_lone_taps() without one, a
+ *         table the device will not take included. A stitcher without a table renders the seam
+ *         from the seam map and the remap maps. Nothing is thrown or reported, and no CUDA error
+ *         is left for a later call to find (detail::upload_tap_table()).
  */
 inline std::unique_ptr<CudaMat<int>> upload_hard_seam_taps(
     const cv::Mat& labels,
@@ -753,8 +755,8 @@ inline std::unique_ptr<CudaMat<int>> upload_hard_seam_taps(
     const std::vector<cv::Mat>& remap_x,
     const std::vector<cv::Mat>& remap_y,
     const std::vector<cv::Point>& positions) {
-  if (labels.type() != CV_8U || camera_labels.size() != remap_x.size() || camera_labels.size() < 2 ||
-      camera_labels.size() > static_cast<size_t>(kLoneTapCameraLimit))
+  if (labels.type() != CV_8U || !labels.isContinuous() || camera_labels.size() != remap_x.size() ||
+      camera_labels.size() < 2 || camera_labels.size() > static_cast<size_t>(kLoneTapCameraLimit))
     return nullptr;
   // The first camera that owns a label has it, as in the kernels this stands in for.
   unsigned char camera_of_label[256];
