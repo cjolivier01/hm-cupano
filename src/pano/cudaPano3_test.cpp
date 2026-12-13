@@ -12,6 +12,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -2138,4 +2139,85 @@ TEST(CudaStitchPano3_Output, EveryCompactConvertedRouteGivesTheSamePixels) {
 TEST(CudaStitchPano3_Output, EveryConvertedRouteGivesTheSamePixelsBatchOfTwo) {
   check_converted_routes_agree_3<float4>(/*compact_workspace=*/false, /*batch=*/2);
   check_converted_routes_agree_3<half3>(/*compact_workspace=*/true, /*batch=*/2);
+}
+
+namespace {
+
+// A minimized blend works in buffers the size of its blend ROI, so a canvas of exactly that size
+// is one the blend could write whole: as a flat array if it is of the compute type, converting
+// if it is 8-bit. It must do neither. By then the canvas holds the hard-seam baseline, and the
+// blend owes it the write ROI alone, where the write ROI lies on the panorama and cut off at the
+// canvas's edge. Only the stitcher's own test for a minimized blend keeps such a canvas off the
+// two routes that would write all of it, and both remap routes go through that test.
+//
+// What the baseline is in a canvas narrower than the panorama is the hard-seam remap's business,
+// so it is taken from a hard-seam stitcher handed a canvas of the same size, down the same remap
+// route.
+template <typename Pipeline>
+void check_minimized_blend_keeps_to_its_write_roi_3() {
+  using Stitcher = hm::pano::cuda::CudaStitchPano3<Pipeline, float4>;
+  constexpr int w = 768, h = 64, levels = 4;
+  const std::array<cv::Size, 3> sizes = {cv::Size(w, h), cv::Size(w, h), cv::Size(w, h)};
+  const std::array<cv::Point, 3> positions = {cv::Point(0, 0), cv::Point(0, 0), cv::Point(0, 0)};
+  cv::Mat seam(h, w, CV_8U, cv::Scalar(0));
+  seam.colRange(w / 3, 2 * w / 3).setTo(1);
+  seam.colRange(2 * w / 3, w).setTo(2);
+  const ControlMasks3 masks = make_masks3(sizes, positions, seam);
+  Stitcher soft(1, levels, masks, true, 0, /*minimize_blend=*/true);
+  Stitcher hard(1, 0, masks, true, 0, /*minimize_blend=*/true);
+  ASSERT_TRUE(soft.status().ok()) << soft.status().message();
+  ASSERT_TRUE(hard.status().ok()) << hard.status().message();
+  ASSERT_TRUE(soft.minimizes_blend());
+  const cv::Rect roi = soft.blend_roi_canvas();
+  // The part of the write ROI that a canvas of the blend ROI's size has room for.
+  const cv::Rect kept = soft.write_roi_canvas() & cv::Rect(cv::Point(0, 0), roi.size());
+  // The blend ROI starts away from the panorama's corner, so a blend written whole to that
+  // canvas would put every pixel somewhere else; and the canvas has some of the write ROI in it
+  // and some of the baseline left around it.
+  ASSERT_GT(roi.x, 0);
+  ASSERT_GT(kept.area(), 0);
+  ASSERT_LT(kept.area(), roi.area());
+
+  std::vector<std::unique_ptr<hm::CudaMat<Pipeline>>> inputs;
+  for (int i = 0; i < 3; ++i) {
+    cv::Mat host = make_pattern_image_u8(w, h, i);
+    if (std::is_same_v<Pipeline, float4>)
+      host.convertTo(host, CV_32F);
+    inputs.push_back(std::make_unique<hm::CudaMat<Pipeline>>(host));
+  }
+  for (const bool fused : {true, false}) {
+    SCOPED_TRACE(fused ? "fused" : "reference");
+    const auto run = [&](Stitcher& stitcher, const cv::Size& size) {
+      cv::Mat result;
+      auto out = stitcher.process(
+          *inputs[0], *inputs[1], *inputs[2], 0, make_stale_canvas<Pipeline>(size.width, size.height), fused);
+      EXPECT_TRUE(out.ok()) << out.status().message();
+      if (out.ok()) {
+        EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        result = out.ConsumeValueOrDie()->download();
+      }
+      return result;
+    };
+    const cv::Mat panorama = run(soft, cv::Size(w, h));
+    const cv::Mat baseline = run(hard, roi.size());
+    const cv::Mat small = run(soft, roi.size());
+    ASSERT_EQ(panorama.size(), cv::Size(w, h));
+    ASSERT_EQ(baseline.size(), roi.size());
+    ASSERT_EQ(small.size(), roi.size());
+    cv::Mat expected = baseline.clone();
+    panorama(kept).copyTo(expected(kept));
+    EXPECT_EQ(cv::norm(small, expected, cv::NORM_INF), 0)
+        << "a canvas the size of the blend ROI took more from the blend than the write ROI";
+    // The comparison would pass on a blend that never reached the canvas.
+    EXPECT_GT(cv::norm(small, baseline, cv::NORM_INF), 0);
+  }
+}
+
+} // namespace
+
+TEST(CudaStitchPano3_MinimizeBlend, CanvasTheSizeOfTheBlendRoiTakesOnlyTheWriteRoi) {
+  check_minimized_blend_keeps_to_its_write_roi_3<uchar4>();
+}
+TEST(CudaStitchPano3_MinimizeBlend, FlatCanvasTheSizeOfTheBlendRoiTakesOnlyTheWriteRoi) {
+  check_minimized_blend_keeps_to_its_write_roi_3<float4>();
 }
