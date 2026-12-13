@@ -12,7 +12,7 @@ import sys
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 # The library search path this script was started with. OpenCV's Python package puts its own
 # library directory at the front of LD_LIBRARY_PATH when it is imported, and a benchmark binary
@@ -236,6 +236,24 @@ def patterned_bgr(width: int, height: int, seed: int) -> np.ndarray:
     return image
 
 
+def write_whole(path: Path, write: Callable[[Path], object]) -> None:
+    """Has `write` fill a file beside `path`, then gives it the name.
+
+    An input is written only where it is missing, so one that an interrupted run left half
+    written would be kept by every run after it. The 8K ones are 17 and 33 MB. The file beside
+    it is this process's alone, so two sweeps that share a directory each rename a whole file.
+    cv2.imwrite() says False where it could not write, and a full disk can leave an empty file.
+    """
+    partial = path.with_name(f"partial.{os.uname().nodename}.{os.getpid()}.{path.name}")
+    try:
+        if write(partial) is False or partial.stat().st_size == 0:
+            raise OSError(f"Could not write {path}")
+        partial.replace(path)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+
+
 def write_position_tiff(
     path: Path, width: int, height: int, xpos: int, ypos: int
 ) -> None:
@@ -310,7 +328,8 @@ def prepare_benchmark_directory(
     for index in range(config.num_images):
         image_path = base_directory / shared_image_name(index)
         if not image_path.exists():
-            cv2.imwrite(str(image_path), patterned_bgr(width, height, index))
+            image = patterned_bgr(width, height, index)
+            write_whole(image_path, lambda path: cv2.imwrite(str(path), image))
         map_x_path = base_directory / f"mapping_{index:04d}_x.tif"
         map_y_path = base_directory / f"mapping_{index:04d}_y.tif"
         if not map_x_path.exists() or not map_y_path.exists():
@@ -319,12 +338,13 @@ def prepare_benchmark_directory(
                 if warp
                 else (identity_map_x(width, height), identity_map_y(width, height))
             )
-            cv2.imwrite(str(map_x_path), map_x)
-            cv2.imwrite(str(map_y_path), map_y)
+            write_whole(map_x_path, lambda path: cv2.imwrite(str(path), map_x))
+            write_whole(map_y_path, lambda path: cv2.imwrite(str(path), map_y))
         position_path = base_directory / f"mapping_{index:04d}.tif"
         if not position_path.exists():
-            write_position_tiff(
-                position_path, width, height, index * stride, y_offsets[index]
+            position = (index * stride, y_offsets[index])
+            write_whole(
+                position_path, lambda path: write_position_tiff(path, width, height, *position)
             )
 
     canvas_width = width + (config.num_images - 1) * stride
@@ -336,7 +356,9 @@ def prepare_benchmark_directory(
         # not cover it, leaving two thirds of the panorama black and disabling minimize_blend.
         seam = np.zeros((canvas_height, canvas_width), dtype=np.uint8)
         seam[:, stride + overlap // 2 :] = 255
-        cv2.imwrite(str(base_directory / "seam_file.png"), seam)
+        write_whole(
+            base_directory / "seam_file.png", lambda path: cv2.imwrite(str(path), seam)
+        )
         return base_directory
 
     directory = base_directory / (
@@ -354,7 +376,7 @@ def prepare_benchmark_directory(
     seam = np.zeros((canvas_height, canvas_width), dtype=np.uint8)
     for index in range(1, config.num_images):
         seam[:, index * stride + overlap // 2 :] = index
-    write_indexed_seam(directory / "seam_file.png", seam)
+    write_whole(directory / "seam_file.png", lambda path: write_indexed_seam(path, seam))
     return directory
 
 

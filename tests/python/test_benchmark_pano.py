@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import warnings
 from contextlib import nullcontext
@@ -84,6 +85,78 @@ def test_generated_inputs_have_valid_seam_ownership(tmp_path: Path) -> None:
             assert (directory / image_name).is_file()
             for suffix in ("", "_x", "_y"):
                 assert (directory / f"mapping_{index:04d}{suffix}.tif").is_file()
+    # Every input went to its own name once it was whole.
+    assert not list(tmp_path.rglob("partial.*"))
+
+
+def test_an_interrupted_write_leaves_no_input_behind(tmp_path: Path) -> None:
+    path = tmp_path / "left.png"
+
+    def interrupted(partial: Path) -> None:
+        partial.write_bytes(b"half")
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        benchmark.write_whole(path, interrupted)
+    # Nothing has the input's name, so the next run writes it instead of keeping half of it,
+    # and the half is not left lying about either.
+    assert list(tmp_path.iterdir()) == []
+    benchmark.write_whole(path, lambda partial: partial.write_bytes(b"whole"))
+    assert path.read_bytes() == b"whole"
+    assert [entry.name for entry in tmp_path.iterdir()] == ["left.png"]
+
+
+def test_a_write_that_fails_is_an_error_and_leaves_no_input_behind(tmp_path: Path) -> None:
+    path = tmp_path / "left.png"
+
+    def refused(partial: Path) -> bool:
+        partial.write_bytes(b"half")
+        return False
+
+    # cv2.imwrite() returns False where it could not write, and removes what it wrote or not.
+    for writer in (refused, lambda partial: False):
+        with pytest.raises(OSError, match=f"Could not write {path}"):
+            benchmark.write_whole(path, writer)
+        assert list(tmp_path.iterdir()) == []
+    # It can also say True over a file that holds nothing, as it did for a seam on a full disk.
+    with pytest.raises(OSError, match=f"Could not write {path}"):
+        benchmark.write_whole(path, lambda partial: partial.touch())
+    assert list(tmp_path.iterdir()) == []
+    # What the other writers return, None, is no failure.
+    benchmark.write_whole(path, lambda partial: partial.write_bytes(b"whole") and None)
+    assert path.read_bytes() == b"whole"
+
+
+def test_two_sweeps_can_write_one_input_at_once(monkeypatch, tmp_path: Path) -> None:
+    path = tmp_path / "seam_file.png"
+    another = os.getpid() + 1
+    names = []
+
+    def second_sweep(partial: Path) -> None:
+        names.append(partial.name)
+        partial.write_bytes(b"the second sweep's seam")
+
+    def first_sweep(partial: Path) -> None:
+        names.append(partial.name)
+        partial.write_bytes(b"half")
+        # Every sweep rewrites its seams, so another process on the same directory can write
+        # this one, start to finish, while this process is in the middle of it.
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "getpid", lambda: another)
+            benchmark.write_whole(path, second_sweep)
+        assert path.read_bytes() == b"the second sweep's seam"
+        partial.write_bytes(b"the first sweep's seam")
+
+    benchmark.write_whole(path, first_sweep)
+    # Each renamed a file of its own, whole, and the name is the last writer's.
+    assert path.read_bytes() == b"the first sweep's seam"
+    assert [entry.name for entry in tmp_path.iterdir()] == ["seam_file.png"]
+    # The extension stays last: OpenCV and tifffile choose the encoder by it.
+    host = os.uname().nodename
+    assert names == [
+        f"partial.{host}.{os.getpid()}.seam_file.png",
+        f"partial.{host}.{another}.seam_file.png",
+    ]
 
 
 def test_warped_inputs_have_offset_cameras_and_unmapped_borders(tmp_path: Path) -> None:
