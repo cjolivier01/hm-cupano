@@ -389,7 +389,7 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
   // unless the canvas can take it as it comes, in which case the blend writes the canvas and
   // there is nothing to copy. A canvas borrowed from the workspace is cudaFull1 to begin with.
   //
-  // A canvas of the pipeline's own pixel type can take it too when it is the size of the
+  // An 8-bit canvas over floating-point compute can take it too when it is the size of the
   // workspace: the blend's last kernel then converts each pixel as it stores it, which is all
   // the copy would have done; see blend_converts_to().
   //

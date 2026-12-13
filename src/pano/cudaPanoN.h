@@ -169,7 +169,9 @@ class CudaStitchPanoN {
   // `blend_origin` is where the blend buffers sit on the canvas: the blend ROI's corner when the
   // blend is minimized, the canvas's own otherwise. `out` is where the result goes: cudaBlendOut,
   // or a canvas laid out the same way. With `canvas` it goes there instead, converted, and `out`
-  // is not written; the caller has checked blend_converts_to().
+  // receives no result; the caller has checked blend_converts_to(). That does not leave `out`
+  // alone in a compact workspace, where it is cudaFull[0]: a Laplacian blend of more than one
+  // level runs in place over that buffer wherever its result goes.
   CudaStatus blend_soft_dispatch(
       cudaStream_t stream,
       const cv::Point& blend_origin,

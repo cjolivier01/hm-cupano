@@ -561,6 +561,10 @@ bool is_flat_like(const CudaMat<T_canvas>& canvas, const CudaMat<T_workspace>& w
  * Those are compiled from the CUDA sources, for an 8-bit RGBA canvas and the floating-point
  * compute types. Anywhere else the blend writes the workspace and the result is converted by a
  * copy of its own.
+ *
+ * half4 is here on the strength of the blend kernels, which are built for it and which
+ * cudaBlend_test runs. No stitcher reaches them yet: with 8-bit inputs none links over half4
+ * compute, because the remap kernels read uchar4 into float3, float4, half3 and uchar4 only.
  */
 template <typename T_canvas, typename T_workspace>
 inline constexpr bool kBlendConvertsTo =

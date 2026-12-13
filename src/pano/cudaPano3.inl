@@ -27,9 +27,9 @@ namespace detail3 {
 // canvas - unless the canvas can take it as it comes, in which case the blend writes the canvas
 // and there is nothing to copy. A canvas borrowed from the workspace is cudaFull0 to begin with.
 //
-// A canvas of the pipeline's own pixel type can take it too when it is the size of the workspace:
-// the blend's last kernel then converts each pixel as it stores it, which is all the copy would
-// have done; see blend_converts_to().
+// An 8-bit canvas over floating-point compute can take it too when it is the size of the
+// workspace: the blend's last kernel then converts each pixel as it stores it, which is all the
+// copy would have done; see blend_converts_to().
 //
 // A minimized blend never writes the canvas. Its workspace is the blend ROI, and a canvas of just
 // that size is one it could address, but the canvas holds the hard-seam baseline by now and
