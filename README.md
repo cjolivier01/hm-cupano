@@ -311,6 +311,8 @@ make benchmark \
 
 The script generates synthetic images, identity mappings, and the appropriate grayscale or indexed seam masks, sharing common input files between configurations. Pass `BENCHMARK_ARGS=--disable-cuda-graphs` to benchmark the eager Python path instead of the CUDA-graph replay path.
 
+`BENCHMARK_ARGS=--borrow-output` has the C++ stitchers lend their workspace as the canvas, the way hstream's high-bit stage runs the `f16-f16` and `rgb10-f16` stitchers; without it those rows include a copy of the whole canvas every frame. `BENCHMARK_ARGS="--blend-mode alpha"` benchmarks the feathered crossfade in both engines instead of the hard seam or Laplacian pyramid that `BENCHMARK_LEVELS` selects. `BENCHMARK_ARGS=--warp` lays the cameras out like a real rig, with warped maps and unmapped borders.
+
 Note on CuTe DSL:
 - NVIDIA CuTe DSL is CUDA-only, so it cannot satisfy a single-source CUDA+ROCm requirement.
 - The Python port therefore prioritizes a portable PyTorch implementation rather than introducing a CUDA-only CuTe dependency.

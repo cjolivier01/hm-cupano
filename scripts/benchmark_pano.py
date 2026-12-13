@@ -54,6 +54,8 @@ class BenchmarkResult:
     ok: bool
     note: str = ""
     pixel_types: str = "u8-f32"
+    blend_mode: str = "auto"
+    borrow_output: bool = False
 
 
 # Input/canvas/compute pixel types the C++ binaries can be asked for. The last three are what
@@ -65,6 +67,10 @@ PIXEL_TYPES = ("u8-f32", "u8-f16", "f16-f16", "rgb10-f16")
 # The Triton stitchers take their canvas type from the input tensor and always accumulate in
 # float32, so only this one has a Python counterpart to compare against.
 PYTHON_PIXEL_TYPES = "u8-f32"
+
+# What --blend-mode asks both engines for. "auto" is their reading of a bare level count: 0 is a
+# hard seam and anything else a Laplacian pyramid of that depth.
+BLEND_MODES = ("auto", "hard", "laplacian", "alpha")
 
 
 BINARY_SPECS = {
@@ -327,6 +333,7 @@ def benchmark_python(
     warmup: int,
     enable_cuda_graphs: bool,
     config: BenchmarkConfig | None = None,
+    blend_mode: str = "auto",
 ) -> BenchmarkResult:
     config = config or two_image_config()
     image_path = directory / ("image0.png" if config.generic_python else "left.png")
@@ -350,6 +357,7 @@ def benchmark_python(
                 None,
                 False,
                 "Triton not installed",
+                blend_mode=blend_mode,
             )
         if config.generic_python:
             inputs = load_python_inputs_n(directory, device, config.num_images)
@@ -361,6 +369,7 @@ def benchmark_python(
             stitcher = CudaStitchPanoN(
                 batch_size=1,
                 num_levels=levels,
+                blend_mode=None if blend_mode == "auto" else blend_mode,
                 control_masks=masks,
                 quiet=True,
                 minimize_blend=False,  # match the C++ side; see benchmark_cpp
@@ -375,6 +384,7 @@ def benchmark_python(
             stitcher = CudaStitchPano(
                 batch_size=1,
                 num_levels=levels,
+                blend_mode=None if blend_mode == "auto" else blend_mode,
                 control_masks=masks,
                 quiet=True,
                 minimize_blend=False,  # match the C++ side; see benchmark_cpp
@@ -406,11 +416,29 @@ def benchmark_python(
             else "cuda_graphs=off"
         )
         return BenchmarkResult(
-            width, height, levels, config.label, "python", fps, 1000.0 / fps, True, note
+            width,
+            height,
+            levels,
+            config.label,
+            "python",
+            fps,
+            1000.0 / fps,
+            True,
+            note,
+            blend_mode=blend_mode,
         )
     except Exception as exc:  # pragma: no cover - exercised through command execution
         return BenchmarkResult(
-            width, height, levels, config.label, "python", None, None, False, str(exc)
+            width,
+            height,
+            levels,
+            config.label,
+            "python",
+            None,
+            None,
+            False,
+            str(exc),
+            blend_mode=blend_mode,
         )
     finally:
         stitcher = None
@@ -427,6 +455,8 @@ def benchmark_cpp(
     levels: int,
     config: BenchmarkConfig | None = None,
     pixel_types: str = "u8-f32",
+    blend_mode: str = "auto",
+    borrow_output: bool = False,
 ) -> BenchmarkResult:
     config = config or two_image_config()
     image_path = directory / ("left.png" if config.layout == "2x" else "image0.png")
@@ -450,6 +480,13 @@ def benchmark_cpp(
     ]
     if config.binary_kind == "n":
         command.append(f"--num-images={config.num_images}")
+    if blend_mode != "auto":
+        command.append(f"--blend-mode={blend_mode}")
+    if borrow_output:
+        # No canvas is handed in and the stitcher lends its workspace where it can, which is how
+        # hstream's high-bit stage runs. An owned canvas costs a stitcher whose pipeline and
+        # compute types are the same a copy of the whole canvas every frame.
+        command.append("--borrow-output=1")
     try:
         output = run_capture(command, cwd=REPO_ROOT)
         match = re.search(r"Blend speed:\s*([0-9.]+)fps", output)
@@ -466,6 +503,8 @@ def benchmark_cpp(
             1000.0 / fps,
             True,
             pixel_types=pixel_types,
+            blend_mode=blend_mode,
+            borrow_output=borrow_output,
         )
     except Exception as exc:  # pragma: no cover - exercised through command execution
         return BenchmarkResult(
@@ -479,6 +518,8 @@ def benchmark_cpp(
             False,
             str(exc),
             pixel_types=pixel_types,
+            blend_mode=blend_mode,
+            borrow_output=borrow_output,
         )
 
 
@@ -512,8 +553,12 @@ def summarize_rows(results: Iterable[BenchmarkResult]) -> list[dict[str, object]
                 "levels": result.levels,
                 "configuration": result.configuration,
                 "pixel_types": result.pixel_types,
+                "blend_mode": result.blend_mode,
+                "borrow_output": False,
             },
         )
+        # Only the C++ run can borrow; the Python result of the same row never says so.
+        row["borrow_output"] = row["borrow_output"] or result.borrow_output
         row[f"{result.engine}_fps"] = result.fps
         row[f"{result.engine}_ms"] = result.ms_per_frame
         if not result.ok:
@@ -550,8 +595,10 @@ def print_table(rows: list[dict[str, object]]) -> None:
     columns = [
         ("size", lambda row: f"{row['width']}x{row['height']}"),
         ("levels", lambda row: row["levels"]),
+        ("mode", lambda row: row["blend_mode"]),
         ("config", lambda row: row["configuration"]),
         ("types", lambda row: row["pixel_types"]),
+        ("borrow", lambda row: "yes" if row["borrow_output"] else "no"),
         ("cpp_fps", lambda row: row.get("cpp_fps")),
         ("python_fps", lambda row: row.get("python_fps")),
         ("cpp/python", lambda row: row.get("cpp_over_python")),
@@ -591,6 +638,14 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=[0, 1, 6],
         help="Blend levels to benchmark",
+    )
+    parser.add_argument(
+        "--blend-mode",
+        choices=BLEND_MODES,
+        default="auto",
+        help="Blend operator for both engines. auto reads --levels the old way: 0 is a hard seam, "
+        "anything else a Laplacian pyramid. hard and alpha have no pyramid and run once per "
+        "point, recorded as 0 levels.",
     )
     parser.add_argument(
         "--configs",
@@ -667,6 +722,12 @@ def parse_args() -> argparse.Namespace:
         "cameras at different heights. The default is identity maps in a row.",
     )
     parser.add_argument(
+        "--borrow-output",
+        action="store_true",
+        help="Have the C++ stitchers lend their workspace as the canvas where they can, as "
+        "hstream's high-bit stage does, instead of filling one the benchmark owns.",
+    )
+    parser.add_argument(
         "--disable-cuda-graphs",
         action="store_true",
         help="Disable CUDA graph capture in the Python stitcher benchmark",
@@ -674,7 +735,18 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if any(count < 2 or count > 8 for count in args.n_images):
         parser.error("--n-images values must be between 2 and 8")
+    if args.blend_mode == "laplacian" and any(levels < 1 for levels in args.levels):
+        parser.error("--blend-mode laplacian needs --levels of at least 1")
     return args
+
+
+def swept_levels(blend_mode: str, levels: list[int]) -> list[int]:
+    """The level counts that are each worth a run.
+
+    A hard seam and an alpha blend have no pyramid and ignore the count, so sweeping it would
+    print one measurement under several labels.
+    """
+    return list(levels) if blend_mode in ("auto", "laplacian") else [0]
 
 
 def selected_configurations(
@@ -725,7 +797,7 @@ def main() -> int:
             directory = prepare_benchmark_directory(
                 work_dir, width, height, overlap, config, warp=args.warp
             )
-            for levels in args.levels:
+            for levels in swept_levels(args.blend_mode, args.levels):
                 for pixel_types in args.pixel_types:
                     results.append(
                         benchmark_cpp(
@@ -734,6 +806,8 @@ def main() -> int:
                             levels,
                             config,
                             pixel_types,
+                            blend_mode=args.blend_mode,
+                            borrow_output=args.borrow_output,
                         )
                     )
                 # Run once rather than once per pixel type: the Triton path has no equivalent
@@ -748,6 +822,7 @@ def main() -> int:
                             args.warmup,
                             enable_cuda_graphs=not args.disable_cuda_graphs,
                             config=config,
+                            blend_mode=args.blend_mode,
                         )
                     )
 
