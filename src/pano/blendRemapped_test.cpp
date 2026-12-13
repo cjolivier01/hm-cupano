@@ -943,34 +943,61 @@ TEST(BlendRemappedTest, NoTableFromMapsThatAreNotAsUploaded) {
   (void)cudaGetLastError();
   EXPECT_TRUE(hm::detail::upload_tap_table(&no_tap, 1 << 20, 1 << 20) == nullptr);
   EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+  // An error that was already pending is not the uploader's to clear: the constructors allocate
+  // their scratch just before the table and read none of the results.
+  void* refused = nullptr;
+  EXPECT_NE(cudaMalloc(&refused, size_t{1} << 42), cudaSuccess);
+  EXPECT_TRUE(hm::detail::upload_tap_table(&no_tap, 1 << 20, 1 << 20) == nullptr);
+  EXPECT_NE(cudaGetLastError(), cudaSuccess);
 
   // A stitcher over such maps is built as it was before, without a table and without an exception.
+  // Unless it is built quiet it says that it goes without: its status is ok and its frames come
+  // out the same, so nothing else tells them from frames that take half as long.
   const BlendSettings one_level(1);
   const auto expect_no_table = [](auto& pano) {
     EXPECT_TRUE(pano.status().ok()) << pano.status().message();
     EXPECT_TRUE(pano.blend_taps() == nullptr);
   };
-  const auto two = [&] {
+  const auto two = [&](bool quiet) {
     ControlMasks m = two_camera_masks(warped_rig(2).masks);
     m.img2_row = taller(m.img2_row);
-    Pano2<uchar4, float4> pano(kBatch, one_level, m, true, /*minimize_blend=*/false);
+    Pano2<uchar4, float4> pano(kBatch, one_level, m, quiet, /*minimize_blend=*/false);
     expect_no_table(pano);
   };
-  const auto three = [&] {
+  const auto three = [&](bool quiet) {
     ControlMasks3 m = three_camera_masks(rig.masks);
     m.img1_row = taller(m.img1_row);
-    Pano3<uchar4, float4> pano(kBatch, one_level, m, true, 0, /*minimize_blend=*/false);
+    Pano3<uchar4, float4> pano(kBatch, one_level, m, quiet, 0, /*minimize_blend=*/false);
     expect_no_table(pano);
   };
-  const auto four = [&] {
+  const auto four = [&](bool quiet) {
     ControlMasksN m = warped_rig(4).masks;
     m.img_row[3] = taller(m.img_row[3]);
-    PanoN<uchar4, float4> pano(kBatch, one_level, m, /*minimize_blend=*/false, true);
+    PanoN<uchar4, float4> pano(kBatch, one_level, m, /*minimize_blend=*/false, quiet);
     expect_no_table(pano);
   };
-  EXPECT_NO_THROW(two());
-  EXPECT_NO_THROW(three());
-  EXPECT_NO_THROW(four());
+  // And one that does get its table, which has nothing to say about it.
+  const auto with_a_table = [&](bool quiet) {
+    Pano2<uchar4, float4> pano(kBatch, one_level, two_camera_masks(warped_rig(2).masks), quiet, false);
+    EXPECT_TRUE(pano.blend_taps() != nullptr);
+  };
+  const auto printed = [](const auto& build, bool quiet) {
+    testing::internal::CaptureStdout();
+    try {
+      build(quiet);
+    } catch (...) {
+      ADD_FAILURE() << "the constructor threw";
+    }
+    return testing::internal::GetCapturedStdout();
+  };
+  const auto says = [](const std::string& out, const char* what) { return out.find(what) != std::string::npos; };
+  EXPECT_TRUE(says(printed(two, false), "CudaStitchPano: no lone-tap table"));
+  EXPECT_TRUE(says(printed(three, false), "CudaStitchPano3: no lone-tap table"));
+  EXPECT_TRUE(says(printed(four, false), "CudaStitchPanoN: no lone-tap table"));
+  EXPECT_FALSE(says(printed(two, true), "lone-tap"));
+  EXPECT_FALSE(says(printed(three, true), "lone-tap"));
+  EXPECT_FALSE(says(printed(four, true), "lone-tap"));
+  EXPECT_FALSE(says(printed(with_a_table, false), "lone-tap"));
 }
 
 // A table with no tap in it blends the same bytes, only slower, so nothing above tells a

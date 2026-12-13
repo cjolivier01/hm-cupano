@@ -197,6 +197,8 @@ CudaStitchPano<T_pipeline, T_compute>::CudaStitchPano(
           {masks.img1_col, masks.img2_col},
           {masks.img1_row, masks.img2_row},
           canvas_manager_->canvas_positions());
+      if (!stitch_context_->cudaBlendLoneTaps)
+        note_missing_tap_table("CudaStitchPano", "lone-tap", blend_seam.size(), quiet);
     }
     // Alpha mode is a single pass over level 0 and needs no pyramid context.
     if (blend.mode == BlendMode::kLaplacian) {

@@ -234,6 +234,8 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
           masks.img_col,
           masks.img_row,
           canvas_manager_->canvas_positions());
+      if (!stitch_context_->cudaBlendLoneTaps)
+        note_missing_tap_table("CudaStitchPanoN", "lone-tap", seam_color_f.size(), quiet);
     }
 
     stitch_context_->cudaFull.resize(n);

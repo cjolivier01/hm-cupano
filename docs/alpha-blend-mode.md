@@ -233,12 +233,14 @@ packed `Rgb10A2`, where the pipeline is `half4` - is the input of one of those p
 (`kStitcherAlphaBlendRemaps`). A `uchar3` pipeline, a `<half4, float4>` stitcher and every
 stitcher of the Vulkan build have no such pair, build no table and pay nothing for it. Nor is
 there a table for maps that are not as the uploader takes them - `CV_16U`, a camera's two the same
-size, rows in one run of memory - or when the device will not allocate or take the table; nothing
-is reported, no CUDA error is left behind for a later call to find, and that stitcher remaps
-first. A frame takes the route when the stitcher has a table and the frame's own pixel type has a
-pair. Building the table takes host memory for the length of the constructor: a float copy of the
-mask, four bytes per mask channel and pixel, which is released before the taps are worked out,
-and then five bytes per canvas pixel until the table is on the device.
+size, rows in one run of memory - or when the device will not allocate or take the table. That
+stitcher remaps first. Its status is still ok and the refusal leaves no CUDA error of its own
+behind for a later call to find; unless it was built quiet the stitcher prints one line saying
+that it goes without the table, since nothing else tells a frame that takes twice as long from
+one that does not. A frame takes the route when the stitcher has a table and the frame's own
+pixel type has a pair. Building the table takes host memory for the length of the constructor: a
+float copy of the mask, four bytes per mask channel and pixel, which is released before the taps
+are worked out, and then five bytes per canvas pixel until the table is on the device.
 
 The result goes where the canvas can take it. A `uchar4` canvas over floating-point compute
 that is the size of the panorama is written by the kernel, each pixel converted as it is stored

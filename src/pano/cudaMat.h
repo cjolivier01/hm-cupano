@@ -2,6 +2,7 @@
 
 #include <cupano/gpu/gpu_runtime.h>
 #include <opencv2/opencv.hpp>
+#include <iostream>
 #include <optional>
 #include <vector>
 
@@ -612,17 +613,31 @@ namespace detail {
 /// The allocation and the copy are checked here, and the CUDA runtime's record of a failure is
 /// cleared: a CudaMat built from a cv::Mat looks at neither result, and an error nobody has read
 /// stays with the thread until the next cudaGetLastError(). That would be the first frame's
-/// remap, which would report it as its own.
+/// remap, which would report it as its own. An error that was pending before the upload is some
+/// earlier call's and is left for its reader: the constructors allocate their scratch just before
+/// the table and look at none of those results either.
 inline std::unique_ptr<CudaMat<int>> upload_tap_table(const int* taps, int width, int height) {
+  const bool clean = cudaPeekAtLastError() == cudaSuccess;
   const cv::Mat host(height, width, CV_32S, const_cast<int*>(taps));
   auto table = std::make_unique<CudaMat<int>>(host, /*copy=*/false);
   if (table->is_valid() &&
       cudaMemcpy(table->data(), taps, host.total() * sizeof(int), cudaMemcpyHostToDevice) == cudaSuccess)
     return table;
-  (void)cudaGetLastError();
+  if (clean)
+    (void)cudaGetLastError();
   return nullptr;
 }
 } // namespace detail
+
+/// Says, unless `quiet`, that a stitcher goes without a tap table it would have used. Its frames
+/// then take the route that needs none, which is slower, and nothing else would say why.
+inline void note_missing_tap_table(const char* stitcher, const char* table, cv::Size canvas, bool quiet) {
+  if (!quiet)
+    std::cout << stitcher << ": no " << table << " table for the " << canvas.width << "x" << canvas.height
+              << " canvas (" << (static_cast<size_t>(canvas.area()) * sizeof(int) >> 20)
+              << " MiB the device did not give, or remap maps it cannot be built from); frames take the "
+              << "slower route that needs none" << std::endl;
+}
 
 /**
  * @brief Uploads the lone-tap table (kNoLoneTap, cudaTypes.h) of a soft-seam mask over cameras
@@ -636,8 +651,10 @@ inline std::unique_ptr<CudaMat<int>> upload_tap_table(const int* taps, int width
  * @param positions    Where each camera's remap grid sits on the canvas the mask covers.
  * @return The table, or null where there is none to be had: maps that are not as above, or a
  *         table the device would not allocate or take. A stitcher without a table remaps each
- *         camera into its buffer first, which needs none. Nothing is thrown or reported, and no
- *         CUDA error is left for a later call to find (detail::upload_tap_table()).
+ *         camera into its buffer first, which needs none. The device's refusal is not thrown and
+ *         leaves no CUDA error of its own for a later call to find (detail::upload_tap_table());
+ *         the stitchers say that they go without (note_missing_tap_table()). The host arrays
+ *         the table is built in are allocated as any other, and a host out of memory throws.
  */
 template <typename LoneCameras>
 inline std::unique_ptr<CudaMat<int>> upload_lone_taps(
