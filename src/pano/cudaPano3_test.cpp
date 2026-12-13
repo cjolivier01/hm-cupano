@@ -42,6 +42,18 @@ using namespace hm;
 
 namespace {
 
+// Whether a stitcher built a lone-tap table. A single-pass blend that has one reads the cameras
+// through their remap maps, and one that has none remaps them first.
+template <class Stitcher>
+bool has_lone_taps(const Stitcher& stitcher) {
+  struct Probe : Stitcher {
+    static bool of(const Stitcher& s) {
+      return (s.*(&Probe::stitch_context_))->cudaBlendLoneTaps != nullptr;
+    }
+  };
+  return Probe::of(stitcher);
+}
+
 cv::Mat make_identity_map_x(int width, int height) {
   cv::Mat map(height, width, CV_16U);
   for (int y = 0; y < height; ++y) {
@@ -1305,6 +1317,14 @@ TEST(CudaPano3AlphaTest, MinimizeBlendGuardReadsTheLabelsTheHardBaselineWasBuilt
       make_pattern_image(w, h, 0), make_pattern_image(w, h, 1), make_pattern_image(w, h, 2)};
 
   const BlendSettings blend = BlendSettings::Alpha(0.05f);
+  // The blend it falls back on covers the whole canvas, and reads the cameras the way a blend
+  // that was never asked to minimize does.
+  {
+    hm::pano::cuda::CudaStitchPano3<float4, float4> probe(1, blend, masks, true, 0, /*minimize_blend=*/true);
+    ASSERT_TRUE(probe.status().ok()) << probe.status().message();
+    ASSERT_FALSE(probe.minimizes_blend()) << "the hole was meant to trip the guard";
+    EXPECT_EQ(has_lone_taps(probe), (hm::kStitcherAlphaBlendRemaps<float4, float4>));
+  }
   const cv::Mat full = run_three(masks, blend, false, false, imgs);
   const cv::Mat mini = run_three(masks, blend, true, false, imgs);
   ASSERT_FALSE(full.empty());

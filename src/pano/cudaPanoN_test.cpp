@@ -35,6 +35,18 @@ using hm::pano::SpatialTiff;
 
 namespace {
 
+// Whether a stitcher built a lone-tap table. A single-pass blend that has one reads the cameras
+// through their remap maps, and one that has none remaps them first.
+template <class Stitcher>
+bool has_lone_taps(const Stitcher& stitcher) {
+  struct Probe : Stitcher {
+    static bool of(const Stitcher& s) {
+      return (s.*(&Probe::stitch_context_))->cudaBlendLoneTaps != nullptr;
+    }
+  };
+  return Probe::of(stitcher);
+}
+
 constexpr float kTol = 1e-4f;
 
 // cudaMalloc hands back zeroed pages often enough that a canvas nothing wrote looks exactly like
@@ -774,6 +786,14 @@ TEST(CudaPanoNAlphaTest, MinimizeBlendBailsWhenTheHardBaselineHasNoDataOutsideTh
   auto up = upload_inputs(imgs);
 
   const BlendSettings blend = BlendSettings::Alpha(0.05f);
+  // The blend it falls back on covers the whole canvas, and reads the cameras the way a blend
+  // that was never asked to minimize does.
+  {
+    hm::pano::cuda::CudaStitchPanoN<float4, float4> probe(1, blend, masks, /*minimize_blend=*/true, /*quiet=*/true);
+    ASSERT_TRUE(probe.status().ok()) << probe.status().message();
+    ASSERT_FALSE(probe.minimizes_blend()) << "the hole was meant to trip the guard";
+    EXPECT_EQ(has_lone_taps(probe), (hm::kStitcherAlphaBlendRemaps<float4, float4>));
+  }
   const cv::Mat full = run_pano(masks, up.ptrs, blend, /*minimize_blend=*/false);
   const cv::Mat mini = run_pano(masks, up.ptrs, blend, /*minimize_blend=*/true);
   ASSERT_FALSE(full.empty());

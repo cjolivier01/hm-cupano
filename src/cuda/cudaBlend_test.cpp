@@ -1442,12 +1442,13 @@ class OnDevice {
 
 // Frame pixels of each input type: colours across the type's range, and an alpha that is opaque
 // for most, transparent for some and neither for a few - below zero included, where the type can
-// hold one, since the kernels do not all read that the same way. A few colours are a negative
-// zero: the blend of the buffers makes a positive one of it wherever a camera is alone, and a
-// blend that copies that camera's pixel has to as well.
+// hold one, since the kernels do not all read that the same way. About one colour in thirty-two
+// is a negative zero: the blend of the buffers makes a positive one of it wherever a camera is
+// alone, and a blend that copies that camera's pixel has to as well. The positive zero is still
+// among the rest.
 float frame_colour(std::mt19937& rng) {
   const int step = static_cast<int>(rng() % 1209);
-  return step < 4 ? -0.0f : (step - 8) * 0.25f;
+  return step < 38 ? -0.0f : (step - 46) * 0.25f;
 }
 float frame_alpha(std::mt19937& rng) {
   const unsigned pick = rng() % 20;
@@ -1475,6 +1476,24 @@ void frame_pixel(std::mt19937& rng, half4& p) {
 }
 void frame_pixel(std::mt19937& rng, Rgb10A2& p) {
   p.value = rng();
+}
+
+// Whether a kernel that takes this pixel as it stands has a negative zero to make positive: an
+// opaque pixel with such a colour. Only the floating-point inputs can hold one.
+bool is_negative_zero(float v) {
+  return v == 0.0f && std::signbit(v);
+}
+bool has_negative_zero(const float4& p) {
+  return p.w == 255.0f && (is_negative_zero(p.x) || is_negative_zero(p.y) || is_negative_zero(p.z));
+}
+bool has_negative_zero(const half4& p) {
+  return has_negative_zero(float4{__half2float(p.x), __half2float(p.y), __half2float(p.z), __half2float(p.w)});
+}
+bool has_negative_zero(const uchar4&) {
+  return false;
+}
+bool has_negative_zero(const Rgb10A2&) {
+  return false;
 }
 
 // A camera as a stitcher holds it. Each has frames of a size and a row padding of its own, so a
@@ -1583,16 +1602,25 @@ RemappedCamera<T_in> make_remapped_camera(int index, int cameras, std::mt19937& 
   return camera;
 }
 
-// Weights in sixty-fourths, which a half holds exactly: one camera with all the weight at about
-// half the pixels, none with any at a tenth, one with a weight that is not 1 and the rest with
-// none at another tenth, and a mix elsewhere. Two cameras share one weight.
+// A weight strictly between none and all: sixty-fourths, which a float product with a frame value
+// holds exactly, and for one draw in four sixty-firsts, which it does not. With exact products a
+// kernel that fused the multiply into the add another way would store the same bits, and the
+// comparison with the blend of the buffers would not see it.
+float mixed_weight(std::mt19937& rng) {
+  const unsigned k = 1 + rng() % 63;
+  return k % 4 == 0 ? static_cast<float>(k) / 61.0f : static_cast<float>(k) / 64.0f;
+}
+
+// One camera with all the weight at about half the pixels, none with any at a tenth, one with a
+// weight that is not 1 and the rest with none at another tenth, and a mix elsewhere. Two cameras
+// share one weight.
 std::vector<float> make_remapped_mask(int cameras, Family family, std::mt19937& rng) {
   const size_t pixels = static_cast<size_t>(kRemappedW) * kRemappedH;
   if (family == Family::Two) {
     std::vector<float> mask(pixels);
     for (float& m : mask) {
       const unsigned pick = rng() % 10;
-      m = pick < 3 ? 0.0f : (pick < 6 ? 1.0f : static_cast<float>(1 + rng() % 63) / 64.0f);
+      m = pick < 3 ? 0.0f : (pick < 6 ? 1.0f : mixed_weight(rng));
     }
     return mask;
   }
@@ -1606,7 +1634,7 @@ std::vector<float> make_remapped_mask(int cameras, Family family, std::mt19937& 
       weights[rng() % cameras] = 0.25f;
     } else if (pick > 6) {
       for (int c = 0; c < cameras; ++c)
-        weights[c] = (rng() % 3 == 0) ? 0.0f : static_cast<float>(1 + rng() % 63) / 64.0f;
+        weights[c] = (rng() % 3 == 0) ? 0.0f : mixed_weight(rng);
     }
   }
   return mask;
@@ -1673,9 +1701,14 @@ void check_remapped_blend_is_the_blend_of_the_remapped(int outside_alpha) {
   for (const RemappedCamera<T_in>& camera : cameras)
     host_maps.push_back(camera.host_maps());
   const std::vector<int> taps = cudaLoneTaps(lone.data(), w, h, host_maps.data(), N);
-  // So does the table: taps inside a frame, taps that leave it, and lone cameras with no tap.
+  // So does the table: taps inside a frame, taps that leave it, and lone cameras with no tap. And
+  // where the frames can hold one, taps on an opaque pixel with a negative zero for a colour,
+  // which the blend of the buffers stores as a positive one.
+  std::vector<std::vector<unsigned char>> frame_bytes;
+  for (const RemappedCamera<T_in>& camera : cameras)
+    frame_bytes.push_back(camera.frames->download());
   std::vector<int> stray_taps = taps, moved_taps = taps;
-  size_t inside = 0, outside = 0, untapped = 0;
+  size_t inside = 0, outside = 0, untapped = 0, negative_zeros = 0;
   for (size_t i = 0; i < pixels; ++i) {
     if (taps[i] == kNoLoneTap) {
       untapped += lone[i] != kNoLoneCamera;
@@ -1688,6 +1721,15 @@ void check_remapped_blend_is_the_blend_of_the_remapped(int outside_alpha) {
     if (x < cameras[c].frameW && y < cameras[c].frameH) {
       ++inside;
       moved_taps[i] = lone_tap(c, (x + 1) % cameras[c].frameW, (y + 1) % cameras[c].frameH);
+      for (int b = 0; b < batch; ++b) {
+        T_in pixel;
+        std::memcpy(
+            &pixel,
+            frame_bytes[c].data() + (static_cast<size_t>(b) * cameras[c].frameH + y) * cameras[c].pitch +
+                x * sizeof(T_in),
+            sizeof(T_in));
+        negative_zeros += has_negative_zero(pixel);
+      }
     } else {
       ++outside;
     }
@@ -1695,6 +1737,9 @@ void check_remapped_blend_is_the_blend_of_the_remapped(int outside_alpha) {
   ASSERT_GT(inside, 0u);
   ASSERT_GT(outside, 0u);
   ASSERT_GT(untapped, 0u);
+  if constexpr (std::is_same_v<T_in, float4> || std::is_same_v<T_in, half4>) {
+    ASSERT_GT(negative_zeros, 0u);
+  }
   const OnDevice<T> d_mask(as_scalars<T>(weights));
   const OnDevice<int> d_taps(taps);
   const OnDevice<int> d_no_taps(std::vector<int>(pixels, kNoLoneTap));
@@ -1958,6 +2003,9 @@ void check_remapped_blend_refusals() {
       EXPECT_EQ(cudaErrorInvalidValue, blend(changed));
     if (which != kFlat)
       EXPECT_EQ(cudaErrorInvalidValue, blend_to_canvas(changed));
+    // Turned away by the entry point, that is, and not by a launch that failed: a launch of no
+    // blocks returns the same error, and the runtime remembers that one.
+    EXPECT_EQ(cudaSuccess, cudaGetLastError());
   };
   for (int i = 0; i < N; ++i) {
     const std::string camera = "camera " + std::to_string(i);
@@ -1993,8 +2041,10 @@ TEST(CudaBlendRemappedTest, NCamerasBlendAsTheRemappedDo) {
   check_remapped_blends<2, Family::Many>(255);
   check_remapped_blends<3, Family::Many>(255);
   check_remapped_blends<5, Family::Many>(255);
+  check_remapped_blends<6, Family::Many>(255);
   check_remapped_blends<8, Family::Many>(255);
   check_remapped_blends<4, Family::Many>(0);
+  check_remapped_blends<7, Family::Many>(0);
 }
 
 TEST(CudaBlendRemappedTest, EntryPointsRefuseWhatTheyCannotBlend) {
@@ -2018,13 +2068,17 @@ TEST(CudaBlendRemappedTest, LoneCameraMapsFollowTheKernelsTests) {
   EXPECT_EQ(
       cudaLoneCameraMap3(three.data(), three.size() / 3),
       (std::vector<unsigned char>{0, 1, 2, kNoLoneCamera, kNoLoneCamera, kNoLoneCamera, kNoLoneCamera, kNoLoneCamera}));
-  // N cameras: one weight that is not zero, and above it.
-  const std::vector<float> many = {0.0f, 0.0f,  1.0f, 0.0f, 0.25f, 0.0f, 0.0f, -0.0f, 0.0f, 0.0f,
-                                   0.0f, 2.0f,  0.0f, 0.0f, 0.0f,  0.0f, 0.5f, 0.5f,  0.0f, 0.0f,
-                                   0.0f, -1.0f, 0.0f, 0.0f, nan,   0.0f, 0.0f, 0.0f};
+  // None of the three is lone with less than one, or with one beside a weight for either other.
+  const std::vector<float> shared = {0.0f, 0.5f, 0.0f, 0.0f, 0.0f, 0.5f, 1.0f, 0.5f, 0.0f, 1.0f, 0.0f, 0.5f,
+                                     0.5f, 1.0f, 0.0f, 0.0f, 1.0f, 0.5f, 0.5f, 0.0f, 1.0f, 0.0f, 0.5f, 1.0f};
+  EXPECT_EQ(cudaLoneCameraMap3(shared.data(), shared.size() / 3), std::vector<unsigned char>(8, kNoLoneCamera));
+  // N cameras: one weight that is not zero, and above it. A negative weight is not zero.
+  const std::vector<float> many = {0.0f, 0.0f, 1.0f, 0.0f, 0.25f, 0.0f, 0.0f, -0.0f, 0.0f, 0.0f, 0.0f,
+                                   2.0f, 0.0f, 0.0f, 0.0f, 0.0f,  0.5f, 0.5f, 0.0f,  0.0f, 0.0f, -1.0f,
+                                   0.0f, 0.0f, nan,  0.0f, 0.0f,  0.0f, 0.5f, -0.5f, 0.0f, 0.0f};
   EXPECT_EQ(
       cudaLoneCameraMapN(many.data(), many.size() / 4, 4),
-      (std::vector<unsigned char>{2, 0, 3, kNoLoneCamera, kNoLoneCamera, kNoLoneCamera, kNoLoneCamera}));
+      (std::vector<unsigned char>{2, 0, 3, kNoLoneCamera, kNoLoneCamera, kNoLoneCamera, kNoLoneCamera, kNoLoneCamera}));
 }
 
 // A lone tap is the lone camera and that camera's map entry for the pixel, where the pixel is on

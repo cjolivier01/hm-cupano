@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstring>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -26,8 +28,9 @@ constexpr int kBatch = 2;
 using Taps = std::unique_ptr<CudaMat<int>>;
 
 // A stitcher whose table can be reached, and with it what a frame can leave in the workspace:
-// the buffer a result is staged in or borrowed from, then the others the remaps fill, and the
-// flag that says a blend wrote one of the buffers the remaps fill.
+// the buffer a result is staged in or borrowed from, then the others the remaps fill, the flag
+// that says a blend wrote one of the buffers the remaps fill, and the flag that says no frame has
+// remapped yet.
 template <typename P, typename C>
 struct Pano2 : cuda::CudaStitchPano<P, C> {
   using cuda::CudaStitchPano<P, C>::CudaStitchPano;
@@ -44,6 +47,9 @@ struct Pano2 : cuda::CudaStitchPano<P, C> {
   }
   bool& blend_wrote_scratch() {
     return this->stitch_context_->blend_wrote_scratch;
+  }
+  bool scratch_needs_clear() {
+    return this->stitch_context_->scratch_needs_clear;
   }
 };
 template <typename P, typename C>
@@ -65,6 +71,9 @@ struct Pano3 : cuda::CudaStitchPano3<P, C> {
   }
   bool& blend_wrote_scratch() {
     return this->stitch_context_->blend_wrote_scratch;
+  }
+  bool scratch_needs_clear() {
+    return this->stitch_context_->scratch_needs_clear;
   }
 };
 template <typename P, typename C>
@@ -90,6 +99,9 @@ struct PanoN : cuda::CudaStitchPanoN<P, C> {
   }
   bool& blend_wrote_scratch() {
     return this->stitch_context_->blend_wrote_scratch;
+  }
+  bool scratch_needs_clear() {
+    return this->stitch_context_->scratch_needs_clear;
   }
 };
 
@@ -207,7 +219,9 @@ ControlMasks3 three_camera_masks(const ControlMasksN& mn) {
 }
 
 // A frame pixel of each input type from a number: colours over the type's range, and where the
-// type has an alpha, one pixel in eleven transparent.
+// type has an alpha, one pixel in eleven transparent. A floating-point pixel has a negative zero
+// for its first colour one time in seven and for its second one time in five: a blend that takes
+// a lone camera's pixel stores a positive zero there, whichever way it reads the camera.
 void set_pixel(unsigned k, uchar4& p) {
   p.x = static_cast<unsigned char>(k * 7);
   p.y = static_cast<unsigned char>(k * 13 + 5);
@@ -215,8 +229,8 @@ void set_pixel(unsigned k, uchar4& p) {
   p.w = k % 11 == 0 ? 0 : 255;
 }
 void set_pixel(unsigned k, float4& p) {
-  p.x = static_cast<float>(k % 1021) * 0.25f;
-  p.y = static_cast<float>((k * 3) % 1019) * 0.25f;
+  p.x = k % 7 == 3 ? -0.0f : static_cast<float>(k % 1021) * 0.25f;
+  p.y = k % 5 == 2 ? -0.0f : static_cast<float>((k * 3) % 1019) * 0.25f;
   p.z = static_cast<float>((k * 7) % 1013) * 0.25f;
   p.w = k % 11 == 0 ? 0.0f : 255.0f;
 }
@@ -245,6 +259,39 @@ std::vector<T> host_frames(const Camera& c, int i, int frame) {
             static_cast<unsigned>(((frame * 8 + i) * kBatch + b) * 4099 + y * 131 + x),
             host[(static_cast<size_t>(b) * c.frame_h + y) * row + x]);
   return host;
+}
+
+// Whether a blend that takes this pixel alone has a negative zero to make positive.
+bool is_negative_zero(float v) {
+  return v == 0.0f && std::signbit(v);
+}
+bool has_negative_zero(const float4& p) {
+  return p.w != 0.0f && (is_negative_zero(p.x) || is_negative_zero(p.y));
+}
+bool has_negative_zero(const half4& p) {
+  return has_negative_zero(float4{__half2float(p.x), __half2float(p.y), __half2float(p.z), __half2float(p.w)});
+}
+
+// How many of a table's taps name such a pixel in the images of frame 0.
+template <typename T>
+size_t taps_on_negative_zeros(const CudaMat<int>& table, const std::vector<Camera>& cameras) {
+  std::vector<int> taps(table.size() / sizeof(int));
+  EXPECT_EQ(cudaSuccess, cudaMemcpy(taps.data(), table.data(), table.size(), cudaMemcpyDeviceToHost));
+  std::vector<std::vector<T>> frames;
+  for (int i = 0; i < static_cast<int>(cameras.size()); ++i)
+    frames.push_back(host_frames<T>(cameras[i], i, 0));
+  size_t count = 0;
+  for (const int tap : taps) {
+    if (tap == kNoLoneTap)
+      continue;
+    const int i = lone_tap_camera(tap), x = lone_tap_x(tap), y = lone_tap_y(tap);
+    if (i >= static_cast<int>(cameras.size()) || x >= cameras[i].frame_w || y >= cameras[i].frame_h)
+      continue;
+    for (int b = 0; b < kBatch; ++b)
+      count += has_negative_zero(
+          frames[i][(static_cast<size_t>(b) * cameras[i].frame_h + y) * row_length(cameras[i], i) + x]);
+  }
+  return count;
 }
 
 // A rig's frames for one process() call.
@@ -339,8 +386,19 @@ void expect_the_same_bytes_without(
   // comparison is of a route with itself.
   ASSERT_TRUE((with_table.*table)() != nullptr);
   ASSERT_TRUE((without.*table)() != nullptr);
+  if constexpr (std::is_same_v<T_input, float4> || std::is_same_v<T_input, half4>) {
+    // These frames hold negative zeros, which a lone camera's pixel loses on either route. The
+    // comparison says so only if lone taps land on some.
+    EXPECT_GT(taps_on_negative_zeros<T_input>(*(with_table.*table)(), cameras), 0u);
+  }
   (without.*table)().reset();
   expect_the_same_bytes<T_input>(with_table, without, cameras, run, own_canvas);
+  // A stitcher that has its table and remaps first all the same writes these bytes too. A frame
+  // that remaps clears the scratch the first time and says so; one that reads the cameras through
+  // their maps has no scratch to clear. So the first stitcher is still waiting to and the second
+  // is not.
+  EXPECT_TRUE(with_table.scratch_needs_clear()) << "the stitcher with a table remapped a frame";
+  EXPECT_FALSE(without.scratch_needs_clear()) << "the stitcher without a table remapped no frame";
 }
 
 const auto run_two = [](auto& pano, const auto& inputs, cudaStream_t stream, auto canvas) {
@@ -349,6 +407,15 @@ const auto run_two = [](auto& pano, const auto& inputs, cudaStream_t stream, aut
 // Both remap routes of the three-camera stitcher.
 auto run_three(bool fused) {
   return [fused](auto& pano, const auto& inputs, cudaStream_t stream, auto canvas) {
+    return pano.process(*inputs[0], *inputs[1], *inputs[2], stream, std::move(canvas), fused);
+  };
+}
+// And one after the other: the route is an argument of process(), so a stitcher can be asked for
+// either from one frame to the next. The two stitchers of a comparison get each frame in turn,
+// and the route changes once both have had it.
+auto run_three_alternating() {
+  return [calls = 0](auto& pano, const auto& inputs, cudaStream_t stream, auto canvas) mutable {
+    const bool fused = (calls++ / 2) % 2 == 1;
     return pano.process(*inputs[0], *inputs[1], *inputs[2], stream, std::move(canvas), fused);
   };
 }
@@ -368,8 +435,18 @@ const std::vector<std::pair<const char*, BlendSettings>>& single_pass_blends() {
   return blends;
 }
 
+// A pair that left kAlphaBlendRemaps would send both stitchers of a comparison down the route
+// that remaps first, so it stops these tests from building instead.
+#if GPU_BACKEND_CUDA || GPU_BACKEND_HIP
+#define EXPECT_THE_BLEND_REMAPS(T_input, C) \
+  static_assert(kAlphaBlendRemaps<T_input, C>, "this pair was expected to read the cameras through their maps")
+#else
+#define EXPECT_THE_BLEND_REMAPS(T_input, C) static_assert(true, "")
+#endif
+
 template <typename P, typename C, typename T_input>
 void check_two_cameras() {
+  EXPECT_THE_BLEND_REMAPS(T_input, C);
   const Rig rig = warped_rig(2);
   const ControlMasks m = two_camera_masks(rig.masks);
   for (const auto& [name, blend] : single_pass_blends())
@@ -385,11 +462,12 @@ void check_two_cameras() {
 // alpha, the fused one leaves it transparent, and the blend has to follow whichever it replaces.
 template <typename P, typename C, typename T_input>
 void check_three_cameras() {
+  EXPECT_THE_BLEND_REMAPS(T_input, C);
   const Rig rig = warped_rig(3);
   const ControlMasks3 m = three_camera_masks(rig.masks);
   for (const auto& [name, blend] : single_pass_blends())
-    for (bool fused : {false, true})
-      for (bool compact : {false, true}) {
+    for (bool compact : {false, true}) {
+      for (bool fused : {false, true}) {
         SCOPED_TRACE(
             ::testing::Message() << name << (fused ? ", fused remap" : ", reference remap")
                                  << (compact ? ", compact" : ", standard"));
@@ -397,11 +475,17 @@ void check_three_cameras() {
             b(kBatch, blend, m, true, 0, /*minimize_blend=*/false, compact);
         expect_the_same_bytes_without<T_input>(&Pano3<P, C>::blend_taps, a, b, rig.cameras, run_three(fused));
       }
+      SCOPED_TRACE(::testing::Message() << name << ", alternating remaps" << (compact ? ", compact" : ", standard"));
+      Pano3<P, C> a(kBatch, blend, m, true, 0, /*minimize_blend=*/false, compact),
+          b(kBatch, blend, m, true, 0, /*minimize_blend=*/false, compact);
+      expect_the_same_bytes_without<T_input>(&Pano3<P, C>::blend_taps, a, b, rig.cameras, run_three_alternating());
+    }
 }
 
 template <typename P, typename C, typename T_input>
-void check_n_cameras() {
-  for (int n : {2, 3, 5, 8}) {
+void check_n_cameras(std::initializer_list<int> counts) {
+  EXPECT_THE_BLEND_REMAPS(T_input, C);
+  for (int n : counts) {
     const Rig rig = warped_rig(n);
     for (const auto& [name, blend] : single_pass_blends())
       for (bool compact : {false, true}) {
@@ -431,13 +515,57 @@ TEST(BlendRemappedTest, ThreeCamerasGetTheRemapFirstBytes) {
   check_three_cameras<half4, half4, Rgb10A2>();
   check_three_cameras<float4, float4, float4>();
 }
+// Every camera count the N-camera stitcher has a blend for with the 8-bit and the packed inputs
+// hstream feeds it, and four of them with the rest.
 TEST(BlendRemappedTest, NCamerasGetTheRemapFirstBytes) {
-  check_n_cameras<uchar4, float4, uchar4>();
-  check_n_cameras<uchar4, half3, uchar4>();
-  check_n_cameras<uchar4, float3, uchar4>();
-  check_n_cameras<half4, half4, half4>();
-  check_n_cameras<half4, half4, Rgb10A2>();
-  check_n_cameras<float4, float4, float4>();
+  check_n_cameras<uchar4, float4, uchar4>({2, 3, 4, 5, 6, 7, 8});
+  check_n_cameras<half4, half4, Rgb10A2>({2, 3, 4, 5, 6, 7, 8});
+  check_n_cameras<uchar4, half3, uchar4>({2, 3, 5, 8});
+  check_n_cameras<uchar4, float3, uchar4>({2, 3, 5, 8});
+  check_n_cameras<half4, half4, half4>({2, 3, 5, 8});
+  check_n_cameras<float4, float4, float4>({2, 3, 5, 8});
+}
+
+// max_output_width scales the maps, the seam and the positions before anything is built from
+// them. The table has to come from the scaled ones, which are what the blend is handed.
+template <class Pano, class Run>
+void expect_the_same_bytes_scaled(Pano& a, Pano& b, const Rig& rig, int full_width, Run run) {
+  ASSERT_TRUE(a.status().ok()) << a.status().message();
+  ASSERT_LT(a.canvas_width(), full_width) << "the panorama was meant to be scaled down";
+  expect_the_same_bytes_without<uchar4>(&Pano::blend_taps, a, b, rig.cameras, run);
+}
+TEST(BlendRemappedTest, AScaledPanoramaGetsTheRemapFirstBytes) {
+  using P = uchar4;
+  using C = float4;
+  for (const auto& [name, blend] : single_pass_blends()) {
+    SCOPED_TRACE(name);
+    {
+      SCOPED_TRACE("two cameras");
+      const Rig rig = warped_rig(2);
+      const ControlMasks m = two_camera_masks(rig.masks);
+      const int full = static_cast<int>(m.canvas_width()), narrower = full * 3 / 4;
+      Pano2<P, C> a(kBatch, blend, m, true, /*minimize_blend=*/false, narrower),
+          b(kBatch, blend, m, true, /*minimize_blend=*/false, narrower);
+      expect_the_same_bytes_scaled(a, b, rig, full, run_two);
+    }
+    for (bool fused : {false, true}) {
+      SCOPED_TRACE(fused ? "three cameras, fused remap" : "three cameras, reference remap");
+      const Rig rig = warped_rig(3);
+      const ControlMasks3 m = three_camera_masks(rig.masks);
+      const int full = static_cast<int>(m.canvas_width()), narrower = full * 3 / 4;
+      Pano3<P, C> a(kBatch, blend, m, true, narrower, /*minimize_blend=*/false),
+          b(kBatch, blend, m, true, narrower, /*minimize_blend=*/false);
+      expect_the_same_bytes_scaled(a, b, rig, full, run_three(fused));
+    }
+    {
+      SCOPED_TRACE("four cameras");
+      const Rig rig = warped_rig(4);
+      const int full = static_cast<int>(rig.masks.canvas_width()), narrower = full * 3 / 4;
+      PanoN<P, C> a(kBatch, blend, rig.masks, /*minimize_blend=*/false, true, narrower),
+          b(kBatch, blend, rig.masks, /*minimize_blend=*/false, true, narrower);
+      expect_the_same_bytes_scaled(a, b, rig, full, run_n);
+    }
+  }
 }
 
 // None of the comparisons above says anything about a stitcher that never reads its table: one
@@ -637,10 +765,13 @@ const auto borrow_n = [](auto& pano, const auto& inputs, cudaStream_t stream) {
 enum class Canvas { kAllocated, kBorrowed, kPadded, kLarger };
 constexpr const char* kCanvasNames[] = {"allocated", "borrowed", "padded", "larger"};
 
-// A frame for each canvas through a stitcher that reads the cameras through their maps and one
-// that remaps first. Before each, the first stitcher's workspace is filled with a byte no frame
-// leaves everywhere, so a buffer that still holds it was not written - and, the canvases being
-// the same, not read either. `run` is as above and `borrow` one of the three above.
+// Frames through a stitcher that reads the cameras through their maps and one that remaps first,
+// each canvas after each canvas, itself included. Before each frame the first stitcher's
+// workspace is filled with a byte no frame leaves everywhere, so a buffer that still holds it was
+// not written - and, the canvases being the same, not read either. So what that stitcher returns
+// cannot depend on the frame before, and the one that remaps first, which meets each frame with
+// its scratch as each kind of frame leaves it, has to return the same. `run` is as above and
+// `borrow` one of the three above.
 template <typename T_input, class Pano, class Run, class Borrow>
 void expect_the_result_goes_where_the_canvas_can_take_it(
     Pano& remapped,
@@ -656,7 +787,9 @@ void expect_the_result_goes_where_the_canvas_can_take_it(
   ASSERT_TRUE(remap_first.blend_taps() != nullptr);
   remap_first.blend_taps().reset();
   int frame = 0;
-  for (const Canvas kind : {Canvas::kAllocated, Canvas::kBorrowed, Canvas::kPadded, Canvas::kLarger}) {
+  constexpr Canvas A = Canvas::kAllocated, B = Canvas::kBorrowed, P = Canvas::kPadded, L = Canvas::kLarger;
+  // All sixteen ordered pairs, in seventeen frames.
+  for (const Canvas kind : {A, A, B, A, P, A, L, B, B, P, B, L, P, P, L, L, A}) {
     SCOPED_TRACE(::testing::Message() << kCanvasNames[static_cast<int>(kind)] << " canvas");
     Frames<T_input> inputs;
     inputs.fill(cameras, frame++);
@@ -824,6 +957,81 @@ TEST(BlendRemappedTest, NoTableFromMapsThatAreNotAsUploaded) {
   EXPECT_NO_THROW(two());
   EXPECT_NO_THROW(three());
   EXPECT_NO_THROW(four());
+}
+
+// A table with no tap in it blends the same bytes, only slower, so nothing above tells a
+// stitcher that built one from a stitcher that built the right one. The tap camera `i` of a rig
+// has for a canvas pixel is its map entry there, where the pixel is on its grid and the entry is
+// a position a tap holds.
+int tap_of(const Rig& rig, int i, int x, int y) {
+  const Camera& c = rig.cameras[i];
+  const int rx = x - c.x, ry = y - c.y;
+  if (rx < 0 || ry < 0 || rx >= c.grid_w || ry >= c.grid_h)
+    return kNoLoneTap;
+  const int sx = rig.masks.img_col[i].at<uint16_t>(ry, rx), sy = rig.masks.img_row[i].at<uint16_t>(ry, rx);
+  return sx < kLoneTapCoordLimit && sy < kLoneTapCoordLimit ? lone_tap(i, sx, sy) : kNoLoneTap;
+}
+
+// Under a one-level blend the mask is the seam, so the table is known whole: at every pixel the
+// tap of the camera the seam gives it to. A crossfade has taps only outside its bands, and gives
+// a pixel its seam camera does not cover to one that does; whichever camera a tap names there,
+// it is that camera's tap for the pixel, and there are some.
+template <class Pano>
+void expect_the_cameras_taps(Pano& pano, const Rig& rig, const BlendSettings& blend) {
+  ASSERT_TRUE(pano.status().ok()) << pano.status().message();
+  ASSERT_TRUE(pano.blend_taps() != nullptr);
+  const cv::Mat& seam = rig.masks.whole_seam_mask_indexed;
+  const CudaMat<int>& table = *pano.blend_taps();
+  ASSERT_EQ(table.width(), seam.cols);
+  ASSERT_EQ(table.height(), seam.rows);
+  ASSERT_EQ(table.size(), seam.total() * sizeof(int));
+  std::vector<int> taps(seam.total());
+  ASSERT_EQ(cudaSuccess, cudaMemcpy(taps.data(), table.data(), table.size(), cudaMemcpyDeviceToHost));
+  size_t tapped = 0, untapped = 0;
+  for (int y = 0; y < seam.rows; ++y)
+    for (int x = 0; x < seam.cols; ++x) {
+      const int tap = taps[static_cast<size_t>(y) * seam.cols + x];
+      tapped += tap != kNoLoneTap;
+      untapped += tap == kNoLoneTap;
+      if (blend.mode == BlendMode::kLaplacian) {
+        ASSERT_EQ(tap, tap_of(rig, seam.at<uchar>(y, x), x, y)) << "x=" << x << " y=" << y;
+      } else if (tap != kNoLoneTap) {
+        ASSERT_LT(lone_tap_camera(tap), static_cast<int>(rig.cameras.size())) << "x=" << x << " y=" << y;
+        ASSERT_EQ(tap, tap_of(rig, lone_tap_camera(tap), x, y)) << "x=" << x << " y=" << y;
+      }
+    }
+  // The rig has pixels of both kinds: under the seam most have a tap, under a crossfade some.
+  EXPECT_GT(tapped, blend.mode == BlendMode::kLaplacian ? seam.total() / 2 : 0u);
+  EXPECT_GT(untapped, 0u);
+}
+
+template <typename P, typename C>
+void check_the_tables_hold_the_cameras_taps() {
+  for (const auto& [name, blend] : single_pass_blends()) {
+    SCOPED_TRACE(name);
+    {
+      SCOPED_TRACE("two cameras");
+      const Rig rig = warped_rig(2);
+      Pano2<P, C> pano(kBatch, blend, two_camera_masks(rig.masks), true, /*minimize_blend=*/false);
+      expect_the_cameras_taps(pano, rig, blend);
+    }
+    {
+      SCOPED_TRACE("three cameras");
+      const Rig rig = warped_rig(3);
+      Pano3<P, C> pano(kBatch, blend, three_camera_masks(rig.masks), true, 0, /*minimize_blend=*/false);
+      expect_the_cameras_taps(pano, rig, blend);
+    }
+    {
+      SCOPED_TRACE("four cameras");
+      const Rig rig = warped_rig(4);
+      PanoN<P, C> pano(kBatch, blend, rig.masks, /*minimize_blend=*/false, true);
+      expect_the_cameras_taps(pano, rig, blend);
+    }
+  }
+}
+TEST(BlendRemappedTest, ATableHoldsTheLoneCamerasMapEntries) {
+  check_the_tables_hold_the_cameras_taps<uchar4, float4>();
+  check_the_tables_hold_the_cameras_taps<half4, half4>();
 }
 
 //------------------------------------------------------------------------------

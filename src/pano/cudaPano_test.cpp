@@ -35,6 +35,18 @@ using hm::pano::SpatialTiff;
 
 namespace {
 
+// Whether a stitcher built a lone-tap table. A single-pass blend that has one reads the cameras
+// through their remap maps, and one that has none remaps them first.
+template <class Stitcher>
+bool has_lone_taps(const Stitcher& stitcher) {
+  struct Probe : Stitcher {
+    static bool of(const Stitcher& s) {
+      return (s.*(&Probe::stitch_context_))->cudaBlendLoneTaps != nullptr;
+    }
+  };
+  return Probe::of(stitcher);
+}
+
 constexpr float kTol = 1e-4f;
 
 // cudaMalloc hands back zeroed pages often enough that a canvas nothing wrote looks exactly like
@@ -676,6 +688,14 @@ TEST(CudaPanoAlphaTest, MinimizeBlendBailsWhenTheHardBaselineHasNoDataOutsideThe
   const std::vector<cv::Mat> imgs = {make_pattern_image_f4(w, h, 0), make_pattern_image_f4(w, h, 1)};
 
   const BlendSettings blend = BlendSettings::Alpha(0.05f);
+  // The blend it falls back on covers the whole canvas, and reads the cameras the way a blend
+  // that was never asked to minimize does.
+  {
+    hm::pano::cuda::CudaStitchPano<float4, float4> probe(1, blend, masks, true, /*minimize_blend=*/true);
+    ASSERT_TRUE(probe.status().ok()) << probe.status().message();
+    ASSERT_FALSE(probe.minimizes_blend()) << "the hole was meant to trip the guard";
+    EXPECT_EQ(has_lone_taps(probe), (hm::kStitcherAlphaBlendRemaps<float4, float4>));
+  }
   const cv::Mat full = run_two(masks, blend, false, imgs);
   const cv::Mat mini = run_two(masks, blend, true, imgs);
   ASSERT_FALSE(full.empty());
@@ -730,6 +750,14 @@ TEST(CudaPanoAlphaTest, MinimizeBlendGuardReadsTheLabelsTheHardBaselineWasBuiltF
   const std::vector<cv::Mat> imgs = {make_pattern_image_f4(w, h, 0), make_pattern_image_f4(w, h, 1)};
 
   const BlendSettings blend = BlendSettings::Alpha(0.05f);
+  // The blend it falls back on covers the whole canvas, and reads the cameras the way a blend
+  // that was never asked to minimize does.
+  {
+    hm::pano::cuda::CudaStitchPano<float4, float4> probe(1, blend, masks, true, /*minimize_blend=*/true);
+    ASSERT_TRUE(probe.status().ok()) << probe.status().message();
+    ASSERT_FALSE(probe.minimizes_blend()) << "the hole was meant to trip the guard";
+    EXPECT_EQ(has_lone_taps(probe), (hm::kStitcherAlphaBlendRemaps<float4, float4>));
+  }
   const cv::Mat full = run_two(masks, blend, false, imgs);
   const cv::Mat mini = run_two(masks, blend, true, imgs);
   ASSERT_FALSE(full.empty());
@@ -981,11 +1009,15 @@ class DumpProbe : public hm::pano::cuda::CudaStitchPano<T_pipeline, float4> {
 };
 
 template <typename Pixel>
-std::unique_ptr<CudaMat<Pixel>> upload_dump_frame(int w, int h, int idx) {
-  cv::Mat host = make_pattern_image_f4(w, h, idx);
-  if (sizeof(Pixel) == 4)
-    host.convertTo(host, CV_8UC4);
-  return std::make_unique<CudaMat<Pixel>>(host);
+std::unique_ptr<CudaMat<Pixel>> upload_dump_frame(int w, int h, int idx, int batch = 1) {
+  std::vector<cv::Mat> images;
+  for (int b = 0; b < batch; ++b) {
+    cv::Mat host = make_pattern_image_f4(w, h, idx + 7 * b);
+    if (sizeof(Pixel) == 4)
+      host.convertTo(host, CV_8UC4);
+    images.push_back(host);
+  }
+  return std::make_unique<CudaMat<Pixel>>(images);
 }
 
 // Every file of a dump by its path under the directory. The images are compared as decoded.
@@ -1045,9 +1077,10 @@ void expect_the_same_bytes(const cv::Mat& a, const cv::Mat& b) {
 }
 
 // The dump that takes the frames against the dump of what a frame left behind in a stitcher that
-// remaps first, which is the pyramid the dump has always written.
+// remaps first, which is the pyramid the dump has always written: every level of every image of
+// the batch.
 template <typename T_pipeline>
-void check_frames_dump_is_the_remap_first_dump(int levels) {
+void check_frames_dump_is_the_remap_first_dump(int levels, int batch = 1) {
   constexpr int kWidth = 128;
   constexpr int kHeight = 64;
   constexpr int kX2 = 64;
@@ -1058,7 +1091,7 @@ void check_frames_dump_is_the_remap_first_dump(int levels) {
 
   const auto make = [&]() {
     auto pano = std::make_unique<DumpProbe<T_pipeline>>(
-        /*batch_size=*/1, /*num_levels=*/levels, masks, /*quiet=*/true, /*minimize_blend=*/false);
+        /*batch_size=*/batch, /*num_levels=*/levels, masks, /*quiet=*/true, /*minimize_blend=*/false);
     EXPECT_TRUE(pano->status().ok()) << pano->status().message();
     return pano;
   };
@@ -1067,14 +1100,17 @@ void check_frames_dump_is_the_remap_first_dump(int levels) {
   const auto untouched = make();
   remap_first->blend_taps().reset();
 
-  const auto left = upload_dump_frame<T_pipeline>(kWidth, kHeight, 0);
-  const auto right = upload_dump_frame<T_pipeline>(kWidth, kHeight, 1);
-  const auto other_left = upload_dump_frame<T_pipeline>(kWidth, kHeight, 2);
-  const auto other_right = upload_dump_frame<T_pipeline>(kWidth, kHeight, 3);
+  const auto left = upload_dump_frame<T_pipeline>(kWidth, kHeight, 0, batch);
+  const auto right = upload_dump_frame<T_pipeline>(kWidth, kHeight, 1, batch);
+  const auto other_left = upload_dump_frame<T_pipeline>(kWidth, kHeight, 2, batch);
+  const auto other_right = upload_dump_frame<T_pipeline>(kWidth, kHeight, 3, batch);
 
   // The canvas takes the blend, so the scratch still holds image 1 when the pyramid is rebuilt.
   auto reference_out = remap_first->process(
-      *left, *right, 0, make_stale_canvas<T_pipeline>(remap_first->canvas_width(), remap_first->canvas_height()));
+      *left,
+      *right,
+      0,
+      make_stale_canvas<T_pipeline>(remap_first->canvas_width(), remap_first->canvas_height(), batch));
   ASSERT_TRUE(reference_out.ok()) << reference_out.status().message();
   CUDA_CHECK(cudaDeviceSynchronize());
   const auto reference_dir = make_temp_dir("cuda_pano_dump_reference");
@@ -1175,6 +1211,11 @@ TEST(CudaPanoDumpTest, FramesDumpIsTheRemapFirstDumpThreeLevels) {
   check_frames_dump_is_the_remap_first_dump<uchar4>(3);
 }
 
+TEST(CudaPanoDumpTest, FramesDumpIsTheRemapFirstDumpBatchOfTwo) {
+  check_frames_dump_is_the_remap_first_dump<float4>(1, /*batch=*/2);
+  check_frames_dump_is_the_remap_first_dump<float4>(3, /*batch=*/2);
+}
+
 // A one-level blend reads the cameras through their remap maps and remaps nothing, so there is
 // no level 0 for the dump that takes no frames, and it has to say what to call instead.
 TEST(CudaPanoDumpTest, DumpWithoutFramesAsksForThemWhenTheBlendKeptNone) {
@@ -1239,9 +1280,20 @@ TEST(CudaPanoDumpTest, CompactWorkspaceRefusesBothDumps) {
     const auto left = upload_dump_frame<float4>(kWidth, kHeight, 0);
     const auto right = upload_dump_frame<float4>(kWidth, kHeight, 1);
     ASSERT_FALSE(process_for_dump_test(pano, *left, *right).empty());
-    EXPECT_FALSE(pano.dump_soft_blend_pyramid("/unused-compact", /*stream=*/0).ok());
-    EXPECT_FALSE(pano.dump_soft_blend_pyramid(*left, *right, "/unused-compact", /*stream=*/0).ok());
+    // Into a directory either could write: the dumps are turned away, not tried and failed.
+    const auto dir = make_temp_dir("cuda_pano_dump_compact");
+    for (const CudaStatus& refused :
+         {pano.dump_soft_blend_pyramid(dir.string(), /*stream=*/0),
+          pano.dump_soft_blend_pyramid(*left, *right, dir.string(), /*stream=*/0)}) {
+      EXPECT_FALSE(refused.ok());
+      EXPECT_NE(refused.message().find("non-reused scratch storage"), std::string::npos) << refused.message();
+    }
+    EXPECT_TRUE(std::filesystem::is_empty(dir));
     EXPECT_TRUE(pano.status().ok());
+    // And the stitcher goes on as it was.
+    ASSERT_FALSE(process_for_dump_test(pano, *left, *right).empty());
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
   }
 }
 
