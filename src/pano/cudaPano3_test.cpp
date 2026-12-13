@@ -42,8 +42,8 @@ using namespace hm;
 
 namespace {
 
-// Whether a stitcher built a lone-tap table. A single-pass blend that has one reads the cameras
-// through their remap maps, and one that has none remaps them first.
+// Whether a stitcher built a lone-tap table. A soft blend that has one reads the cameras through
+// their remap maps, and one that has none remaps them first.
 template <class Stitcher>
 bool has_lone_taps(const Stitcher& stitcher) {
   struct Probe : Stitcher {
@@ -1709,6 +1709,18 @@ const char* route_name(OutputRoute route) {
   return names[static_cast<int>(route)];
 }
 
+// A stitcher whose lone-tap table can be taken away. With the table a soft blend reads the
+// cameras through their remap maps; without it the stitcher remaps them into buffers and blends
+// the buffers.
+template <typename T_pipeline, typename T_compute>
+class TapProbe : public hm::pano::cuda::CudaStitchPano3<T_pipeline, T_compute> {
+ public:
+  using hm::pano::cuda::CudaStitchPano3<T_pipeline, T_compute>::CudaStitchPano3;
+  std::unique_ptr<hm::CudaMat<int>>& blend_taps() {
+    return this->stitch_context_->cudaBlendLoneTaps;
+  }
+};
+
 // Whichever route a frame takes, and whichever the frame before it took, the pixels are the same.
 // A frame that blends in the scratch leaves its panorama there, where the next frame's remap
 // expects nothing outside its footprint; the earlier frame differs between two stitchers, and
@@ -1717,10 +1729,14 @@ const char* route_name(OutputRoute route) {
 // pixel inside the first camera's edge, which sends a pyramid there, and the frame under test
 // has a block of transparent pixels in image 1 beyond that edge, which sends the one-level and
 // alpha blends there for want of the pixel's owner.
+//
+// Each stitcher has a twin with no lone-tap table, which remaps the cameras before it blends
+// them. A blend that reads the cameras through their maps remaps nothing, and has to write that
+// twin's bytes on every route.
 template <typename Pixel>
 void check_output_routes_agree_3(bool compact_workspace, int batch = 1) {
   using hm::pano::BlendSettings;
-  using Stitcher = hm::pano::cuda::CudaStitchPano3<Pixel, Pixel>;
+  using Stitcher = TapProbe<Pixel, Pixel>;
   constexpr int n = 3;
   const int w = 97, h = 35, stride = 24, canvas_width = w + 2 * stride;
   // Camera i covers [i * stride, i * stride + w), and labels 0 and 1 each stop one pixel short of
@@ -1819,19 +1835,26 @@ void check_output_routes_agree_3(bool compact_workspace, int batch = 1) {
       for (const OutputRoute earlier : routes) {
         for (const OutputRoute later : routes) {
           for (const int earlier_frame : {1, 2}) {
-            stitchers.push_back(
-                std::make_unique<Stitcher>(batch, blend, masks, true, 0, /*minimize_blend=*/false, compact_workspace));
-            Stitcher& stitcher = *stitchers.back();
-            ASSERT_TRUE(stitcher.status().ok()) << stitcher.status().message();
-            cv::Mat ignored, result;
-            // The earlier frame goes down this remap route after frame 1 and the other after 2.
-            run(stitcher, earlier, (earlier_frame == 1) == fused, earlier_frame, &ignored);
-            run(stitcher, later, fused, 0, &result);
-            ASSERT_FALSE(::testing::Test::HasFatalFailure());
-            results.push_back(result);
-            labels.push_back(
-                std::string(route_name(later)) + " after frame " + std::to_string(earlier_frame) + " " +
-                route_name(earlier));
+            // With the lone-tap table and without it.
+            for (const bool tapped : {true, false}) {
+              stitchers.push_back(
+                  std::make_unique<Stitcher>(
+                      batch, blend, masks, true, 0, /*minimize_blend=*/false, compact_workspace));
+              Stitcher& stitcher = *stitchers.back();
+              ASSERT_TRUE(stitcher.status().ok()) << stitcher.status().message();
+              ASSERT_TRUE(stitcher.blend_taps() != nullptr);
+              if (!tapped)
+                stitcher.blend_taps().reset();
+              cv::Mat ignored, result;
+              // The earlier frame goes down this remap route after frame 1 and the other after 2.
+              run(stitcher, earlier, (earlier_frame == 1) == fused, earlier_frame, &ignored);
+              run(stitcher, later, fused, 0, &result);
+              ASSERT_FALSE(::testing::Test::HasFatalFailure());
+              results.push_back(result);
+              labels.push_back(
+                  std::string(route_name(later)) + " after frame " + std::to_string(earlier_frame) + " " +
+                  route_name(earlier) + (tapped ? "" : ", remapped first"));
+            }
           }
         }
       }
@@ -2042,13 +2065,13 @@ cv::Mat make_pattern_image_u8(int w, int h, int idx) {
 // The stitcher, with a look at what it notes for the next frame's clear; see
 // StitchingContext3::blend_wrote_scratch.
 template <typename Compute>
-struct ScratchWitness : hm::pano::cuda::CudaStitchPano3<uchar4, Compute> {
-  using hm::pano::cuda::CudaStitchPano3<uchar4, Compute>::CudaStitchPano3;
+struct ScratchWitness : TapProbe<uchar4, Compute> {
+  using TapProbe<uchar4, Compute>::TapProbe;
   bool blend_wrote_scratch() const {
     return this->stitch_context_->blend_wrote_scratch;
   }
-  // A single-pass blend with a lone-tap table reads the cameras through their remap maps. It
-  // remaps nothing, so it clears nothing either.
+  // A blend with a lone-tap table reads the cameras through their remap maps. It remaps nothing,
+  // so it clears nothing either.
   bool reads_through_maps() const {
     return this->stitch_context_->cudaBlendLoneTaps != nullptr;
   }
@@ -2177,29 +2200,37 @@ void check_converted_routes_agree_3(bool compact_workspace, int batch = 1) {
             [&](const Stitcher& stitcher, ConvertedRoute route, bool fused_remap, bool wrote_before) {
               const bool wrote = route == ConvertedRoute::kLarger || (wrote_before && stitcher.reads_through_maps());
               if (stitcher.blend_wrote_scratch() != (wrote || in_place))
-                off_route.insert(std::string(route_name(route)) + (fused_remap ? ", fused" : ", reference"));
+                off_route.insert(
+                    std::string(route_name(route)) + (fused_remap ? ", fused" : ", reference") +
+                    (stitcher.reads_through_maps() ? "" : ", remapped first"));
             };
         // Every stitcher stays alive until the comparison, so none inherits another's scratch.
         std::vector<std::unique_ptr<Stitcher>> stitchers;
         for (const ConvertedRoute earlier : routes) {
           for (const ConvertedRoute later : routes) {
             for (const int earlier_frame : {1, 2}) {
-              stitchers.push_back(
-                  std::make_unique<Stitcher>(
-                      batch, blend, masks, true, 0, /*minimize_blend=*/false, compact_workspace));
-              Stitcher& stitcher = *stitchers.back();
-              ASSERT_TRUE(stitcher.status().ok()) << stitcher.status().message();
-              cv::Mat ignored, result;
-              // The earlier frame goes down this remap route after frame 1 and the other after 2.
-              run(stitcher, earlier, (earlier_frame == 1) == fused, earlier_frame, &ignored);
-              note_route(stitcher, earlier, (earlier_frame == 1) == fused, false);
-              run(stitcher, later, fused, 0, &result);
-              note_route(stitcher, later, fused, earlier == ConvertedRoute::kLarger);
-              ASSERT_FALSE(::testing::Test::HasFatalFailure());
-              results.push_back(result);
-              labels.push_back(
-                  std::string(route_name(later)) + " after frame " + std::to_string(earlier_frame) + " " +
-                  route_name(earlier));
+              // With the lone-tap table and without it.
+              for (const bool tapped : {true, false}) {
+                stitchers.push_back(
+                    std::make_unique<Stitcher>(
+                        batch, blend, masks, true, 0, /*minimize_blend=*/false, compact_workspace));
+                Stitcher& stitcher = *stitchers.back();
+                ASSERT_TRUE(stitcher.status().ok()) << stitcher.status().message();
+                ASSERT_TRUE(stitcher.blend_taps() != nullptr);
+                if (!tapped)
+                  stitcher.blend_taps().reset();
+                cv::Mat ignored, result;
+                // The earlier frame goes down this remap route after frame 1 and the other after 2.
+                run(stitcher, earlier, (earlier_frame == 1) == fused, earlier_frame, &ignored);
+                note_route(stitcher, earlier, (earlier_frame == 1) == fused, false);
+                run(stitcher, later, fused, 0, &result);
+                note_route(stitcher, later, fused, earlier == ConvertedRoute::kLarger);
+                ASSERT_FALSE(::testing::Test::HasFatalFailure());
+                results.push_back(result);
+                labels.push_back(
+                    std::string(route_name(later)) + " after frame " + std::to_string(earlier_frame) + " " +
+                    route_name(earlier) + (tapped ? "" : ", remapped first"));
+              }
             }
           }
         }

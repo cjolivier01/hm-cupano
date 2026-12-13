@@ -19,12 +19,12 @@
 #include "cupano/pano/cudaPano3.h"
 #include "cupano/pano/cudaPanoN.h"
 
-// A lone-tap table stands in for the remap maps on two routes. A blend that is one pass over the
-// canvas - alpha, or a Laplacian of one level - reads each camera through it, and a hard seam,
-// alone or as the baseline under a minimized blend, reads nothing else. These tests take the
-// table away from a second stitcher, which sends the same frames down the route that goes by the
-// maps: remap each camera into a buffer and blend the buffers, or look the seam map and the maps
-// up at every pixel. The two must write the same bytes.
+// A lone-tap table stands in for the remap maps on two routes. A soft blend of the whole canvas -
+// alpha, or a Laplacian of any depth - reads each camera through it, and a hard seam, alone or as
+// the baseline under a minimized blend, reads nothing else. These tests take the table away from
+// a second stitcher, which sends the same frames down the route that goes by the maps: remap each
+// camera into a buffer and blend the buffers, or look the seam map and the maps up at every
+// pixel. The two must write the same bytes.
 namespace {
 using namespace hm;
 using namespace hm::pano;
@@ -588,14 +588,27 @@ const auto run_n = [](auto& pano, const auto& inputs, cudaStream_t stream, auto 
 };
 
 //------------------------------------------------------------------------------
-// The single-pass blend
+// The soft blends
 //------------------------------------------------------------------------------
 
+// The blends that are one pass over the canvas.
 const std::vector<std::pair<const char*, BlendSettings>>& single_pass_blends() {
   static const std::vector<std::pair<const char*, BlendSettings>> blends = {
       {"alpha 0.2", BlendSettings::Alpha(0.2f)},
       {"alpha 1", BlendSettings::Alpha(1.0f)},
       {"one level", BlendSettings(1)}};
+  return blends;
+}
+
+// Those and pyramids: of two levels, where the level the cameras are averaged into is the one
+// that is blended, and of more.
+const std::vector<std::pair<const char*, BlendSettings>>& soft_blends() {
+  static const std::vector<std::pair<const char*, BlendSettings>> blends = [] {
+    auto all = single_pass_blends();
+    all.emplace_back("two levels", BlendSettings(2));
+    all.emplace_back("four levels", BlendSettings(4));
+    return all;
+  }();
   return blends;
 }
 
@@ -613,7 +626,7 @@ void check_two_cameras() {
   EXPECT_THE_BLEND_REMAPS(T_input, C);
   const Rig rig = warped_rig(2);
   const ControlMasks m = two_camera_masks(rig.masks);
-  for (const auto& [name, blend] : single_pass_blends())
+  for (const auto& [name, blend] : soft_blends())
     for (bool compact : {false, true}) {
       SCOPED_TRACE(::testing::Message() << name << (compact ? ", compact" : ", standard"));
       Pano2<P, C> a(kBatch, blend, m, true, /*minimize_blend=*/false, 0, compact),
@@ -629,7 +642,7 @@ void check_three_cameras() {
   EXPECT_THE_BLEND_REMAPS(T_input, C);
   const Rig rig = warped_rig(3);
   const ControlMasks3 m = three_camera_masks(rig.masks);
-  for (const auto& [name, blend] : single_pass_blends())
+  for (const auto& [name, blend] : soft_blends())
     for (bool compact : {false, true}) {
       for (bool fused : {false, true}) {
         SCOPED_TRACE(
@@ -651,7 +664,7 @@ void check_n_cameras(std::initializer_list<int> counts) {
   EXPECT_THE_BLEND_REMAPS(T_input, C);
   for (int n : counts) {
     const Rig rig = warped_rig(n);
-    for (const auto& [name, blend] : single_pass_blends())
+    for (const auto& [name, blend] : soft_blends())
       for (bool compact : {false, true}) {
         SCOPED_TRACE(::testing::Message() << n << " cameras, " << name << (compact ? ", compact" : ", standard"));
         PanoN<P, C> a(kBatch, blend, rig.masks, /*minimize_blend=*/false, true, 0, compact),
@@ -701,7 +714,7 @@ void expect_the_same_bytes_scaled(Pano& a, Pano& b, const Rig& rig, int full_wid
 TEST(BlendRemappedTest, AScaledPanoramaGetsTheRemapFirstBytes) {
   using P = uchar4;
   using C = float4;
-  for (const auto& [name, blend] : single_pass_blends()) {
+  for (const auto& [name, blend] : soft_blends()) {
     SCOPED_TRACE(name);
     {
       SCOPED_TRACE("two cameras");
@@ -763,7 +776,7 @@ void expect_other_bytes_from_another_table(Pano& changed, Pano& without, const s
 
 template <typename P, typename C, typename T_input>
 void check_the_blends_read_their_tables() {
-  for (const auto& [name, blend] : single_pass_blends())
+  for (const auto& [name, blend] : soft_blends())
     for (bool compact : {false, true}) {
       SCOPED_TRACE(::testing::Message() << name << (compact ? ", compact" : ", standard"));
       {
@@ -925,9 +938,12 @@ const auto borrow_n = [](auto& pano, const auto& inputs, cudaStream_t stream) {
 // the size of the panorama, its rows padded or not. A canvas borrowed from the workspace is the
 // staging buffer itself. Any other gets a copy of a result staged in that buffer. Only for those
 // two has the blend written a buffer, and the stitcher has to say so when it is one the remaps
-// fill, and only then.
-enum class Canvas { kAllocated, kBorrowed, kPadded, kLarger };
-constexpr const char* kCanvasNames[] = {"allocated", "borrowed", "padded", "larger"};
+// fill, and only then. A compact pyramid is the exception: it blends its first level in that
+// buffer (`in_place`) wherever the result goes, and says so after every frame. A compact workspace
+// of the pipeline's own type lends that buffer to a caller that passes no canvas, so the one
+// canvas a blend writes directly there is a canvas the caller brings.
+enum class Canvas { kAllocated, kBorrowed, kPadded, kLarger, kBrought };
+constexpr const char* kCanvasNames[] = {"allocated", "borrowed", "padded", "larger", "brought"};
 
 // Frames through a stitcher that reads the cameras through their maps and one that remaps first,
 // each canvas after each canvas, itself included. Before each frame the first stitcher's
@@ -942,6 +958,7 @@ void expect_the_result_goes_where_the_canvas_can_take_it(
     Pano& remap_first,
     const std::vector<Camera>& cameras,
     bool compact,
+    bool in_place,
     Run run,
     Borrow borrow) {
   constexpr bool kSameType = std::is_same_v<typename Pano::Pipeline, typename Pano::Compute>;
@@ -952,8 +969,12 @@ void expect_the_result_goes_where_the_canvas_can_take_it(
   remap_first.blend_taps().reset();
   int frame = 0;
   constexpr Canvas A = Canvas::kAllocated, B = Canvas::kBorrowed, P = Canvas::kPadded, L = Canvas::kLarger;
-  // All sixteen ordered pairs, in seventeen frames.
-  for (const Canvas kind : {A, A, B, A, P, A, L, B, B, P, B, L, P, P, L, L, A}) {
+  // All sixteen ordered pairs, in seventeen frames, and then the canvas the caller brings where
+  // no canvas at all means a borrowed one.
+  std::vector<Canvas> kinds = {A, A, B, A, P, A, L, B, B, P, B, L, P, P, L, L, A};
+  if (kSameType && compact)
+    kinds.push_back(Canvas::kBrought);
+  for (const Canvas kind : kinds) {
     SCOPED_TRACE(::testing::Message() << kCanvasNames[static_cast<int>(kind)] << " canvas");
     Frames<T_input> inputs;
     inputs.fill(cameras, frame++);
@@ -970,6 +991,8 @@ void expect_the_result_goes_where_the_canvas_can_take_it(
           return borrow(pano, inputs.ptrs, nullptr);
         case Canvas::kPadded:
           return run(pano, inputs.ptrs, nullptr, padded_canvas(pano, rows));
+        case Canvas::kBrought:
+          return run(pano, inputs.ptrs, nullptr, dirty_canvas(pano));
         default:
           return run(pano, inputs.ptrs, nullptr, larger_canvas(pano));
       }
@@ -985,30 +1008,33 @@ void expect_the_result_goes_where_the_canvas_can_take_it(
 
     const bool borrowed = kSameType && (kind == Canvas::kBorrowed || (kind == Canvas::kAllocated && compact));
     const bool staged = kind == Canvas::kLarger || (kSameType && kind == Canvas::kPadded);
-    if (kind == Canvas::kAllocated || kind == Canvas::kBorrowed)
+    if (kind != Canvas::kPadded && kind != Canvas::kLarger)
       EXPECT_EQ(!borrowed, a->owns_memory());
     const auto workspace = remapped.workspace();
     for (size_t i = 0; i < workspace.size(); ++i) {
       const std::vector<unsigned char> bytes = bytes_of(*workspace[i]);
       const bool untouched = std::all_of(bytes.begin(), bytes.end(), [](unsigned char v) { return v == 0x5A; });
-      EXPECT_EQ(!(i == 0 && (borrowed || staged)), untouched) << "workspace buffer " << i;
+      EXPECT_EQ(!(i == 0 && (borrowed || staged || in_place)), untouched) << "workspace buffer " << i;
     }
-    EXPECT_EQ((borrowed || staged) && remapped.stages_in_a_remap_buffer(), remapped.blend_wrote_scratch());
+    EXPECT_EQ(
+        in_place || ((borrowed || staged) && remapped.stages_in_a_remap_buffer()), remapped.blend_wrote_scratch());
   }
 }
 
 template <typename P, typename C, typename T_input>
 void check_the_result_goes_where_the_canvas_can_take_it() {
-  for (const auto& [name, blend] : single_pass_blends())
+  for (const auto& [name, blend] : soft_blends())
     for (bool compact : {false, true}) {
       SCOPED_TRACE(::testing::Message() << name << (compact ? ", compact" : ", standard"));
+      const bool in_place = compact && blend.mode == BlendMode::kLaplacian && blend.num_levels > 1;
       {
         SCOPED_TRACE("two cameras");
         const Rig rig = warped_rig(2);
         const ControlMasks m = two_camera_masks(rig.masks);
         Pano2<P, C> a(kBatch, blend, m, true, /*minimize_blend=*/false, 0, compact),
             b(kBatch, blend, m, true, /*minimize_blend=*/false, 0, compact);
-        expect_the_result_goes_where_the_canvas_can_take_it<T_input>(a, b, rig.cameras, compact, run_two, borrow_two);
+        expect_the_result_goes_where_the_canvas_can_take_it<T_input>(
+            a, b, rig.cameras, compact, in_place, run_two, borrow_two);
       }
       for (bool fused : {false, true}) {
         SCOPED_TRACE(fused ? "three cameras, fused remap" : "three cameras, reference remap");
@@ -1017,14 +1043,15 @@ void check_the_result_goes_where_the_canvas_can_take_it() {
         Pano3<P, C> a(kBatch, blend, m, true, 0, /*minimize_blend=*/false, compact),
             b(kBatch, blend, m, true, 0, /*minimize_blend=*/false, compact);
         expect_the_result_goes_where_the_canvas_can_take_it<T_input>(
-            a, b, rig.cameras, compact, run_three(fused), borrow_three(fused));
+            a, b, rig.cameras, compact, in_place, run_three(fused), borrow_three(fused));
       }
       {
         SCOPED_TRACE("four cameras");
         const Rig rig = warped_rig(4);
         PanoN<P, C> a(kBatch, blend, rig.masks, /*minimize_blend=*/false, true, 0, compact),
             b(kBatch, blend, rig.masks, /*minimize_blend=*/false, true, 0, compact);
-        expect_the_result_goes_where_the_canvas_can_take_it<T_input>(a, b, rig.cameras, compact, run_n, borrow_n);
+        expect_the_result_goes_where_the_canvas_can_take_it<T_input>(
+            a, b, rig.cameras, compact, in_place, run_n, borrow_n);
       }
     }
 }
@@ -1450,7 +1477,7 @@ static_assert(
         !kStitcherAlphaBlendRemaps<uchar4, half4>,
     "a stitcher none of whose frames the blend can read through their maps has no use for the table");
 TEST(BlendRemappedTest, NoTableForFramesTheBlendCannotReadThroughTheMaps) {
-  for (const auto& [name, blend] : single_pass_blends()) {
+  for (const auto& [name, blend] : soft_blends()) {
     SCOPED_TRACE(name);
     const Rig two = warped_rig(2), three = warped_rig(3), four = warped_rig(4);
     Pano2<uchar3, float3> a(kBatch, blend, two_camera_masks(two.masks), true, /*minimize_blend=*/false);

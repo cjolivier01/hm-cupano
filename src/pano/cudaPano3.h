@@ -80,10 +80,9 @@ struct StitchingContext3 {
   // hard seam then goes by the map and the maps, as it does into a canvas that is not the table's
   // size (hard_seam_taps_fit()).
   std::unique_ptr<CudaMat<int>> cudaHardSeamTaps;
-  // The soft-seam mask's lone-tap table (kNoLoneTap, cudaTypes.h). Built when the blend is a
-  // single pass over the whole canvas, which is the blend that can read the cameras through
-  // their remap maps, for the pixel types it can read them in (kStitcherAlphaBlendRemaps), and
-  // null otherwise.
+  // The soft-seam mask's lone-tap table (kNoLoneTap, cudaTypes.h). Built when the blend runs over
+  // the whole canvas, which is the blend that can read the cameras through their remap maps, for
+  // the pixel types it can read them in (kStitcherAlphaBlendRemaps), and null otherwise.
   std::unique_ptr<CudaMat<int>> cudaBlendLoneTaps;
 
   // 3-image Laplacian-blend context (for soft-seam case):
