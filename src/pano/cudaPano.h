@@ -162,6 +162,7 @@ class CudaStitchPano {
   // A null canvas requests managed output. With compact_workspace or borrow_workspace_output, equal pixel types,
   // and full-canvas soft blending, this is a non-owning view of internal scratch. It remains valid only
   // until the next process call or stitcher destruction. Consume it on the same stream before reuse.
+  // The dump_soft_blend_pyramid() that takes frames counts as a process call: it remaps them into that scratch.
   // Supplied canvases take precedence; other managed-output cases return owned storage.
   // Rgb10A2 inputs fuse unpacking into remapping and require half4 pipeline/compute types.
   // All inputs must remain alive until work on stream completes; calls sharing a stitcher are serialized.
@@ -194,9 +195,13 @@ class CudaStitchPano {
   /// scratch buffers and blended from there, as a stitcher without a lone-tap table blends every
   /// frame, in a blend context made for the dump and freed before this returns. The stitcher's
   /// own context is not touched: the dump leaves the workspace the size it was, and the next
-  /// frame comes out as it would have. Like a frame, though, it overwrites the scratch buffers,
-  /// and with them an output borrowed from the workspace. A failure does not change status().
-  /// Serialize it against processing, like the rest of the debug hooks.
+  /// frame comes out as it would have.
+  ///
+  /// For what the scratch buffers hold, though, this is a process call. An output borrowed from
+  /// the workspace is one of those buffers and holds the dump's first frame afterwards, not the
+  /// panorama: consume it before dumping. And the dump that takes no frames refuses afterwards,
+  /// until another frame has been remapped. A failure does not change status(). Serialize it
+  /// against processing, like the rest of the debug hooks.
   template <typename T_input = T_pipeline>
   CudaStatus dump_soft_blend_pyramid(
       const CudaMat<T_input>& inputImage1,

@@ -95,14 +95,6 @@ int stitch_and_time(
     std::cout << "First canvas hash: " << std::hex << hm::bench::canvas_hash(canvas.latest()) << std::dec << std::endl;
   }
 
-  if (!options.dump_pyramid_dir.empty()) {
-    auto dump_status = pano.dump_soft_blend_pyramid(inputImage1, inputImage2, options.dump_pyramid_dir, stream);
-    if (!dump_status.ok()) {
-      std::cerr << dump_status.message() << std::endl;
-      return dump_status.code();
-    }
-  }
-
   if (options.show) {
     for (int i = 0; i < pano.batch_size(); ++i) {
       hm::utils::display_scaled_image(
@@ -130,7 +122,7 @@ int stitch_and_time(
     std::cout << "Blend speed: " << (1.0 / sec_per_frame) << "fps"
               << " (" << (ms / frames) << " ms/frame)" << std::endl;
   }
-  // Dumped after the timing loop, not before it: with --perf this writes the steady-state frame
+  // Written after the timing loop, not before it: with --perf this is the steady-state frame
   // rather than the first one. The loop repeats one frame, so this catches inherited scratch that
   // builds up, such as a pyramid that takes in its own last output and drifts. It cannot catch a
   // stale pixel that is handed through as it is: left by the same picture, it is the pixel this
@@ -140,6 +132,17 @@ int stitch_and_time(
   }
   if (options.canvas_hash) {
     std::cout << "Canvas hash: " << std::hex << hm::bench::canvas_hash(canvas.latest()) << std::dec << std::endl;
+  }
+
+  // The pyramid dump comes after the last reader of the canvas. It remaps its frames into the
+  // stitcher's scratch buffers, as a frame does, and a canvas borrowed from the workspace
+  // (--borrow-output) is one of those buffers.
+  if (!options.dump_pyramid_dir.empty()) {
+    auto dump_status = pano.dump_soft_blend_pyramid(inputImage1, inputImage2, options.dump_pyramid_dir, stream);
+    if (!dump_status.ok()) {
+      std::cerr << dump_status.message() << std::endl;
+      return dump_status.code();
+    }
   }
 
   return cudaSuccess;

@@ -1354,6 +1354,59 @@ TEST(CudaPanoDumpTest, DumpWithoutFramesRefusesAfterADumpWithFrames) {
   std::filesystem::remove_all(dir, ec);
 }
 
+// For what the workspace holds, the dump that takes frames is a process call: it remaps them into
+// the scratch buffers, and an output borrowed from the workspace is the first of those. The view
+// is the panorama until the dump and the dump's first frame after it, and the next frame borrows
+// the panorama again.
+TEST(CudaPanoDumpTest, FramesDumpCountsAsAProcessCallForABorrowedOutput) {
+  constexpr int kWidth = 128;
+  constexpr int kHeight = 64;
+  constexpr int kX2 = 64;
+  cv::Mat seam(kHeight, kWidth + kX2, CV_8U, cv::Scalar(0));
+  seam.colRange(0, (kWidth + kX2) / 2).setTo(1);
+  const ControlMasks masks = make_masks(kWidth, kHeight, kX2, seam);
+  const auto left = upload_dump_frame<float4>(kWidth, kHeight, 0);
+  const auto right = upload_dump_frame<float4>(kWidth, kHeight, 1);
+  for (const int levels : {1, 3}) {
+    SCOPED_TRACE(levels);
+    DumpProbe<float4> pano(/*batch_size=*/1, levels, masks, /*quiet=*/true, /*minimize_blend=*/false);
+    DumpProbe<float4> owner(/*batch_size=*/1, levels, masks, /*quiet=*/true, /*minimize_blend=*/false);
+    ASSERT_TRUE(pano.status().ok()) << pano.status().message();
+    ASSERT_TRUE(owner.status().ok()) << owner.status().message();
+    const cv::Mat panorama = process_for_dump_test(owner, *left, *right);
+    ASSERT_FALSE(panorama.empty());
+
+    const auto borrow = [&]() -> std::unique_ptr<CudaMat<float4>> {
+      auto out = pano.process(*left, *right, 0, nullptr, /*borrow_workspace_output=*/true);
+      EXPECT_TRUE(out.ok()) << out.status().message();
+      EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+      if (!out.ok())
+        return nullptr;
+      return out.ConsumeValueOrDie();
+    };
+    auto borrowed = borrow();
+    ASSERT_TRUE(borrowed);
+    ASSERT_FALSE(borrowed->owns_memory());
+    expect_the_same_bytes(borrowed->download(), panorama);
+
+    const auto dir = make_temp_dir("cuda_pano_dump_borrowed");
+    const CudaStatus status = pano.dump_soft_blend_pyramid(*left, *right, dir.string(), /*stream=*/0);
+    ASSERT_TRUE(status.ok()) << status.message();
+    const cv::Mat after = borrowed->download();
+    ASSERT_EQ(after.size(), panorama.size());
+    ASSERT_EQ(after.type(), panorama.type());
+    EXPECT_NE(std::memcmp(after.data, panorama.data, panorama.total() * panorama.elemSize()), 0);
+    expect_the_same_bytes(after, read_dumped_level(dir, "gauss1", 0, CV_32FC4));
+
+    borrowed = borrow();
+    ASSERT_TRUE(borrowed);
+    expect_the_same_bytes(borrowed->download(), panorama);
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  }
+}
+
 namespace {
 
 // Gives a camera's maps two blocks with nothing to sample: one unmapped, one pointing past the
