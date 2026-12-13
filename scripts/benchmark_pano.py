@@ -229,7 +229,9 @@ def link_shared_input(source: Path, destination: Path) -> None:
 
 
 def write_indexed_seam(path: Path, seam: np.ndarray) -> None:
-    image = Image.fromarray(seam, mode="P")
+    # Not Image.fromarray(seam, mode="P"): Pillow 11.3 warns that mode is deprecated there, at
+    # every seam. frombytes() never had the argument and writes the same file.
+    image = Image.frombytes("P", (seam.shape[1], seam.shape[0]), seam.tobytes())
     image.putpalette(
         [channel for index in range(256) for channel in (index, index, index)]
     )

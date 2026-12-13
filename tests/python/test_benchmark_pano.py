@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sys
+import warnings
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -49,9 +50,12 @@ def test_generated_inputs_have_valid_seam_ownership(tmp_path: Path) -> None:
     stride = width - overlap
 
     for config in benchmark.selected_configurations(["2x", "3x", "nx"], [2, 3, 4]):
-        directory = benchmark.prepare_benchmark_directory(
-            tmp_path, width, height, overlap, config
-        )
+        with warnings.catch_warnings():
+            # Pillow 11.3 warns at every seam written with Image.fromarray(seam, mode="P").
+            warnings.filterwarnings("error", message="'mode' parameter is deprecated")
+            directory = benchmark.prepare_benchmark_directory(
+                tmp_path, width, height, overlap, config
+            )
         with Image.open(directory / "seam_file.png") as seam_image:
             assert seam_image.mode == ("L" if config.layout == "2x" else "P")
             seam = np.array(seam_image)
