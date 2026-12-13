@@ -53,6 +53,29 @@ class BenchmarkResult:
     ms_per_frame: float | None
     ok: bool
     note: str = ""
+    pixel_types: str = "u8-f32"
+    blend_mode: str = "auto"
+    # The C++ stitcher was asked to lend its workspace as the canvas and this configuration can.
+    borrow_output: bool = False
+
+
+# Input/canvas/compute pixel types the C++ binaries can be asked for. The last three are what
+# production instantiates (hstream's STITCHER_FP32, STITCHER_FP16 and STITCHER_RGB10_FP16, the
+# last of which its AMD video stages also use), so a number measured only on u8-f32 does not
+# describe the configuration most frames actually go through.
+PIXEL_TYPES = ("u8-f32", "u8-f16", "f16-f16", "rgb10-f16")
+
+# The pairs whose pipeline and compute types are the same, half4 both times. Only such a stitcher
+# has a workspace it can lend as the canvas; the others convert into a canvas the caller owns.
+LENDING_PIXEL_TYPES = ("f16-f16", "rgb10-f16")
+
+# The Triton stitchers take their canvas type from the input tensor and always accumulate in
+# float32, so only this one has a Python counterpart to compare against.
+PYTHON_PIXEL_TYPES = "u8-f32"
+
+# What --blend-mode asks both engines for. "auto" is their reading of a bare level count: 0 is a
+# hard seam and anything else a Laplacian pyramid of that depth.
+BLEND_MODES = ("auto", "hard", "laplacian", "alpha")
 
 
 BINARY_SPECS = {
@@ -116,6 +139,37 @@ def identity_map_y(width: int, height: int) -> np.ndarray:
     return np.tile(np.arange(height, dtype=np.uint16)[:, None], (1, width))
 
 
+UNMAPPED = 65535
+
+# Where --warp puts each camera vertically. A real rig's cameras do not line up.
+WARP_Y_OFFSETS = (0, 36, 12, 44, 20, 8, 28, 4)
+
+
+def warped_maps(width: int, height: int, index: int) -> tuple[np.ndarray, np.ndarray]:
+    """Maps shaped like a real rig's: the frame rolled a little and stretched away from its centre.
+
+    The grid's edges and corners then have no source pixel and are marked unmapped, about a
+    tenth of it, which an identity map never is. Nearest-neighbour, as the stitchers sample.
+    """
+    roll = np.radians(1.5 if index % 2 == 0 else -1.5)
+    stretch = 0.08
+    cx, cy = (width - 1) / 2.0, (height - 1) / 2.0
+    xs, ys = np.meshgrid(
+        np.arange(width, dtype=np.float64) - cx, np.arange(height, dtype=np.float64) - cy
+    )
+    rolled_x = xs * np.cos(roll) - ys * np.sin(roll)
+    rolled_y = xs * np.sin(roll) + ys * np.cos(roll)
+    scale = 1.0 + stretch * (rolled_x**2 + rolled_y**2) / (cx**2 + cy**2)
+    source_x = np.rint(cx + rolled_x * scale)
+    source_y = np.rint(cy + rolled_y * scale)
+    outside = (
+        (source_x < 0) | (source_x > width - 1) | (source_y < 0) | (source_y > height - 1)
+    )
+    map_x = np.where(outside, UNMAPPED, source_x).astype(np.uint16)
+    map_y = np.where(outside, UNMAPPED, source_y).astype(np.uint16)
+    return map_x, map_y
+
+
 def patterned_bgr(width: int, height: int, seed: int) -> np.ndarray:
     xs = np.tile(np.arange(width, dtype=np.uint16), (height, 1))
     ys = np.tile(np.arange(height, dtype=np.uint16)[:, None], (1, width))
@@ -168,7 +222,15 @@ def prepare_benchmark_directory(
     height: int,
     overlap: int,
     config: BenchmarkConfig | None = None,
+    warp: bool = False,
 ) -> Path:
+    """Writes the inputs, maps, positions and seam of one layout and returns its directory.
+
+    By default every map is the identity and the cameras sit in a row: no pixel of a remap grid is
+    unmapped and no camera is offset vertically, which is the cheapest case there is. With `warp`
+    the maps come from warped_maps() and the cameras from WARP_Y_OFFSETS, so the canvas has
+    unmapped borders inside each grid and rows that only some cameras reach.
+    """
     config = config or two_image_config()
     if overlap <= 0 or overlap >= width:
         raise ValueError(f"Invalid overlap={overlap} for width={width}")
@@ -184,31 +246,37 @@ def prepare_benchmark_directory(
     if config.layout not in ("2x", "3x", "nx"):
         raise ValueError(f"Unknown benchmark layout: {config.layout}")
 
-    base_directory = root / f"w{width}_h{height}_ov{overlap}"
+    base_directory = root / f"w{width}_h{height}_ov{overlap}{'_warp' if warp else ''}"
     base_directory.mkdir(parents=True, exist_ok=True)
-    map_x = identity_map_x(width, height)
-    map_y = identity_map_y(width, height)
+    y_offsets = WARP_Y_OFFSETS if warp else (0,) * len(WARP_Y_OFFSETS)
     for index in range(config.num_images):
         image_path = base_directory / shared_image_name(index)
         if not image_path.exists():
             cv2.imwrite(str(image_path), patterned_bgr(width, height, index))
         map_x_path = base_directory / f"mapping_{index:04d}_x.tif"
         map_y_path = base_directory / f"mapping_{index:04d}_y.tif"
-        if not map_x_path.exists():
+        if not map_x_path.exists() or not map_y_path.exists():
+            map_x, map_y = (
+                warped_maps(width, height, index)
+                if warp
+                else (identity_map_x(width, height), identity_map_y(width, height))
+            )
             cv2.imwrite(str(map_x_path), map_x)
-        if not map_y_path.exists():
             cv2.imwrite(str(map_y_path), map_y)
         position_path = base_directory / f"mapping_{index:04d}.tif"
         if not position_path.exists():
-            write_position_tiff(position_path, width, height, index * stride, 0)
+            write_position_tiff(
+                position_path, width, height, index * stride, y_offsets[index]
+            )
 
     canvas_width = width + (config.num_images - 1) * stride
+    canvas_height = height + max(y_offsets[: config.num_images])
     if config.layout == "2x":
         # ControlMasks::load inverts a grayscale seam: the darkest value becomes label 1 (image 1,
         # placed at x=0) and the brightest becomes label 0 (image 2, placed at x=stride). Writing
         # 255 on the left would therefore hand the left edge of the canvas to the camera that does
         # not cover it, leaving two thirds of the panorama black and disabling minimize_blend.
-        seam = np.zeros((height, canvas_width), dtype=np.uint8)
+        seam = np.zeros((canvas_height, canvas_width), dtype=np.uint8)
         seam[:, stride + overlap // 2 :] = 255
         cv2.imwrite(str(base_directory / "seam_file.png"), seam)
         return base_directory
@@ -225,7 +293,7 @@ def prepare_benchmark_directory(
             filename = f"mapping_{index:04d}{suffix}.tif"
             link_shared_input(base_directory / filename, directory / filename)
 
-    seam = np.zeros((height, canvas_width), dtype=np.uint8)
+    seam = np.zeros((canvas_height, canvas_width), dtype=np.uint8)
     for index in range(1, config.num_images):
         seam[:, index * stride + overlap // 2 :] = index
     write_indexed_seam(directory / "seam_file.png", seam)
@@ -270,6 +338,7 @@ def benchmark_python(
     warmup: int,
     enable_cuda_graphs: bool,
     config: BenchmarkConfig | None = None,
+    blend_mode: str = "auto",
 ) -> BenchmarkResult:
     config = config or two_image_config()
     image_path = directory / ("image0.png" if config.generic_python else "left.png")
@@ -293,6 +362,7 @@ def benchmark_python(
                 None,
                 False,
                 "Triton not installed",
+                blend_mode=blend_mode,
             )
         if config.generic_python:
             inputs = load_python_inputs_n(directory, device, config.num_images)
@@ -304,6 +374,7 @@ def benchmark_python(
             stitcher = CudaStitchPanoN(
                 batch_size=1,
                 num_levels=levels,
+                blend_mode=None if blend_mode == "auto" else blend_mode,
                 control_masks=masks,
                 quiet=True,
                 minimize_blend=False,  # match the C++ side; see benchmark_cpp
@@ -318,6 +389,7 @@ def benchmark_python(
             stitcher = CudaStitchPano(
                 batch_size=1,
                 num_levels=levels,
+                blend_mode=None if blend_mode == "auto" else blend_mode,
                 control_masks=masks,
                 quiet=True,
                 minimize_blend=False,  # match the C++ side; see benchmark_cpp
@@ -349,11 +421,29 @@ def benchmark_python(
             else "cuda_graphs=off"
         )
         return BenchmarkResult(
-            width, height, levels, config.label, "python", fps, 1000.0 / fps, True, note
+            width,
+            height,
+            levels,
+            config.label,
+            "python",
+            fps,
+            1000.0 / fps,
+            True,
+            note,
+            blend_mode=blend_mode,
         )
     except Exception as exc:  # pragma: no cover - exercised through command execution
         return BenchmarkResult(
-            width, height, levels, config.label, "python", None, None, False, str(exc)
+            width,
+            height,
+            levels,
+            config.label,
+            "python",
+            None,
+            None,
+            False,
+            str(exc),
+            blend_mode=blend_mode,
         )
     finally:
         stitcher = None
@@ -364,11 +454,26 @@ def benchmark_python(
             torch.cuda.empty_cache()
 
 
+def lends_output(pixel_types: str, blend_mode: str, levels: int) -> bool:
+    """Whether a C++ stitcher asked for a borrowed output has one to lend.
+
+    It lends its workspace where its pipeline and compute types are the same and the blend is a
+    soft one over the whole canvas. A hard seam, a minimized blend and mixed types all return a
+    canvas the caller owns. benchmark_cpp() always turns minimizing off, which leaves the types
+    and the hard seam.
+    """
+    hard_seam = blend_mode == "hard" or (blend_mode == "auto" and levels == 0)
+    return pixel_types in LENDING_PIXEL_TYPES and not hard_seam
+
+
 def benchmark_cpp(
     binary: Path,
     directory: Path,
     levels: int,
     config: BenchmarkConfig | None = None,
+    pixel_types: str = "u8-f32",
+    blend_mode: str = "auto",
+    borrow_output: bool = False,
 ) -> BenchmarkResult:
     config = config or two_image_config()
     image_path = directory / ("left.png" if config.layout == "2x" else "image0.png")
@@ -388,9 +493,21 @@ def benchmark_cpp(
         # blend path being measured: at 2048x1024 with one level, the baseline remap is ~64% of
         # the frame and the blend kernel ~14%. Benchmark the full-canvas blend instead.
         "--minimize=0",
+        f"--pixel-types={pixel_types}",
     ]
     if config.binary_kind == "n":
         command.append(f"--num-images={config.num_images}")
+    if blend_mode != "auto":
+        command.append(f"--blend-mode={blend_mode}")
+    if borrow_output:
+        # No canvas is handed in and the stitcher lends its workspace where it can, which is how
+        # hstream's high-bit stage runs. An owned canvas costs a stitcher whose pipeline and
+        # compute types are the same a copy of the whole canvas every frame.
+        command.append("--borrow-output=1")
+    # The flag goes to every run. A stitcher with nothing to lend returns a canvas that owns its
+    # memory, which the binary hands back to it for every later frame, so such a row measures what
+    # it does without the flag. The row says which it was.
+    lent = borrow_output and lends_output(pixel_types, blend_mode, levels)
     try:
         output = run_capture(command, cwd=REPO_ROOT)
         match = re.search(r"Blend speed:\s*([0-9.]+)fps", output)
@@ -398,11 +515,32 @@ def benchmark_cpp(
             raise RuntimeError(f"Unable to parse C++ benchmark output:\n{output}")
         fps = float(match.group(1))
         return BenchmarkResult(
-            width, height, levels, config.label, "cpp", fps, 1000.0 / fps, True
+            width,
+            height,
+            levels,
+            config.label,
+            "cpp",
+            fps,
+            1000.0 / fps,
+            True,
+            pixel_types=pixel_types,
+            blend_mode=blend_mode,
+            borrow_output=lent,
         )
     except Exception as exc:  # pragma: no cover - exercised through command execution
         return BenchmarkResult(
-            width, height, levels, config.label, "cpp", None, None, False, str(exc)
+            width,
+            height,
+            levels,
+            config.label,
+            "cpp",
+            None,
+            None,
+            False,
+            str(exc),
+            pixel_types=pixel_types,
+            blend_mode=blend_mode,
+            borrow_output=lent,
         )
 
 
@@ -414,10 +552,20 @@ def configuration_sort_key(configuration: str) -> tuple[int, int]:
     return (2, int(configuration[1:]))
 
 
+def pixel_types_sort_key(pixel_types: str) -> int:
+    return PIXEL_TYPES.index(pixel_types) if pixel_types in PIXEL_TYPES else len(PIXEL_TYPES)
+
+
 def summarize_rows(results: Iterable[BenchmarkResult]) -> list[dict[str, object]]:
-    grouped: dict[tuple[int, int, int, str], dict[str, object]] = {}
+    grouped: dict[tuple[int, int, int, str, str], dict[str, object]] = {}
     for result in results:
-        key = (result.width, result.height, result.levels, result.configuration)
+        key = (
+            result.width,
+            result.height,
+            result.levels,
+            result.configuration,
+            result.pixel_types,
+        )
         row = grouped.setdefault(
             key,
             {
@@ -425,8 +573,13 @@ def summarize_rows(results: Iterable[BenchmarkResult]) -> list[dict[str, object]
                 "height": result.height,
                 "levels": result.levels,
                 "configuration": result.configuration,
+                "pixel_types": result.pixel_types,
+                "blend_mode": result.blend_mode,
+                "borrow_output": False,
             },
         )
+        # Only the C++ run can borrow; the Python result of the same row never says so.
+        row["borrow_output"] = row["borrow_output"] or result.borrow_output
         row[f"{result.engine}_fps"] = result.fps
         row[f"{result.engine}_ms"] = result.ms_per_frame
         if not result.ok:
@@ -446,6 +599,7 @@ def summarize_rows(results: Iterable[BenchmarkResult]) -> list[dict[str, object]
             int(item["height"]),
             int(item["levels"]),
             configuration_sort_key(str(item["configuration"])),
+            pixel_types_sort_key(str(item["pixel_types"])),
         ),
     )
 
@@ -462,7 +616,10 @@ def print_table(rows: list[dict[str, object]]) -> None:
     columns = [
         ("size", lambda row: f"{row['width']}x{row['height']}"),
         ("levels", lambda row: row["levels"]),
+        ("mode", lambda row: row["blend_mode"]),
         ("config", lambda row: row["configuration"]),
+        ("types", lambda row: row["pixel_types"]),
+        ("borrow", lambda row: "yes" if row["borrow_output"] else "no"),
         ("cpp_fps", lambda row: row.get("cpp_fps")),
         ("python_fps", lambda row: row.get("python_fps")),
         ("cpp/python", lambda row: row.get("cpp_over_python")),
@@ -504,11 +661,26 @@ def parse_args() -> argparse.Namespace:
         help="Blend levels to benchmark",
     )
     parser.add_argument(
+        "--blend-mode",
+        choices=BLEND_MODES,
+        default="auto",
+        help="Blend operator for both engines. auto reads --levels the old way: 0 is a hard seam, "
+        "anything else a Laplacian pyramid. hard and alpha have no pyramid and run once per "
+        "point, recorded as 0 levels.",
+    )
+    parser.add_argument(
         "--configs",
         nargs="+",
         choices=("2x", "3x", "nx"),
         default=["2x", "3x", "nx"],
         help="Camera configurations to benchmark",
+    )
+    parser.add_argument(
+        "--pixel-types",
+        nargs="+",
+        choices=PIXEL_TYPES,
+        default=list(PIXEL_TYPES),
+        help="Input/canvas/compute pixel type combinations for the C++ benchmark",
     )
     parser.add_argument(
         "--n-images",
@@ -565,6 +737,19 @@ def parse_args() -> argparse.Namespace:
         help="Fractional overlap between adjacent inputs",
     )
     parser.add_argument(
+        "--warp",
+        action="store_true",
+        help="Lay the cameras out like a real rig: warped maps with unmapped borders, and "
+        "cameras at different heights. The default is identity maps in a row.",
+    )
+    parser.add_argument(
+        "--borrow-output",
+        action="store_true",
+        help="Have the C++ stitchers lend their workspace as the canvas where they can, as "
+        "hstream's high-bit stage does, instead of filling one the benchmark owns. The borrow "
+        "column says yes for the rows that can: f16-f16 and rgb10-f16 with a soft blend.",
+    )
+    parser.add_argument(
         "--disable-cuda-graphs",
         action="store_true",
         help="Disable CUDA graph capture in the Python stitcher benchmark",
@@ -572,7 +757,18 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if any(count < 2 or count > 8 for count in args.n_images):
         parser.error("--n-images values must be between 2 and 8")
+    if args.blend_mode == "laplacian" and any(levels < 1 for levels in args.levels):
+        parser.error("--blend-mode laplacian needs --levels of at least 1")
     return args
+
+
+def swept_levels(blend_mode: str, levels: list[int]) -> list[int]:
+    """The level counts that are each worth a run.
+
+    A hard seam and an alpha blend have no pyramid and ignore the count, so sweeping it would
+    print one measurement under several labels.
+    """
+    return list(levels) if blend_mode in ("auto", "laplacian") else [0]
 
 
 def selected_configurations(
@@ -621,25 +817,36 @@ def main() -> int:
         overlap = max(128, min(width - 1, int(round(width * args.overlap_fraction))))
         for config in configurations:
             directory = prepare_benchmark_directory(
-                work_dir, width, height, overlap, config
+                work_dir, width, height, overlap, config, warp=args.warp
             )
-            for levels in args.levels:
-                results.append(
-                    benchmark_cpp(
-                        binaries[config.binary_kind], directory, levels, config
+            for levels in swept_levels(args.blend_mode, args.levels):
+                for pixel_types in args.pixel_types:
+                    results.append(
+                        benchmark_cpp(
+                            binaries[config.binary_kind],
+                            directory,
+                            levels,
+                            config,
+                            pixel_types,
+                            blend_mode=args.blend_mode,
+                            borrow_output=args.borrow_output,
+                        )
                     )
-                )
-                results.append(
-                    benchmark_python(
-                        directory,
-                        levels,
-                        device,
-                        args.iterations,
-                        args.warmup,
-                        enable_cuda_graphs=not args.disable_cuda_graphs,
-                        config=config,
+                # Run once rather than once per pixel type: the Triton path has no equivalent
+                # knob, so the extra runs would be the same measurement relabelled.
+                if PYTHON_PIXEL_TYPES in args.pixel_types:
+                    results.append(
+                        benchmark_python(
+                            directory,
+                            levels,
+                            device,
+                            args.iterations,
+                            args.warmup,
+                            enable_cuda_graphs=not args.disable_cuda_graphs,
+                            config=config,
+                            blend_mode=args.blend_mode,
+                        )
                     )
-                )
 
     rows = summarize_rows(results)
     print_table(rows)

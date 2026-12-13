@@ -329,6 +329,10 @@ __device__ __forceinline__ Pixel<T, CHANNELS> compute_laplacian_pixel(
     keep01 = p01[3] != T(0);
     keep11 = p11[3] != T(0);
   }
+  // dx and dy are each 0 or 0.5, so the four weights are exact and, with every neighbour kept,
+  // sum to exactly 1. Dividing by that returns the numerator unchanged, so the division is skipped
+  // rather than approximated.
+  const bool all_kept = keep00 && keep10 && keep01 && keep11;
 
   Pixel<T, CHANNELS> out;
 #pragma unroll
@@ -364,7 +368,11 @@ __device__ __forceinline__ Pixel<T, CHANNELS> compute_laplacian_pixel(
           sumV += v11 * w11;
         }
 
-        upVal = (sumW > 0) ? (sumV / sumW) : F_T(0);
+        if (all_kept) {
+          upVal = sumV;
+        } else {
+          upVal = (sumW > 0) ? (sumV / sumW) : F_T(0);
+        }
       } else {
         // standard bilinear
         F_T v0 = v00 * (1 - dx) + v10 * dx;
@@ -459,31 +467,78 @@ __global__ void BatchedBlendKernel3(
 
   Pixel<T, CHANNELS> outPix;
 
+  // One image with all the weight - most of a canvas, and all of it outside the seam bands. The
+  // general path below would renormalize the weights to themselves and then evaluate
+  // `1 * value + 0 * 0 + 0 * 0`, carrying that image's alpha: three divides and nine products to
+  // hand back the pixel it loaded. sole_term() is that sum, so this returns the same bits without
+  // doing the work.
+  //
+  // Only for an alpha above zero. Zero means the image is invalid here and the fallback below
+  // has to pick another; a negative one the general path max-pools down to zero.
+  //
+  // Blending in place over that image - the stitcher does, over image 1 - the result is almost
+  // always the pixel already there, and storing the same bits again would only cost the write.
+  {
+    const F_T zero = static_cast<F_T>(0);
+    const F_T one = static_cast<F_T>(1);
+    const T* only = nullptr;
+    if (m1 == one && m2 == zero && m3 == zero) {
+      only = lap1Image;
+    } else if (m1 == zero && m2 == one && m3 == zero) {
+      only = lap2Image;
+    } else if (m1 == zero && m2 == zero && m3 == one) {
+      only = lap3Image;
+    }
+    if (only) {
+      const Pixel<T, CHANNELS> p = load_pixel<T, CHANNELS>(only + idx);
+      bool whole = true;
+      if constexpr (channels == 4) {
+        whole = static_cast<F_T>(p[3]) > zero;
+      }
+      if (whole) {
+        outPix = p;
+#pragma unroll
+        for (int c = 0; c < (channels < 3 ? channels : 3); c++) {
+          outPix[c] = sole_term<T, F_T>(p[c]);
+        }
+        if (only != blendImage || !same_bits(outPix, p)) {
+          store_pixel<T, CHANNELS>(blendImage + idx, outPix);
+        }
+        return;
+      }
+    }
+  }
+
   // `blended` may alias an input, so every pixel this thread needs is read before it writes.
   //
-  // All three are read whatever the mask says. Unlike blend_laplacian_pixel3() below, this kernel
-  // cannot skip the contributors the mask gave zero weight, and the two-camera BatchedBlendKernel
-  // does not either: `0 * value` is -0.0 for a negative value, and the three products are summed
-  // as one expression with no +0.0 seed, so a result that is zero keeps that sign. The same
-  // structure appears in blend_laplacian_pixel() and blend_laplacian_pixel3(); what saves the skip
-  // there is that the blended pixel always goes on to reconstruct_pixel(), whose sum does start at
-  // +0.0 and absorbs the difference for any finite input. This kernel's output does not - it is
-  // the alpha composite and the coarsest pyramid level, both of which are stored as they stand.
+  // Only the contributors the mask gave a non-zero weight are loaded, the way
+  // blend_laplacian_pixel3() below and BatchedBlendKernelN already do it. A zeroed contributor
+  // cannot change `sum` whatever its alpha is, so its alpha matters only to the fallback, which
+  // reads all three itself; and at four channels alpha shares a 32-byte sector with the colour,
+  // so leaving the alpha unread is what leaves the sector unread. A seam mask is one-hot over
+  // most of a canvas, which makes the skipped loads most of this kernel's traffic.
   //
-  // One whole-pixel load each, before the alpha pre-pass rather than after it, so the alpha
-  // checks below read a register instead of loading lapNImage[idx + 3] a second time.
-  const Pixel<T, CHANNELS> q1 = load_pixel<T, CHANNELS>(lap1Image + idx);
-  const Pixel<T, CHANNELS> q2 = load_pixel<T, CHANNELS>(lap2Image + idx);
-  const Pixel<T, CHANNELS> q3 = load_pixel<T, CHANNELS>(lap3Image + idx);
-
-  // If we have 4-channel input, an image whose alpha is zero here is invalid and loses its mask
-  // weight; the survivors are then renormalized.
+  // A skipped contributor enters the sum as a zero pixel rather than by losing its term. The
+  // expression below is the one this kernel has always evaluated, so it is contracted into the
+  // same multiply-adds and every non-zero result keeps its last bit - re-associating it into an
+  // accumulator, as the N-camera kernel is written, would not promise that. What the zero pixel
+  // does change is `0 * value` into `0 * 0`: -0.0 into +0.0 wherever the value was negative or
+  // a negative zero, and NaN into +0.0 wherever it was not finite. So a result that is exactly
+  // zero can change sign, and a result that used to be NaN is now the blend of the weighted
+  // contributors, and only when one behind a zero weight is negative, -0.0 or not finite. The
+  // stitcher passes images and Gaussian levels here: never a negative, and neither of the other
+  // two unless a floating-point frame holds one. The contextless Laplacian entry point passes
+  // signed data and then reconstructs it through a sum that returns the same bits for either
+  // zero.
   if constexpr (channels == 4) {
-    if (q1[3] == static_cast<T>(0))
+    // An image whose alpha is zero here is invalid and loses its mask weight; the survivors are
+    // then renormalized. One scalar alpha per weighted contributor, so one that fails the test
+    // never has its colour loaded at all.
+    if (m1 != static_cast<F_T>(0) && lap1Image[idx + 3] == static_cast<T>(0))
       m1 = static_cast<F_T>(0);
-    if (q2[3] == static_cast<T>(0))
+    if (m2 != static_cast<F_T>(0) && lap2Image[idx + 3] == static_cast<T>(0))
       m2 = static_cast<F_T>(0);
-    if (q3[3] == static_cast<T>(0))
+    if (m3 != static_cast<F_T>(0) && lap3Image[idx + 3] == static_cast<T>(0))
       m3 = static_cast<F_T>(0);
     assert(m1 >= 0 && m1 <= 1);
     assert(m2 >= 0 && m2 <= 1);
@@ -497,28 +552,35 @@ __global__ void BatchedBlendKernel3(
     } else {
       // Mask selected only invalid pixels; fall back to any valid contributor.
       // This matches the 2-image behavior in cudaBlend.cu (transparent pixels lose regardless of mask).
-      // Selected by index, not by pointer: taking the address of q1/q2/q3 would push all three out
-      // of registers and into local memory for every thread, including the ones that never get here.
-      int src = -1;
+      // The three alphas are compared as scalars and only the winner is loaded whole: this is the
+      // rare branch, and holding three pixels for it would cost every thread the registers.
+      const T a1 = lap1Image[idx + 3];
+      const T a2 = lap2Image[idx + 3];
+      const T a3 = lap3Image[idx + 3];
+      const T* srcImage = nullptr;
       T amax = static_cast<T>(0);
-      if (q1[3] > amax) {
-        amax = q1[3];
-        src = 0;
+      if (a1 > amax) {
+        amax = a1;
+        srcImage = lap1Image;
       }
-      if (q2[3] > amax) {
-        amax = q2[3];
-        src = 1;
+      if (a2 > amax) {
+        amax = a2;
+        srcImage = lap2Image;
       }
-      if (q3[3] > amax) {
-        amax = q3[3];
-        src = 2;
+      if (a3 > amax) {
+        amax = a3;
+        srcImage = lap3Image;
       }
       // Copy the whole pixel (RGBA) from the chosen contributor, or zero if all are invalid.
-      outPix = src == 0 ? q1 : src == 1 ? q2 : src == 2 ? q3 : zero_pixel();
+      outPix = srcImage ? load_pixel<T, CHANNELS>(srcImage + idx) : zero_pixel();
       store_pixel<T, CHANNELS>(blendImage + idx, outPix);
       return;
     }
   }
+
+  const Pixel<T, CHANNELS> q1 = (m1 != static_cast<F_T>(0)) ? load_pixel<T, CHANNELS>(lap1Image + idx) : zero_pixel();
+  const Pixel<T, CHANNELS> q2 = (m2 != static_cast<F_T>(0)) ? load_pixel<T, CHANNELS>(lap2Image + idx) : zero_pixel();
+  const Pixel<T, CHANNELS> q3 = (m3 != static_cast<F_T>(0)) ? load_pixel<T, CHANNELS>(lap3Image + idx) : zero_pixel();
 
   // Color channels (0..2) use m1/m2/m3; alpha is handled separately below.
   constexpr int blend_channels = channels < 3 ? channels : 3;
@@ -550,8 +612,9 @@ __global__ void BatchedBlendKernel3(
 // Same result as BatchedComputeLaplacianKernel on each of the three Gaussian pyramids followed by
 // BatchedBlendKernel3, without materializing the three Laplacian pyramids: each image's Laplacian
 // pixel is produced in registers by the shared compute_laplacian_pixel() and consumed immediately.
-// That removes three full-size writes and three full-size reads per pyramid level. The blend body
-// below is the body of BatchedBlendKernel3 verbatim.
+// That removes three full-size writes and three full-size reads per pyramid level. The blend
+// below follows BatchedBlendKernel3 branch for branch, apart from the sign of a zero where one
+// image has all the weight; see blend_laplacian_pixel3() for why that is left as it comes.
 //
 // `blended` is not __restrict__: in compact mode it aliases gaussHigh1. All three Laplacians are
 // computed before anything is written, which is what makes the aliasing safe - the same property
@@ -597,6 +660,43 @@ __device__ __forceinline__ Pixel<T, CHANNELS> blend_laplacian_pixel3(
   F_T m3 = static_cast<F_T>(maskImage[2]);
 
   Pixel<T, CHANNELS> outPix;
+
+  // One image with all the weight: the same shortcut as BatchedBlendKernel3, for the same reason.
+  // The general path below would renormalize the weights to themselves and evaluate
+  // `1 * laplacian + 0 * 0 + 0 * 0`, carrying that image's alpha, and the three divides and nine
+  // products are not spent on most of a canvas. Alpha at or below zero takes the general path,
+  // as there.
+  //
+  // That sum is the Laplacian itself for every value but -0.0, which it returns as +0.0.
+  // BatchedBlendKernel3 spends a sole_term() to match it; this does not, because nothing
+  // downstream can see the difference. A half Laplacian can round to -0.0, so the case is real,
+  // but the pixel goes into reconstruct_pixel(), which adds it to an upsample that is never -0.0
+  // and so returns the same bits for either zero, and no other reader of a blended Laplacian
+  // exists. Normalizing the zero would cost three conversions each way per pixel in the widest
+  // kernel of the blend for nothing, so the Laplacian is returned as it comes.
+  {
+    const F_T zero = static_cast<F_T>(0);
+    const F_T one = static_cast<F_T>(1);
+    const T* onlyHigh = nullptr;
+    const T* onlyLow = nullptr;
+    if (m1 == one && m2 == zero && m3 == zero) {
+      onlyHigh = high1;
+      onlyLow = low1;
+    } else if (m1 == zero && m2 == one && m3 == zero) {
+      onlyHigh = high2;
+      onlyLow = low2;
+    } else if (m1 == zero && m2 == zero && m3 == one) {
+      onlyHigh = high3;
+      onlyLow = low3;
+    }
+    bool whole = onlyHigh != nullptr;
+    if constexpr (channels == 4) {
+      whole = whole && static_cast<F_T>(onlyHigh[idx + 3]) > zero;
+    }
+    if (whole) {
+      return laplacian(onlyHigh, onlyLow);
+    }
+  }
 
   // If we have 4-channel input, an image whose alpha is zero here is invalid and loses its mask
   // weight; the survivors are then renormalized. The Laplacian passes alpha straight through, so
@@ -778,6 +878,11 @@ __device__ __forceinline__ Pixel<T, CHANNELS> reconstruct_pixel(
     weightSum += w01;
   if (keep11)
     weightSum += w11;
+  // As in compute_laplacian_pixel(): with every neighbour kept the weights sum to exactly 1, and
+  // a division by 1 changes nothing. Here that takes the clamp on gxi/gyi not firing, which is
+  // what keeps dx and dy at 0 or 0.5; on a pyramid level, where the low level is half the high
+  // one rounded up, it cannot.
+  const bool all_kept = keep00 && keep10 && keep01 && keep11;
 
   constexpr int color_channels = channels == 4 ? 3 : channels;
   Pixel<T, CHANNELS> out;
@@ -799,7 +904,12 @@ __device__ __forceinline__ Pixel<T, CHANNELS> reconstruct_pixel(
     try_add(p11, keep11, w11);
 
     // Normalize or fall back
-    F_T upVal = (weightSum > F_T(0)) ? (sum / weightSum) : F_T(0);
+    F_T upVal;
+    if (all_kept) {
+      upVal = sum;
+    } else {
+      upVal = (weightSum > F_T(0)) ? (sum / weightSum) : F_T(0);
+    }
 
     // Add Laplacian detail
     F_T computedValue = upVal + static_cast<F_T>(pLap[c]);
@@ -883,12 +993,15 @@ void BatchedReconstructKernel(
 //
 // `reconstruction` is not __restrict__: it may alias gaussHigh1. Everything is read before
 // anything is written, as in the two kernels this replaces.
-// No SM 12.0 __launch_bounds__, unlike BatchedReconstructKernel above, for the same reason the
-// two-camera fused kernel carries none: it needs 56 registers at <float, float, 4> against that
-// kernel's 38, and the twelve-resident-block budget is 42. Compact workspaces still take the
-// bounded kernel, since they keep the two-pass route.
+//
+// CUPANO_ORIN_LAUNCH_BOUNDS: left alone this kernel takes 42 registers at <__half, float, 4> and
+// 54 at <float, float, 4>, which gives an Orin SM ten and nine resident blocks of the twelve it
+// has room for. Held to 40 it spills - a 40-byte frame at float4 - and the full-resolution launch
+// still goes from 925 to 846 us at half4 and from 1245 to 1162 us at float4, on an Orin at
+// 4096x1024. The three-channel instantiations fit already and do not change. SM 12.0, where
+// BatchedReconstructKernel above has a bound of its own, has not been timed with one here.
 template <typename T, typename F_T, int CHANNELS>
-__global__ void FusedBatchedLaplacianBlendReconstructKernel3(
+__global__ CUPANO_ORIN_LAUNCH_BOUNDS void FusedBatchedLaplacianBlendReconstructKernel3(
     const T* gaussHigh1,
     const T* __restrict__ gaussLow1,
     const T* gaussHigh2,

@@ -169,7 +169,9 @@ __global__ void BatchedReconstructKernelN(
  * @param h_output    Host pointer to output array batch×H×W×CHANNELS.
  * @param imageWidth  Width of full-res images.
  * @param imageHeight Height of full-res images.
- * @param maxLevels   Number of pyramid levels.
+ * @param maxLevels   Number of pyramid levels. Fewer are built on a small image: the pyramid stops
+ *                    before a level under 2 pixels on a side, where
+ *                    cudaBatchedLaplacianBlendWithContextN() builds that level and stops after it.
  * @param batchSize   Number of images per batch.
  * @param stream      CUDA stream to use.
  */
@@ -221,7 +223,7 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
  *                    `CHANNELS == 4`, so a caller that may run on it with three channels should
  *                    normalize on the host, as the alpha feather does.
  * @param d_output    Device pointer to batch*H*W*CHANNELS elements. May alias one of the inputs:
- *                    each thread reads channel c of every input before writing channel c.
+ *                    each thread reads every pixel it needs before it writes.
  * @param stream      CUDA stream to use.
  */
 template <typename T, typename F_T = float, int N_IMAGES, int CHANNELS>

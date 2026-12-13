@@ -588,16 +588,9 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPanoN<T_pipeline, T
     // The minimized soft-seam path remaps only intersections into these reusable buffers. Their
     // intersections are fixed by the control maps, so outside them the first clear still holds;
     // see scratch_needs_clear. The blend writes cudaBlendOut, which aliases cudaFull[0] only in a
-    // compact workspace - and that is exactly the case the flag keeps clearing every frame.
-    if (stitch_context_->scratch_needs_clear) {
-      for (int i = 0; i < stitch_context_->n_images; ++i) {
-        auto clear_err =
-            cudaMemsetAsync(stitch_context_->cudaFull[i]->data(), 0, stitch_context_->cudaFull[i]->size(), stream);
-        if (clear_err != cudaSuccess)
-          return CudaStatus(clear_err);
-      }
-      stitch_context_->scratch_needs_clear = compact_workspace_;
-    }
+    // compact workspace - and that is exactly the case the flag keeps clearing every frame. The
+    // remap stores to every pixel of its intersection, so the clear only has to cover the rest.
+    const bool clear_scratch = stitch_context_->scratch_needs_clear;
 
     // First fill the entire canvas using a fused hard-seam remap. This gives a correct baseline outside the
     // soft seam ROI at much lower cost than remapping N full-frame buffers.
@@ -635,6 +628,11 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPanoN<T_pipeline, T
       assert(static_cast<int>(remap_rois_.size()) == stitch_context_->n_images);
       const blend_roi::RemapRoi& ri = remap_rois_[i];
 
+      if (clear_scratch) {
+        cuerr = stitch_context_->cudaFull[i]->clear_outside(blend_roi::remap_footprint(ri), stream);
+        if (cuerr != cudaSuccess)
+          return CudaStatus(cuerr);
+      }
       cuerr = batched_remap_kernel_ex_offset_roi(
           inputs[i]->surface(),
           stitch_context_->cudaFull[i]->surface(),
@@ -655,6 +653,7 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPanoN<T_pipeline, T
       if (cuerr != cudaSuccess)
         return CudaStatus(cuerr);
     }
+    stitch_context_->scratch_needs_clear = compact_workspace_;
 
     {
       CudaStatus s = blend_soft_dispatch(stream);
@@ -685,26 +684,25 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPanoN<T_pipeline, T
 
   // Soft seam: remap each input into its own full canvas buffer, then N-way blend.
   // Remap only touches each input's projected footprint, and that footprint is fixed by the
-  // control maps, so outside it the first clear still holds; see scratch_needs_clear.
-  if (stitch_context_->scratch_needs_clear) {
-    for (int i = 0; i < stitch_context_->n_images; ++i) {
-      auto cuerr =
-          cudaMemsetAsync(stitch_context_->cudaFull[i]->data(), 0, stitch_context_->cudaFull[i]->size(), stream);
-      if (cuerr != cudaSuccess)
-        return CudaStatus(cuerr);
-    }
-    stitch_context_->scratch_needs_clear = compact_workspace_;
-  }
+  // control maps, so outside it the first clear still holds; see scratch_needs_clear. It stores
+  // to every pixel of that footprint, so the clear only has to cover the rest.
   for (int i = 0; i < stitch_context_->n_images; ++i) {
     const auto& mx = *stitch_context_->remap_x[i];
     const auto& my = *stitch_context_->remap_y[i];
     int dx = canvas_manager_->canvas_positions()[i].x;
     int dy = canvas_manager_->canvas_positions()[i].y;
+    if (stitch_context_->scratch_needs_clear) {
+      // The rectangle remap_soft() launches over: the x map's width and the y map's height.
+      auto cuerr = stitch_context_->cudaFull[i]->clear_outside(cv::Rect(dx, dy, mx.width(), my.height()), stream);
+      if (cuerr != cudaSuccess)
+        return CudaStatus(cuerr);
+    }
     CudaStatus s =
         remap_soft(*inputs[i], mx, my, *stitch_context_->cudaFull[i], dx, dy, stitch_context_->batch_size(), stream);
     if (!s.ok())
       return s;
   }
+  stitch_context_->scratch_needs_clear = compact_workspace_;
 
   {
     CudaStatus s = blend_soft_dispatch(stream);

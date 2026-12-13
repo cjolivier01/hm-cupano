@@ -6,6 +6,8 @@
 #include <cmath>
 #include <cstring>
 #include <memory>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "cupano/gpu/gpu_runtime.h"
@@ -948,4 +950,137 @@ TEST(CudaPanoNCompactTest, ScratchIsClearedEveryFrame) {
       expect_bytes_equal(expected, a, canvas_width, h, "standard workspace across frames");
     }
   }
+}
+
+namespace {
+
+// Gives a camera's maps two blocks with nothing to sample: one unmapped, one pointing past the
+// frame. The remap owes both a store all the same.
+void punch_map_holes(cv::Mat& map_x, cv::Mat& map_y) {
+  constexpr uint16_t kUnmapped = 65535;
+  const cv::Rect unmapped(16, 8, 6, 5), out_of_range(36, 20, 5, 6);
+  map_x(unmapped).setTo(kUnmapped);
+  map_y(unmapped).setTo(kUnmapped);
+  map_x(out_of_range).setTo(static_cast<uint16_t>(map_x.cols + 1000));
+  map_y(out_of_range).setTo(static_cast<uint16_t>(map_x.rows + 1000));
+}
+
+void make_transparent(cv::Mat& image, const cv::Rect& where) {
+  for (int y = where.y; y < where.br().y; ++y) {
+    for (int x = where.x; x < where.br().x; ++x)
+      image.at<cv::Vec4f>(y, x)[3] = 0.0f;
+  }
+}
+
+// The same demand put the other way round, and with frames that differ: what a stitcher returns
+// for a frame must not depend on the frames before it. A compact workspace aliases the blend
+// output onto camera 0's canvas, so outside camera 0's footprint that canvas holds the previous
+// panorama until the clear takes it back to transparent, and inside it until the remap stores
+// over it - every pixel of it, whether the maps have a sample for the pixel or not. A standard
+// workspace writes its output elsewhere and clears each canvas once. Two stitchers get a
+// different frame each and then the same one.
+//
+// The fixture is built so that a pixel the clear or the remap missed is one the blend reads.
+// Camera 0 is a block inside camera 1, so its footprint has a strip on all four sides and camera
+// 1 covers each of them: what a missed strip would hold is the last frame's camera 1. Label 0
+// runs past the footprint over those strips, so a Laplacian blend looks for camera 0 there.
+// Camera 0's maps have an unmapped block and an out-of-range one. And the frame under test has
+// transparent pixels in camera 1 across the strips and the blocks: an alpha blend gives camera 0
+// no weight outside its coverage, and only a transparent camera 1 sends it to camera 0's canvas.
+// The other labels stop one pixel short of their owner's right edge, so the pyramid reads across.
+// The canvas is wide enough for a minimized blend to cut its band out of it, and the band holds
+// all of camera 0, so the same goes for the buffer the band is remapped into.
+//
+// Comparing against a stitcher that has seen nothing would prove less. Its scratch comes from the
+// allocator, which hands back the block the last stitcher of that shape freed, so a clear that
+// missed a strip would miss it in both and the two would still agree.
+template <typename Pixel>
+void check_result_depends_on_current_frame_only_n(bool compact_workspace, bool minimize_blend) {
+  using hm::pano::BlendSettings;
+  constexpr int n = 4;
+  // Camera i > 0 covers every row of columns [(i - 1) * stride, (i - 1) * stride + w).
+  const int w = 513, stride = 400;
+  const int canvas_width = (n - 2) * stride + w, canvas_height = 41;
+  // Camera 0's footprint: columns [inset, inset + w0) of rows [rise, rise + h0).
+  const int inset = 150, rise = 3, w0 = 53, h0 = canvas_height - 2 * rise;
+  cv::Mat seam(canvas_height, canvas_width, CV_8U, cv::Scalar(n - 1));
+  for (int i = 1; i + 1 < n; ++i)
+    seam.colRange(i == 1 ? 0 : (i - 2) * stride + w - 1, (i - 1) * stride + w - 1).setTo(i);
+  // Label 0 takes every row of two columns more than camera 0's footprint on either side.
+  seam.colRange(inset - 2, inset + w0 + 2).setTo(0);
+  std::vector<cv::Size> sizes(n, cv::Size(w, canvas_height));
+  sizes[0] = cv::Size(w0, h0);
+  std::vector<cv::Point> positions;
+  positions.emplace_back(inset, rise);
+  for (int i = 1; i < n; ++i)
+    positions.emplace_back(stride * (i - 1), 0);
+  auto masks = make_masks(sizes, positions, seam);
+  punch_map_holes(masks.img_col[0], masks.img_row[0]);
+  ASSERT_TRUE(masks.is_valid());
+  const std::vector<std::pair<const char*, BlendSettings>> blends = {
+      {"one level", BlendSettings(1)}, {"four levels", BlendSettings(4)}, {"alpha", BlendSettings::Alpha(0.2f)}};
+  for (const auto& [name, blend] : blends) {
+    SCOPED_TRACE(name);
+    std::vector<cv::Mat> results;
+    // Both stitchers stay alive until the comparison, so neither inherits the other's scratch.
+    std::vector<std::unique_ptr<hm::pano::cuda::CudaStitchPanoN<Pixel, Pixel>>> stitchers;
+    for (const int earlier_frame : {1, 2}) {
+      stitchers.push_back(
+          std::make_unique<hm::pano::cuda::CudaStitchPanoN<Pixel, Pixel>>(
+              1, blend, masks, minimize_blend, true, 0, compact_workspace));
+      auto& stitcher = *stitchers.back();
+      ASSERT_TRUE(stitcher.status().ok()) << stitcher.status().message();
+      if (minimize_blend && blend.mode == hm::pano::BlendMode::kLaplacian) {
+        ASSERT_TRUE(stitcher.minimizes_blend()) << "fixture too small for the blend ROI to engage";
+      }
+      for (const int frame : {earlier_frame, 0}) {
+        std::vector<std::unique_ptr<hm::CudaMat<Pixel>>> inputs;
+        std::vector<const hm::CudaMat<Pixel>*> ptrs;
+        for (int i = 0; i < n; ++i) {
+          cv::Mat host = i == 0 ? make_pattern_image_f4(w0, h0, n * frame)
+                                : make_pattern_image_f4(w, canvas_height, n * frame + i);
+          if (frame == 0 && i == 1) {
+            // Part of each block and of the rows above and below camera 0, then part of the
+            // columns on either side of it, then a few pixels where camera 0 would be had its
+            // position been lost.
+            make_transparent(host, cv::Rect(inset + 18, 0, 21, canvas_height));
+            make_transparent(host, cv::Rect(inset - 2, 10, 2, 10));
+            make_transparent(host, cv::Rect(inset + w0, 10, 2, 10));
+            make_transparent(host, cv::Rect(20, 12, 3, 5));
+          }
+          if (sizeof(Pixel) == 8)
+            host.convertTo(host, CV_16FC4);
+          inputs.push_back(std::make_unique<hm::CudaMat<Pixel>>(host));
+          ptrs.push_back(inputs.back().get());
+        }
+        auto out = stitcher.process(ptrs, 0, nullptr);
+        ASSERT_TRUE(out.ok()) << out.status().message();
+        CUDA_CHECK(cudaDeviceSynchronize());
+        // Download before the next call: a compact result is a view onto scratch that call reuses.
+        const cv::Mat host = out.ConsumeValueOrDie()->download();
+        if (frame == 0)
+          results.push_back(host.clone());
+      }
+    }
+    ASSERT_EQ(results.size(), 2u);
+    expect_bytes_equal(results[0], results[1], canvas_width, canvas_height, "after different earlier frames");
+  }
+}
+
+} // namespace
+
+TEST(CudaPanoNWorkspaceTest, ResultDependsOnCurrentFrameOnlyFloat4) {
+  check_result_depends_on_current_frame_only_n<float4>(/*compact_workspace=*/false, /*minimize_blend=*/false);
+}
+TEST(CudaPanoNWorkspaceTest, CompactResultDependsOnCurrentFrameOnlyFloat4) {
+  check_result_depends_on_current_frame_only_n<float4>(/*compact_workspace=*/true, /*minimize_blend=*/false);
+}
+TEST(CudaPanoNWorkspaceTest, CompactResultDependsOnCurrentFrameOnlyHalf4) {
+  check_result_depends_on_current_frame_only_n<half4>(/*compact_workspace=*/true, /*minimize_blend=*/false);
+}
+TEST(CudaPanoNWorkspaceTest, MinimizedResultDependsOnCurrentFrameOnly) {
+  check_result_depends_on_current_frame_only_n<float4>(/*compact_workspace=*/false, /*minimize_blend=*/true);
+}
+TEST(CudaPanoNWorkspaceTest, CompactMinimizedResultDependsOnCurrentFrameOnly) {
+  check_result_depends_on_current_frame_only_n<float4>(/*compact_workspace=*/true, /*minimize_blend=*/true);
 }

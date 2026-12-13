@@ -366,6 +366,50 @@ cudaError_t CudaMat<T>::upload(const cv::Mat& cpu_mat, int batch_item, cudaStrea
   }
 }
 
+template <typename T>
+cudaError_t CudaMat<T>::clear_outside(const cv::Rect& keep, cudaStream_t stream) {
+  const cv::Rect kept = keep & cv::Rect(0, 0, width(), height());
+#if GPU_BACKEND_HIP
+  // What this replaced was one fill of the whole buffer, and ROCm's 2D fill has not been timed on
+  // rectangles narrower than the pitch, so that backend keeps the one fill. The caller overwrites
+  // `keep` either way.
+  const bool everything = true;
+#else
+  const bool everything = kept.empty();
+#endif
+  if (everything) {
+    return cudaMemsetAsync(d_data_, 0, size(), stream);
+  }
+  const size_t row_bytes = static_cast<size_t>(pitch());
+  for (int b = 0; b < batch_size(); ++b) {
+    unsigned char* image = reinterpret_cast<unsigned char*>(d_data_) + static_cast<size_t>(b) * row_bytes * height();
+    const auto clear = [&](int x, int y, int w, int h) -> cudaError_t {
+      if (w <= 0 || h <= 0) {
+        return cudaSuccess;
+      }
+      return cudaMemset2DAsync(
+          image + static_cast<size_t>(y) * row_bytes + static_cast<size_t>(x) * sizeof(T),
+          row_bytes,
+          0,
+          static_cast<size_t>(w) * sizeof(T),
+          static_cast<size_t>(h),
+          stream);
+    };
+    // The rows above and below `kept` at full width, then what is left of its own rows.
+    const cudaError_t errors[] = {
+        clear(0, 0, width(), kept.y),
+        clear(0, kept.br().y, width(), height() - kept.br().y),
+        clear(0, kept.y, kept.x, kept.height),
+        clear(kept.br().x, kept.y, width() - kept.br().x, kept.height)};
+    for (const cudaError_t error : errors) {
+      if (error != cudaSuccess) {
+        return error;
+      }
+    }
+  }
+  return cudaSuccess;
+}
+
 /**
  * @brief Returns a pointer to the device memory.
  *

@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
+#include <string>
 #include <vector>
 
 #define CUDA_CHECK(call)                                                                                      \
@@ -692,6 +694,9 @@ float to_float(float v) {
 float to_float(__half v) {
   return __half2float(v);
 }
+float to_float(unsigned char v) {
+  return v;
+}
 
 template <typename T>
 std::vector<T> narrow(const std::vector<float>& values) {
@@ -809,47 +814,312 @@ TEST(CudaBlendBatchTest, SlicesAreIndependentHalf) {
   check_slices_are_independent<__half>();
 }
 
-// The two-camera twin of CudaBlend3AlphaTest.ZeroWeightNegativeContributorKeepsTheSignOfZero.
-// BatchedBlendKernel is in the same position as BatchedBlendKernel3: its result is stored as it
-// stands, never passing through reconstruct_pixel()'s +0.0-seeded sum, so substituting a zero
-// pixel for a contributor the mask gave no weight would be visible in the sign of the result.
-TEST(CudaBlendAlphaTest, ZeroWeightNegativeContributorKeepsTheSignOfZero) {
-  constexpr int kWidth = 1;
-  constexpr int kHeight = 1;
-  constexpr int kChannels = 3;
+namespace {
 
-  // Weight 0 on image 1, so its product is -0.0 rather than the +0.0 a skip would give, and the
-  // surviving contributor is -0.0 too: -0.0 + -0.0 is -0.0, but +0.0 + -0.0 is +0.0.
-  const std::vector<float> image1{-5.0f, -5.0f, -5.0f};
-  const std::vector<float> image2{-0.0f, -0.0f, -0.0f};
-  const std::vector<float> mask{0.0f};
+template <typename T>
+bool same_bits(const T& a, const T& b) {
+  return std::memcmp(&a, &b, sizeof(T)) == 0;
+}
 
-  float *d1 = nullptr, *d2 = nullptr, *dmask = nullptr, *dout = nullptr;
-  const size_t bytes = image1.size() * sizeof(float);
-  CUDA_CHECK(cudaMalloc(&d1, bytes));
-  CUDA_CHECK(cudaMalloc(&d2, bytes));
-  CUDA_CHECK(cudaMalloc(&dmask, mask.size() * sizeof(float)));
-  CUDA_CHECK(cudaMalloc(&dout, bytes));
-  CUDA_CHECK(cudaMemcpy(d1, image1.data(), bytes, cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaMemcpy(d2, image2.data(), bytes, cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaMemcpy(dmask, mask.data(), mask.size() * sizeof(float), cudaMemcpyHostToDevice));
+// One row of pixels through cudaBatchedAlphaBlend, as the bits it stored. `in_place` blends over
+// image 1, which is how the two-camera stitcher calls it.
+template <typename T>
+std::vector<T> alpha_blend_row_2(
+    const std::vector<float>& image1,
+    const std::vector<float>& image2,
+    const std::vector<float>& mask,
+    int channels,
+    bool in_place) {
+  const std::vector<T> h1 = narrow<T>(image1), h2 = narrow<T>(image2), hm = narrow<T>(mask);
+  const int width = static_cast<int>(mask.size());
+  const size_t bytes = h1.size() * sizeof(T);
+  // An output that was never stored must not pass for an answer.
+  const std::vector<T> stale(h1.size(), static_cast<T>(std::is_same<T, unsigned char>::value ? 77.0f : -77.0f));
+  T *d1 = nullptr, *d2 = nullptr, *dm = nullptr, *dout = nullptr;
+  EXPECT_EQ(cudaMalloc(&d1, bytes), cudaSuccess);
+  EXPECT_EQ(cudaMalloc(&d2, bytes), cudaSuccess);
+  EXPECT_EQ(cudaMalloc(&dm, hm.size() * sizeof(T)), cudaSuccess);
+  EXPECT_EQ(cudaMalloc(&dout, bytes), cudaSuccess);
+  EXPECT_EQ(cudaMemcpy(d1, h1.data(), bytes, cudaMemcpyHostToDevice), cudaSuccess);
+  EXPECT_EQ(cudaMemcpy(d2, h2.data(), bytes, cudaMemcpyHostToDevice), cudaSuccess);
+  EXPECT_EQ(cudaMemcpy(dm, hm.data(), hm.size() * sizeof(T), cudaMemcpyHostToDevice), cudaSuccess);
+  EXPECT_EQ(cudaMemcpy(dout, stale.data(), bytes, cudaMemcpyHostToDevice), cudaSuccess);
 
-  CUDA_CHECK((cudaBatchedAlphaBlend<float, float>(
-      d1, d2, dmask, dout, kWidth, kHeight, kChannels, /*batchSize=*/1, /*stream=*/0)));
-  CUDA_CHECK(cudaDeviceSynchronize());
+  T* destination = in_place ? d1 : dout;
+  EXPECT_EQ(
+      (cudaBatchedAlphaBlend<T, float>(d1, d2, dm, destination, width, /*height=*/1, channels, 1, cudaStream_t{})),
+      cudaSuccess);
+  EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
-  std::vector<float> out(image1.size(), 1.0f);
-  CUDA_CHECK(cudaMemcpy(out.data(), dout, bytes, cudaMemcpyDeviceToHost));
-  for (int c = 0; c < kChannels; ++c) {
-    EXPECT_EQ(out[c], 0.0f) << "channel " << c;
-    EXPECT_TRUE(std::signbit(out[c])) << "channel " << c << " lost the negative zero";
+  std::vector<T> out(h1.size());
+  EXPECT_EQ(cudaMemcpy(out.data(), destination, bytes, cudaMemcpyDeviceToHost), cudaSuccess);
+  cudaFree(d1);
+  cudaFree(d2);
+  cudaFree(dm);
+  cudaFree(dout);
+  return out;
+}
+
+// Where the mask gives one camera everything, the output is that camera's term of the weighted
+// sum on its own - its value plus +0.0, so the value itself unless that is -0.0 - carrying its
+// alpha, and the other camera is not consulted. The two-term sum would not hand all of these
+// back: `1 * -0.0 + 0 * -5` is -0.0, `0 * NaN` is NaN, and with alpha the both-valid branch
+// writes camera 2's. The three- and N-camera kernels answer a lone contributor the same way.
+//
+// At four channels the other camera is tried transparent as well as opaque. Beside a transparent
+// camera the weighted pixel used to be copied as it stood, so a -0.0 kept its sign there; it is
+// +0.0 now, as it is beside an opaque one.
+//
+// A byte has no sign to lose and no NaN to pick up. With T = unsigned char the pixels hold plain
+// 8-bit values, and what this adds is that the byte instantiation of the shortcut runs at all:
+// no other test blends bytes through this kernel.
+template <typename T>
+void check_sole_weighted_camera_is_its_own_sum_2() {
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const bool bytes = std::is_same<T, unsigned char>::value;
+  const std::vector<float> weighted_values =
+      bytes ? std::vector<float>{0.0f, 7.0f, 200.0f, 255.0f} : std::vector<float>{-0.0f, 0.0f, 7.5f, -2.0f};
+  const std::vector<float> other_values =
+      bytes ? std::vector<float>{5.0f, 0.0f, 255.0f} : std::vector<float>{5.0f, -5.0f, -0.0f, 0.0f, nan};
+  constexpr float kWeightedAlpha = 128.0f;
+  for (int channels : {1, 3, 4}) {
+    for (float other_alpha : {255.0f, 0.0f}) {
+      if (channels != 4 && other_alpha == 0.0f)
+        continue;
+      for (bool in_place : {false, true}) {
+        std::vector<float> image1, image2, mask, expected;
+        for (float weighted : weighted_values) {
+          for (float other : other_values) {
+            for (float m : {1.0f, 0.0f}) {
+              std::vector<float>& weighted_image = m == 1.0f ? image1 : image2;
+              std::vector<float>& other_image = m == 1.0f ? image2 : image1;
+              for (int c = 0; c < channels; ++c) {
+                const bool alpha = channels == 4 && c == 3;
+                weighted_image.push_back(alpha ? kWeightedAlpha : weighted);
+                other_image.push_back(alpha ? other_alpha : other);
+                expected.push_back(alpha ? kWeightedAlpha : weighted + 0.0f);
+              }
+              mask.push_back(m);
+            }
+          }
+        }
+        const std::vector<T> out = alpha_blend_row_2<T>(image1, image2, mask, channels, in_place);
+        const std::vector<T> want = narrow<T>(expected);
+        ASSERT_EQ(out.size(), want.size());
+        for (size_t i = 0; i < out.size(); ++i) {
+          EXPECT_TRUE(same_bits(out[i], want[i]))
+              << "channels=" << channels << " other_alpha=" << other_alpha << " in_place=" << in_place << " pixel "
+              << i / channels << " channel " << i % channels << ": got " << to_float(out[i]) << ", want "
+              << to_float(want[i]);
+        }
+      }
+    }
+  }
+}
+
+// The shortcut is for a camera that can supply the pixel. One that is transparent there hands it
+// to the other camera, whatever the mask says.
+template <typename T>
+void check_transparent_weighted_camera_hands_over_2() {
+  constexpr int channels = 4;
+  for (bool in_place : {false, true}) {
+    // Pixel 0: the mask picks camera 1, which is transparent. Pixel 1: it picks camera 2, likewise.
+    const std::vector<float> image1 = {9.0f, 8.0f, 7.0f, 0.0f, -1.0f, -0.0f, 3.0f, 255.0f};
+    const std::vector<float> image2 = {-4.0f, -0.0f, 6.0f, 255.0f, 5.0f, 5.0f, 5.0f, 0.0f};
+    const std::vector<float> mask = {1.0f, 0.0f};
+    const std::vector<float> expected = {-4.0f, -0.0f, 6.0f, 255.0f, -1.0f, -0.0f, 3.0f, 255.0f};
+    const std::vector<T> out = alpha_blend_row_2<T>(image1, image2, mask, channels, in_place);
+    const std::vector<T> want = narrow<T>(expected);
+    ASSERT_EQ(out.size(), want.size());
+    for (size_t i = 0; i < out.size(); ++i) {
+      EXPECT_TRUE(same_bits(out[i], want[i]))
+          << "in_place=" << in_place << " pixel " << i / channels << " channel " << i % channels << ": got "
+          << to_float(out[i]) << ", want " << to_float(want[i]);
+    }
+  }
+}
+
+// A camera has no say where the mask gives it no weight at any pyramid level: filling it with NaN
+// there must leave every output bit where it was. That is what lets the kernels skip reading it,
+// and a NaN is the value that shows if one of them multiplies it by zero instead.
+template <typename T>
+void check_unweighted_camera_has_no_say_2() {
+  constexpr int w = 160, h = 24, seam = 67;
+  // No pyramid here reads a camera further than this from where it last has weight: the coarsest
+  // of four levels has 8-pixel cells and the upsample reaches one cell further.
+  constexpr int margin = 32;
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+
+  for (int channels : {3, 4}) {
+    const std::vector<float> clean1 = make_slice(w, h, channels, 3), clean2 = make_slice(w, h, channels, 8);
+    std::vector<float> poisoned1 = clean1, poisoned2 = clean2;
+    for (int y = 0; y < h; ++y) {
+      for (int x = 0; x < w; ++x) {
+        for (int c = 0; c < std::min(channels, 3); ++c) {
+          const size_t i = (static_cast<size_t>(y) * w + x) * channels + c;
+          if (x >= seam + margin)
+            poisoned1[i] = nan;
+          if (x < seam - margin)
+            poisoned2[i] = nan;
+        }
+      }
+    }
+    // Image 1 owns everything left of the seam. The feathered mask stays inside the margin.
+    std::vector<float> hard(static_cast<size_t>(w) * h), feathered(static_cast<size_t>(w) * h);
+    for (int y = 0; y < h; ++y) {
+      for (int x = 0; x < w; ++x) {
+        hard[static_cast<size_t>(y) * w + x] = x < seam ? 1.0f : 0.0f;
+        feathered[static_cast<size_t>(y) * w + x] = std::clamp((seam + 8 - x) / 16.0f, 0.0f, 1.0f);
+      }
+    }
+
+    for (int levels : {1, 4}) {
+      for (bool reuse_inputs : {false, true}) {
+        for (const std::vector<float>* mask : {&hard, &feathered}) {
+          SCOPED_TRACE(
+              "channels=" + std::to_string(channels) + " levels=" + std::to_string(levels) +
+              " reuse_inputs=" + std::to_string(reuse_inputs) + (mask == &hard ? " hard" : " feathered"));
+          const std::vector<float> want =
+              run_blend_2<T>(clean1, clean2, *mask, w, h, channels, levels, 1, reuse_inputs);
+          const std::vector<float> got =
+              run_blend_2<T>(poisoned1, poisoned2, *mask, w, h, channels, levels, 1, reuse_inputs);
+          ASSERT_EQ(got.size(), want.size());
+          for (size_t i = 0; i < want.size(); ++i) {
+            ASSERT_FALSE(std::isnan(want[i])) << "the fixture is not supposed to produce NaN, element " << i;
+            ASSERT_TRUE(same_bits(got[i], want[i]))
+                << "pixel (" << (i / channels) % w << "," << (i / channels) / w << ") channel " << i % channels << ": "
+                << got[i] << " with the unweighted camera poisoned, " << want[i] << " without";
+          }
+        }
+      }
+    }
+  }
+}
+
+// A pyramid with holes in it, against an answer worked out by hand instead of by a second route
+// through the same kernels. Both images are one constant colour. Every Gaussian level is then
+// that colour wherever it has a valid pixel under it, because the downsample averages valid
+// pixels only; every Laplacian is exactly zero, because the upsample renormalizes over the
+// neighbours it keeps; and the blend has to come back as that colour with alpha 255 wherever
+// either image is valid, which takes an image that is transparent where the mask gives it all the
+// weight handing the pixel over at every level. The colours are small integers and every weight
+// is dyadic, so each of those steps is exact.
+//
+// What the upsample has to get right is a neighbour it drops that carried weight. That takes a
+// valid pixel at an odd coordinate whose next 2x2 block lies wholly inside a hole, so the hole's
+// left or top edge has to be even at that level. Most of the holes have odd edges and get there
+// a level or two down. The hole that is in both images at once has both even, so the first step
+// down already drops such a neighbour: in the Laplacian of the image that has the weight, and in
+// the reconstruction, whose upsample finds neither image inside that hole.
+//
+// Where neither image is valid the answer is image 2's own transparent pixel, hole colour and
+// alpha 0. With image 1 transparent the blend takes image 2 whatever the mask says, so every
+// level's detail there is image 2's Laplacian, and around this hole image 2's pyramid and the
+// blended one are valid in the same cells, so the upsample that Laplacian subtracted is the one
+// the reconstruction adds back. These pixels are what pins the cell an upsample starts from, the
+// one that holds the pixel itself: wherever an image covers the pixel that cell is valid, so an
+// upsample that took all four neighbours for kept without looking at that one gets every covered
+// pixel right. At (41,43) it is empty and the other three are valid, in image 2's Laplacian and
+// in the reconstruction alike.
+//
+// The holes stay clear of the seam.
+template <typename T>
+void check_constant_colour_survives_holes_2() {
+  constexpr int w = 176, h = 52, seam = 83, channels = 4;
+  constexpr float kColour[3] = {40.0f, 80.0f, 120.0f};
+  constexpr float kHoleColour = 200.0f;
+  struct Hole {
+    int x0, y0, x1, y1;
+    bool in1, in2;
+  };
+  constexpr Hole kHoles[] = {
+      {9, 7, 27, 25, true, false}, // image 1, where it has all the weight
+      {30, 28, 43, 45, true, true}, // both: nothing covers this. Even left and top edges.
+      {131, 11, 149, 33, false, true}, // image 2, where it has all the weight
+      {151, 35, 169, 49, true, false}, // image 1, where it has none
+  };
+  const auto in_hole = [&](int image, int x, int y) {
+    for (const Hole& hole : kHoles) {
+      if ((image == 0 ? hole.in1 : hole.in2) && x >= hole.x0 && x < hole.x1 && y >= hole.y0 && y < hole.y1)
+        return true;
+    }
+    return false;
+  };
+
+  std::array<std::vector<float>, 2> images;
+  std::vector<float> mask(static_cast<size_t>(w) * h);
+  for (int image = 0; image < 2; ++image) {
+    images[image].resize(mask.size() * channels);
+    for (int y = 0; y < h; ++y) {
+      for (int x = 0; x < w; ++x) {
+        float* pixel = &images[image][(static_cast<size_t>(y) * w + x) * channels];
+        const bool hole = in_hole(image, x, y);
+        // A transparent pixel holds another colour, which must not show where either image is
+        // valid.
+        for (int c = 0; c < 3; ++c)
+          pixel[c] = hole ? kHoleColour : kColour[c];
+        pixel[3] = hole ? 0.0f : 255.0f;
+        mask[static_cast<size_t>(y) * w + x] = x < seam ? 1.0f : 0.0f;
+      }
+    }
   }
 
-  CUDA_CHECK(cudaFree(d1));
-  CUDA_CHECK(cudaFree(d2));
-  CUDA_CHECK(cudaFree(dmask));
-  CUDA_CHECK(cudaFree(dout));
+  for (int levels : {1, 2, 4}) {
+    for (bool reuse_inputs : {false, true}) {
+      SCOPED_TRACE("levels=" + std::to_string(levels) + " reuse_inputs=" + std::to_string(reuse_inputs));
+      const std::vector<float> out =
+          run_blend_2<T>(images[0], images[1], mask, w, h, channels, levels, 1, reuse_inputs);
+      ASSERT_EQ(out.size(), images[0].size());
+      for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+          const bool covered = !(in_hole(0, x, y) && in_hole(1, x, y));
+          for (int c = 0; c < channels; ++c) {
+            // Where neither image is valid, image 2's transparent pixel as it went in.
+            const float want = c == 3 ? (covered ? 255.0f : 0.0f) : (covered ? kColour[c] : kHoleColour);
+            const float got = out[(static_cast<size_t>(y) * w + x) * channels + c];
+            ASSERT_TRUE(same_bits(got, want))
+                << "pixel (" << x << "," << y << ") channel " << c << ": got " << got << ", want " << want;
+          }
+        }
+      }
+    }
+  }
 }
+
+} // namespace
+
+// What these expect is the rule the CUDA kernels follow for a camera the mask gives no weight and
+// for a transparent one. The Vulkan backend's CPU-side blend multiplies every camera by its
+// weight and pools alpha, so they are not its tests.
+#if GPU_BACKEND_CUDA || GPU_BACKEND_HIP
+TEST(CudaBlendAlphaTest, SoleWeightedCameraIsItsOwnWeightedSum) {
+  check_sole_weighted_camera_is_its_own_sum_2<float>();
+}
+TEST(CudaBlendAlphaTest, SoleWeightedCameraIsItsOwnWeightedSumHalf) {
+  check_sole_weighted_camera_is_its_own_sum_2<__half>();
+}
+TEST(CudaBlendAlphaTest, SoleWeightedCameraIsItsOwnWeightedSumBytes) {
+  check_sole_weighted_camera_is_its_own_sum_2<unsigned char>();
+}
+TEST(CudaBlendAlphaTest, TransparentWeightedCameraHandsThePixelOver) {
+  check_transparent_weighted_camera_hands_over_2<float>();
+}
+TEST(CudaBlendAlphaTest, TransparentWeightedCameraHandsThePixelOverHalf) {
+  check_transparent_weighted_camera_hands_over_2<__half>();
+}
+TEST(CudaBlendWeightTest, UnweightedCameraHasNoSay) {
+  check_unweighted_camera_has_no_say_2<float>();
+}
+TEST(CudaBlendWeightTest, UnweightedCameraHasNoSayHalf) {
+  check_unweighted_camera_has_no_say_2<__half>();
+}
+TEST(CudaBlendAlphaTest, ConstantColourSurvivesHolesAtEveryLevel) {
+  check_constant_colour_survives_holes_2<float>();
+}
+TEST(CudaBlendAlphaTest, ConstantColourSurvivesHolesAtEveryLevelHalf) {
+  check_constant_colour_survives_holes_2<__half>();
+}
+#endif
 
 // The pyramid launches dispatch on a channel count in [1, 4]. Anything else used to fall through
 // DISPATCH_CHANNELS, launch nothing at all and still report success, so the caller got an

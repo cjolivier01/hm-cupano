@@ -5,6 +5,30 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
+
+//------------------------------------------------------------------------------
+// Resident blocks on Jetson Orin.
+//
+// The pyramid kernels are launched in 32x4-thread blocks, and an Orin SM (SM 8.7) has room for
+// twelve of those: 1536 threads. Whether it holds twelve is down to registers. They are handed
+// out a warp at a time in units of 256, from 16384 per quarter of an SM, which comes to twelve
+// blocks up to 40 registers a thread, ten up to 48, nine up to 56 and eight up to 64.
+//
+// CUPANO_ORIN_LAUNCH_BOUNDS asks ptxas to stay within the 40. It gets there by spilling to the
+// stack, and on Orin the extra resident blocks are worth more than the spills cost. An RTX 4090
+// SM has the same limits (SM 8.9) but is not short of resident blocks at these image sizes: the
+// bound measured between no change and 2% slower there. So it is compiled for SM 8.7 alone; no
+// other architecture has been measured.
+//
+// The bound changes what ptxas generates even for a kernel that already fits, and not always
+// for the better, so it goes only on a kernel that was timed with it.
+//------------------------------------------------------------------------------
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 870
+#define CUPANO_ORIN_LAUNCH_BOUNDS __launch_bounds__(128, 12)
+#else
+#define CUPANO_ORIN_LAUNCH_BOUNDS
+#endif
 
 namespace hm {
 namespace cupano {
@@ -104,6 +128,43 @@ inline __device__ bool is_zero(const T& v) {
   } else {
     return v == static_cast<T>(0);
   }
+}
+
+// What a weighted sum makes of `value` when it is the only term: `1 * value` added to the +0.0
+// that the zero-weight terms come to. That is `value` itself, except that -0.0 becomes +0.0.
+// The one-hot shortcuts in the blend kernels use this so that skipping the sum cannot change a
+// bit of its result.
+template <typename T, typename F_T>
+__device__ __forceinline__ T sole_term(const T& value) {
+  return static_cast<T>(static_cast<F_T>(value) + static_cast<F_T>(0));
+}
+
+// Whether two pixels are the same bits. Not ==, which calls -0.0 and +0.0 equal and a NaN
+// unequal to itself: this is the test for "storing `a` over `b` would change nothing".
+template <typename T, int CHANNELS>
+__device__ __forceinline__ bool same_bits(const Pixel<T, CHANNELS>& a, const Pixel<T, CHANNELS>& b) {
+  bool same = true;
+#pragma unroll
+  for (int i = 0; i < CHANNELS; ++i) {
+    if constexpr (sizeof(T) == 4) {
+      uint32_t x, y;
+      memcpy(&x, &a.c[i], sizeof(x));
+      memcpy(&y, &b.c[i], sizeof(y));
+      same = same && x == y;
+    } else if constexpr (sizeof(T) == 2) {
+      uint16_t x, y;
+      memcpy(&x, &a.c[i], sizeof(x));
+      memcpy(&y, &b.c[i], sizeof(y));
+      same = same && x == y;
+    } else {
+      static_assert(sizeof(T) == 1, "same_bits() handles 1-, 2- and 4-byte scalars");
+      uint8_t x, y;
+      memcpy(&x, &a.c[i], sizeof(x));
+      memcpy(&y, &b.c[i], sizeof(y));
+      same = same && x == y;
+    }
+  }
+  return same;
 }
 
 #pragma GCC diagnostic pop

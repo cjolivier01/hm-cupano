@@ -322,9 +322,10 @@ cudaError_t cudaBatchedLaplacianBlendWithContext(
  * `d_blend[0]` are then rebuilt from that result rather than from image 1. `CudaStitchPano` does
  * alias the two, so its dump carries the caveat at level 0 and nowhere else.
  *
- * `d_blend[0 .. numLevels - 2]` is rebuilt with the fused Laplacian+blend kernel, which
- * substitutes a zero pixel for a contributor the mask gave no weight where the unfused path
- * multiplied the real value by zero. The two agree except in the sign of a zero.
+ * `d_blend[0 .. numLevels - 2]` is rebuilt with the fused Laplacian+blend kernel. Where one image
+ * has all the weight it returns that image's Laplacian as it stands; BatchedBlendKernel, which the
+ * unfused path ran over the two Laplacians, returns sole_term() of it. The two agree except in the
+ * sign of a zero.
  *
  * Requires an initialized, non-`reuseInputs` context: with reused scratch the Laplacian buffers
  * alias the Gaussian pyramid and cannot hold both. The buffers it allocates belong to the
@@ -347,7 +348,7 @@ cudaError_t cudaMaterializeLaplacianPyramids(
  * produces a crossfade confined to the seam; a binary mask reproduces the hard seam.
  *
  * @param d_mask   Single-channel weight of image 1, [H x W], not batched.
- * @param d_output May alias either input: each thread reads channel c of both before writing it.
+ * @param d_output May alias either input: each thread reads every pixel it needs before it writes.
  */
 template <typename T, typename F_T = float>
 cudaError_t cudaBatchedAlphaBlend(

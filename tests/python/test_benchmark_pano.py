@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import json
+import sys
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
+import tifffile
 from PIL import Image
 
 from scripts import benchmark_pano as benchmark
@@ -68,6 +72,48 @@ def test_generated_inputs_have_valid_seam_ownership(tmp_path: Path) -> None:
                 assert (directory / f"mapping_{index:04d}{suffix}.tif").is_file()
 
 
+def test_warped_inputs_have_offset_cameras_and_unmapped_borders(tmp_path: Path) -> None:
+    width = 256
+    height = 32
+    overlap = 128
+    stride = width - overlap
+
+    for config in benchmark.selected_configurations(["2x", "3x", "nx"], [2, 3, 4]):
+        directory = benchmark.prepare_benchmark_directory(
+            tmp_path, width, height, overlap, config, warp=True
+        )
+        y_offsets = benchmark.WARP_Y_OFFSETS[: config.num_images]
+        assert len(set(y_offsets)) == config.num_images
+        with Image.open(directory / "seam_file.png") as seam_image:
+            seam = np.array(seam_image)
+        # The canvas has to reach the lowest camera, or the C++ loader rejects the seam.
+        assert seam.shape == (
+            height + max(y_offsets),
+            width + (config.num_images - 1) * stride,
+        )
+        for index in range(config.num_images):
+            with tifffile.TiffFile(directory / f"mapping_{index:04d}.tif") as position:
+                tags = position.pages[0].tags
+                assert tags["XPosition"].value == (index * stride, 1)
+                assert tags["YPosition"].value == (y_offsets[index], 1)
+            map_x, map_y = (
+                benchmark.cv2.imread(
+                    str(directory / f"mapping_{index:04d}_{axis}.tif"),
+                    benchmark.cv2.IMREAD_UNCHANGED,
+                )
+                for axis in "xy"
+            )
+            assert map_x.dtype == np.uint16 and map_x.shape == (height, width)
+            assert map_y.dtype == np.uint16 and map_y.shape == (height, width)
+            # A pixel with no source says so in both maps, and a warped grid has some: without
+            # them this layout is the identity one moved up and down.
+            unmapped = map_x == benchmark.UNMAPPED
+            assert np.array_equal(unmapped, map_y == benchmark.UNMAPPED)
+            assert 0 < np.count_nonzero(unmapped) < unmapped.size
+            assert map_x[~unmapped].max() < width
+            assert map_y[~unmapped].max() < height
+
+
 def test_n_camera_cpp_benchmark_passes_image_count(monkeypatch, tmp_path: Path) -> None:
     assert benchmark.cv2.imwrite(
         str(tmp_path / "image0.png"), np.zeros((8, 16, 3), dtype=np.uint8)
@@ -80,11 +126,14 @@ def test_n_camera_cpp_benchmark_passes_image_count(monkeypatch, tmp_path: Path) 
 
     monkeypatch.setattr(benchmark, "run_capture", capture)
     config = benchmark.BenchmarkConfig("n4", 4, "nx", "n", True)
-    result = benchmark.benchmark_cpp(Path("/bin/true"), tmp_path, 6, config)
+    result = benchmark.benchmark_cpp(
+        Path("/bin/true"), tmp_path, 6, config, "f16-f16"
+    )
 
     assert result.ok
     assert result.configuration == "n4"
     assert result.fps == 25.0
+    assert result.pixel_types == "f16-f16"
     assert commands == [
         [
             "/bin/true",
@@ -95,9 +144,223 @@ def test_n_camera_cpp_benchmark_passes_image_count(monkeypatch, tmp_path: Path) 
             # The benchmark measures the full-canvas blend, not the seam-ROI blend the
             # binaries default to.
             "--minimize=0",
+            "--pixel-types=f16-f16",
             "--num-images=4",
         ]
     ]
+
+
+def test_cpp_benchmark_passes_blend_mode_and_borrowed_output(
+    monkeypatch, tmp_path: Path
+) -> None:
+    assert benchmark.cv2.imwrite(
+        str(tmp_path / "left.png"), np.zeros((8, 16, 3), dtype=np.uint8)
+    )
+    commands = []
+
+    def capture(command, cwd):
+        commands.append(command)
+        return "Blend speed: 25fps (40 ms/frame)\n"
+
+    monkeypatch.setattr(benchmark, "run_capture", capture)
+    result = benchmark.benchmark_cpp(
+        Path("/bin/true"),
+        tmp_path,
+        0,
+        pixel_types="rgb10-f16",
+        blend_mode="alpha",
+        borrow_output=True,
+    )
+
+    assert result.ok
+    assert (result.blend_mode, result.borrow_output) == ("alpha", True)
+    assert commands[0][-2:] == ["--blend-mode=alpha", "--borrow-output=1"]
+
+    # A run that fails is still a row, and it is labelled the same way.
+    def fail(command, cwd):
+        raise RuntimeError("no such option")
+
+    monkeypatch.setattr(benchmark, "run_capture", fail)
+    result = benchmark.benchmark_cpp(
+        Path("/bin/true"),
+        tmp_path,
+        0,
+        pixel_types="rgb10-f16",
+        blend_mode="alpha",
+        borrow_output=True,
+    )
+    assert not result.ok
+    assert (result.blend_mode, result.borrow_output) == ("alpha", True)
+
+
+@pytest.mark.parametrize(
+    ("pixel_types", "blend_mode", "levels", "lent"),
+    [
+        ("f16-f16", "auto", 1, True),
+        ("rgb10-f16", "auto", 6, True),
+        ("f16-f16", "laplacian", 3, True),
+        ("rgb10-f16", "alpha", 0, True),
+        # A hard seam returns a canvas of its own, under either name.
+        ("f16-f16", "auto", 0, False),
+        ("rgb10-f16", "hard", 0, False),
+        # So does a stitcher whose pipeline and compute types differ.
+        ("u8-f32", "auto", 6, False),
+        ("u8-f16", "alpha", 0, False),
+    ],
+)
+def test_cpp_benchmark_reports_a_borrow_only_where_the_stitcher_lends(
+    monkeypatch, tmp_path: Path, pixel_types: str, blend_mode: str, levels: int, lent: bool
+) -> None:
+    assert benchmark.cv2.imwrite(
+        str(tmp_path / "left.png"), np.zeros((8, 16, 3), dtype=np.uint8)
+    )
+    commands = []
+
+    def capture(command, cwd):
+        commands.append(command)
+        return "Blend speed: 25fps (40 ms/frame)\n"
+
+    monkeypatch.setattr(benchmark, "run_capture", capture)
+    asked = benchmark.benchmark_cpp(
+        Path("/bin/true"),
+        tmp_path,
+        levels,
+        pixel_types=pixel_types,
+        blend_mode=blend_mode,
+        borrow_output=True,
+    )
+    not_asked = benchmark.benchmark_cpp(
+        Path("/bin/true"), tmp_path, levels, pixel_types=pixel_types, blend_mode=blend_mode
+    )
+
+    # The request reaches the binary whatever the configuration; the row says yes only where
+    # the stitcher has a workspace to lend.
+    assert commands[0][-1] == "--borrow-output=1"
+    assert asked.borrow_output is lent
+    assert "--borrow-output=1" not in commands[1]
+    assert not_asked.borrow_output is False
+
+
+def test_modes_without_a_pyramid_run_once() -> None:
+    assert benchmark.swept_levels("auto", [0, 1, 6]) == [0, 1, 6]
+    assert benchmark.swept_levels("laplacian", [1, 6]) == [1, 6]
+    assert benchmark.swept_levels("hard", [0, 1, 6]) == [0]
+    assert benchmark.swept_levels("alpha", [0, 1, 6]) == [0]
+
+
+def test_parse_args_takes_blend_mode_and_borrowed_output(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["benchmark_pano.py"])
+    args = benchmark.parse_args()
+    assert (args.blend_mode, args.borrow_output) == ("auto", False)
+
+    monkeypatch.setattr(
+        sys, "argv", ["benchmark_pano.py", "--blend-mode", "alpha", "--borrow-output"]
+    )
+    args = benchmark.parse_args()
+    assert (args.blend_mode, args.borrow_output) == ("alpha", True)
+
+    # The default level counts start at 0, which the binaries would run as one level and the
+    # Python stitchers refuse.
+    monkeypatch.setattr(sys, "argv", ["benchmark_pano.py", "--blend-mode", "laplacian"])
+    with pytest.raises(SystemExit):
+        benchmark.parse_args()
+
+
+def test_main_hands_blend_mode_and_borrowed_output_to_the_engines(
+    monkeypatch, tmp_path: Path, capsys
+) -> None:
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "benchmark_pano.py",
+            "--sizes=256x32",
+            "--configs=2x",
+            "--pixel-types",
+            "u8-f32",
+            "rgb10-f16",
+            "--blend-mode=alpha",
+            "--borrow-output",
+            "--device=cpu",
+            f"--work-dir={tmp_path}",
+            f"--output-json={tmp_path / 'out.json'}",
+        ],
+    )
+    monkeypatch.setattr(
+        benchmark, "ensure_binary", lambda binary, target, build_if_needed: binary
+    )
+    cpp_calls = []
+    python_calls = []
+
+    # The real function over a binary that is not run, so the rows are labelled by its rule.
+    benchmark_cpp = benchmark.benchmark_cpp
+    monkeypatch.setattr(
+        benchmark, "run_capture", lambda command, cwd: "Blend speed: 100fps (10 ms/frame)\n"
+    )
+
+    def cpp(binary, directory, levels, config, pixel_types, **options):
+        cpp_calls.append((levels, pixel_types, options))
+        return benchmark_cpp(binary, directory, levels, config, pixel_types, **options)
+
+    def python(directory, levels, device, iterations, warmup, **options):
+        python_calls.append((levels, options["blend_mode"]))
+        return benchmark.BenchmarkResult(
+            256, 32, levels, "2x", "python", 50.0, 20.0, True, blend_mode=options["blend_mode"]
+        )
+
+    monkeypatch.setattr(benchmark, "benchmark_cpp", cpp)
+    monkeypatch.setattr(benchmark, "benchmark_python", python)
+    assert benchmark.main() == 0
+
+    # Alpha has no pyramid, so the three default level counts are one run for each pixel type.
+    asked = {"blend_mode": "alpha", "borrow_output": True}
+    assert cpp_calls == [(0, "u8-f32", asked), (0, "rgb10-f16", asked)]
+    assert python_calls == [(0, "alpha")]
+    written = json.loads((tmp_path / "out.json").read_text())
+    assert [row["blend_mode"] for row in written["summary"]] == ["alpha", "alpha"]
+    # Both runs were asked to borrow. Only the stitcher whose pipeline and compute types are the
+    # same can lend, and the table and both lists of the JSON say so alike.
+    assert [row["borrow_output"] for row in written["summary"]] == [False, True]
+    assert [result["borrow_output"] for result in written["results"]] == [False, True, False]
+    table = [line.split() for line in capsys.readouterr().out.splitlines()]
+    borrow = next(line for line in table if line[:1] == ["size"]).index("borrow")
+    assert [(line[borrow - 1], line[borrow]) for line in table if line[:1] == ["256x32"]] == [
+        ("u8-f32", "no"),
+        ("rgb10-f16", "yes"),
+    ]
+
+
+def test_summary_records_blend_mode_and_borrowed_output() -> None:
+    results = [
+        benchmark.BenchmarkResult(
+            256, 32, 0, "2x", "cpp", 100.0, 10.0, True, blend_mode="alpha", borrow_output=True
+        ),
+        benchmark.BenchmarkResult(
+            256, 32, 0, "2x", "python", 50.0, 20.0, True, blend_mode="alpha"
+        ),
+    ]
+    # One row for the two engines. Only the C++ run can borrow, and the Python result merged
+    # into the row must not take that back, whichever comes first.
+    for ordered in (results, results[::-1]):
+        (row,) = benchmark.summarize_rows(ordered)
+        assert row["blend_mode"] == "alpha"
+        assert row["borrow_output"] is True
+    (row,) = benchmark.summarize_rows(results[1:])
+    assert row["borrow_output"] is False
+
+
+def test_summary_keeps_pixel_type_variants_separate() -> None:
+    # One configuration measured at several pixel types is several rows, not one row whose
+    # numbers depend on which variant was appended last.
+    results = [
+        benchmark.BenchmarkResult(
+            256, 32, 1, "2x", "cpp", fps, 1000.0 / fps, True, pixel_types=types
+        )
+        for types, fps in zip(benchmark.PIXEL_TYPES, (100.0, 200.0, 300.0, 400.0))
+    ]
+    rows = benchmark.summarize_rows(results)
+    assert [row["pixel_types"] for row in rows] == list(benchmark.PIXEL_TYPES)
+    assert [row["cpp_fps"] for row in rows] == [100.0, 200.0, 300.0, 400.0]
 
 
 def test_python_n_benchmark_uses_generic_n_api(monkeypatch, tmp_path: Path) -> None:
@@ -153,7 +416,24 @@ def test_python_n_benchmark_uses_generic_n_api(monkeypatch, tmp_path: Path) -> N
     assert result.configuration == "n4"
     assert Stitcher.instance.kwargs["num_levels"] == 6
     assert Stitcher.instance.kwargs["backend"] == "triton"
+    # No mode named: the stitcher reads the level count the way it always has.
+    assert Stitcher.instance.kwargs["blend_mode"] is None
+    assert result.blend_mode == "auto"
     assert Stitcher.instance.calls == [["input-0", "input-1", "input-2", "input-3"]] * 3
+
+    result = benchmark.benchmark_python(
+        tmp_path,
+        0,
+        SimpleNamespace(type="cpu"),
+        iterations=2,
+        warmup=1,
+        enable_cuda_graphs=False,
+        config=config,
+        blend_mode="alpha",
+    )
+    assert result.ok
+    assert Stitcher.instance.kwargs["blend_mode"] == "alpha"
+    assert result.blend_mode == "alpha"
 
 
 def test_summary_keeps_camera_configurations_separate() -> None:

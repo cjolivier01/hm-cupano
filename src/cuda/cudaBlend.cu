@@ -443,6 +443,10 @@ __device__ __forceinline__ Pixel<T, CHANNELS> compute_laplacian_pixel(
     keep01 = !is_zero(p01[aOff]);
     keep11 = !is_zero(p11[aOff]);
   }
+  // dx and dy are each 0 or 0.5, so the four weights are exact and, with every neighbour kept,
+  // sum to exactly 1. Dividing by that returns the numerator unchanged, so the division is skipped
+  // rather than approximated.
+  const bool all_kept = keep00 && keep10 && keep01 && keep11;
 
   Pixel<T, CHANNELS> out;
 #pragma unroll
@@ -478,7 +482,11 @@ __device__ __forceinline__ Pixel<T, CHANNELS> compute_laplacian_pixel(
           sumV += v11 * w11;
         }
 
-        upVal = (sumW > 0) ? (sumV / sumW) : F_T(0);
+        if (all_kept) {
+          upVal = sumV;
+        } else {
+          upVal = (sumW > 0) ? (sumV / sumW) : F_T(0);
+        }
       } else {
         // standard bilinear
         F_T v0 = v00 * (1 - dx) + v10 * dx;
@@ -602,6 +610,55 @@ __global__ void BatchedBlendKernel(
   F_T mm1 = F_ONE - m;
   constexpr int max_channel = channels < 3 ? channels : 3;
 
+  // Where one camera has all the weight - most of a canvas, and all of it outside the seam band -
+  // the other's term is `0 * value` and this one's is `1 * value`, so the answer is this camera's
+  // pixel and the other one need not be loaded at all. That load is the whole cost of skipping
+  // it: at four channels alpha shares a 32-byte sector with the colour, so there is no reading
+  // one without the other. BatchedBlendKernelN and the fused kernels already skip this way.
+  //
+  // The result is sole_term() of the weighted camera's channel, the sum with the other camera's
+  // term left out - the rule BatchedBlendKernel3 and BatchedBlendKernelN follow for a lone
+  // contributor. It is what this kernel used to return for every finite input except a weighted
+  // channel of -0.0, which now always comes out +0.0. The two-term sum made that -0.0 if the
+  // other camera's channel was negative or -0.0 itself and +0.0 otherwise; and at four channels,
+  // beside a transparent camera, the weighted pixel used to be copied as it stood, -0.0
+  // included. So the sign of a zero can change, and only where the weighted camera holds a
+  // negative zero. An 8-bit or packed 10-bit frame never does, nor does a Gaussian level built
+  // from one; a floating-point frame does only if the caller put one there.
+  // (`0 * inf` is NaN, so a non-finite pixel behind a zero weight used to turn the result into
+  // NaN and no longer reaches it.)
+  //
+  // With alpha, the pixel also takes the weighted camera's alpha. The both-valid branch below
+  // writes camera 2's instead, whichever camera carries the weight, on the stated assumption
+  // that two valid alphas are the same value. That is the caller's contract - a valid pixel's
+  // alpha is 255 - and under it the two agree, and camera 2 need not be read just to copy a
+  // value camera 1 already holds. Nothing in this kernel checks it: PRINT_STRANGE_ALPHAS reports
+  // other alphas from the pyramid kernels only. A transparent weighted camera hands the pixel
+  // to the other one and falls through to the general path.
+  //
+  // Blending in place over the weighted camera - the stitcher does, over image 1 - the result is
+  // almost always the pixel already there, and storing the same bits again would only cost the
+  // write.
+  if (m == F_T(0) || mm1 == F_T(0)) {
+    const T* weighted = (m == F_T(0)) ? lap2Image : lap1Image;
+    const Pixel<T, CHANNELS> p = load_pixel<T, CHANNELS>(weighted + idx);
+    bool valid = true;
+    if constexpr (channels == 4) {
+      valid = !is_zero(p[3]);
+    }
+    if (valid) {
+      Pixel<T, CHANNELS> out = p;
+#pragma unroll
+      for (int c = 0; c < max_channel; c++) {
+        out[c] = sole_term<T, F_T>(p[c]);
+      }
+      if (weighted != blendImage || !same_bits(out, p)) {
+        store_pixel<T, CHANNELS>(blendImage + idx, out);
+      }
+      return;
+    }
+  }
+
   // `blended` may alias either input, so both pixels are read before anything is written. That was
   // already true channel by channel; reading whole pixels keeps it true for the vector store.
   const Pixel<T, CHANNELS> p1 = load_pixel<T, CHANNELS>(lap1Image + idx);
@@ -645,7 +702,9 @@ __global__ void BatchedBlendKernel(
 // without materializing the two Laplacian pyramids: each image's Laplacian pixel is produced in
 // registers by the shared compute_laplacian_pixel() and consumed immediately. That removes two
 // full-size writes and two full-size reads per pyramid level, which is the dominant cost of this
-// path. The blend body below is the body of BatchedBlendKernel verbatim.
+// path. The blend below follows BatchedBlendKernel branch for branch, apart from the sign of a
+// zero where one image has all the weight; see blend_laplacian_pixel() for why that is left as
+// it comes.
 //
 // `blended` is not __restrict__: in compact mode it aliases gaussHigh1. Both Laplacians are
 // computed before anything is written, which is what makes the aliasing safe - the same property
@@ -690,10 +749,45 @@ __device__ __forceinline__ Pixel<T, CHANNELS> blend_laplacian_pixel(
   const F_T mm1 = F_ONE - m;
   constexpr int max_channel = channels < 3 ? channels : 3;
 
+  // One image with all the weight, and able to supply the pixel: the result is that image's
+  // Laplacian carrying its alpha, and the other image is not touched at all - not its alpha, not
+  // its low-resolution taps. A seam mask is one-hot over most of a canvas, so this is most pixels.
+  // The Laplacian copies alpha straight through, so the validity test reads the Gaussian alpha
+  // and does not need the Laplacian built first. A transparent weighted image falls through and
+  // hands the pixel to the other one.
+  //
+  // BatchedBlendKernel answers the same case with sole_term(), which differs from this in one
+  // value: it returns a -0.0 as +0.0. A half Laplacian can round to -0.0, so that case is real,
+  // but nothing downstream can see it. The pixel goes into reconstruct_pixel(), which adds it to
+  // an upsample that is never -0.0 and so returns the same bits for either zero; only the
+  // diagnostic pyramid dump stores a blended Laplacian without reconstructing it. Normalizing
+  // the zero here would cost three conversions each way per pixel in the widest kernel of the
+  // blend for nothing, so the Laplacian is returned as it comes.
+  //
+  // With alpha, the result carries the weighted image's alpha where the both-valid branch below
+  // writes image 2's. Those are the same value wherever both are valid, by the caller's
+  // contract that a valid alpha is 255. See BatchedBlendKernel.
+  if (m == F_T(0)) {
+    bool valid = true;
+    if constexpr (channels == 4) {
+      valid = !is_zero(high2[idx + 3]);
+    }
+    if (valid) {
+      return laplacian2();
+    }
+  } else if (mm1 == F_T(0)) {
+    bool valid = true;
+    if constexpr (channels == 4) {
+      valid = !is_zero(high1[idx + 3]);
+    }
+    if (valid) {
+      return laplacian1();
+    }
+  }
+
+  // From here on both weights are non-zero, or the weighted image is transparent.
   Pixel<T, CHANNELS> out;
   if constexpr (channels == 4) {
-    // The Laplacian copies alpha straight through, so the validity test reads the Gaussian alpha
-    // and does not need the Laplacian built first.
     const T alpha1 = high1[idx + 3];
     const T alpha2 = high2[idx + 3];
     if (is_zero(alpha1)) {
@@ -709,6 +803,11 @@ __device__ __forceinline__ Pixel<T, CHANNELS> blend_laplacian_pixel(
         out[c] = static_cast<T>(static_cast<F_T>(p1[c]));
       }
     } else {
+      // Neither guard can fail: a weight of zero either returned above or took one of the two
+      // branches before this one. They stay for the code they make ptxas generate. Without them
+      // it builds the two Laplacians interleaved, and the fused reconstruction kernel goes from
+      // 40 registers to 47 at half4 and from 48 to 52 at float4 - one or two fewer resident
+      // blocks per SM, and 12% and 5% more time in that kernel on a Jetson Orin.
       const Pixel<T, CHANNELS> p1 = (m != F_T(0)) ? laplacian1() : zero_pixel();
       const Pixel<T, CHANNELS> p2 = (mm1 != F_T(0)) ? laplacian2() : zero_pixel();
 #pragma unroll
@@ -719,8 +818,8 @@ __device__ __forceinline__ Pixel<T, CHANNELS> blend_laplacian_pixel(
       out[3] = alpha2;
     }
   } else {
-    const Pixel<T, CHANNELS> p1 = (m != F_T(0)) ? laplacian1() : zero_pixel();
-    const Pixel<T, CHANNELS> p2 = (mm1 != F_T(0)) ? laplacian2() : zero_pixel();
+    const Pixel<T, CHANNELS> p1 = laplacian1();
+    const Pixel<T, CHANNELS> p2 = laplacian2();
 #pragma unroll
     for (int c = 0; c < max_channel; c++) {
       out[c] = static_cast<T>(m * static_cast<F_T>(p1[c]) + mm1 * static_cast<F_T>(p2[c]));
@@ -849,6 +948,11 @@ __device__ __forceinline__ Pixel<T, CHANNELS> reconstruct_pixel(
     weightSum += w01;
   if (keep11)
     weightSum += w11;
+  // As in compute_laplacian_pixel(): with every neighbour kept the weights sum to exactly 1, and
+  // a division by 1 changes nothing. Here that takes the clamp on gxi/gyi not firing, which is
+  // what keeps dx and dy at 0 or 0.5; on a pyramid level, where the low level is half the high
+  // one rounded up, it cannot.
+  const bool all_kept = keep00 && keep10 && keep01 && keep11;
 
   constexpr int color_channels = channels == 4 ? 3 : channels;
   Pixel<T, CHANNELS> out;
@@ -870,7 +974,12 @@ __device__ __forceinline__ Pixel<T, CHANNELS> reconstruct_pixel(
     try_add(p11, keep11, w11);
 
     // Normalize or fall back
-    F_T upVal = (weightSum > F_T(0)) ? (sum / weightSum) : F_T(0);
+    F_T upVal;
+    if (all_kept) {
+      upVal = sum;
+    } else {
+      upVal = (weightSum > F_T(0)) ? (sum / weightSum) : F_T(0);
+    }
 
     // Add Laplacian detail
     F_T computedValue = upVal + static_cast<F_T>(pLap[c]);
@@ -954,11 +1063,18 @@ void BatchedReconstructKernel(
 //
 // `reconstruction` is not __restrict__: it may alias gaussHigh1. Everything is read before
 // anything is written, as in the two kernels this replaces.
-// No SM 12.0 __launch_bounds__, unlike BatchedReconstructKernel below. Doing the Laplacian and
+//
+// No SM 12.0 __launch_bounds__, unlike BatchedReconstructKernel above. Doing the Laplacian and
 // the blend here too costs registers: 49 at <float, float, 4> against that kernel's 38. Asking
 // ptxas for twelve resident 128-thread blocks anyway brings it to 40, but its stack frame goes
 // from 8 bytes to 32 and it spills 16 bytes each way, which BatchedReconstructKernel does not.
 // Compact workspaces still take the bounded kernel, since they keep the two-pass route.
+//
+// No CUPANO_ORIN_LAUNCH_BOUNDS either, unlike the three- and N-camera kernels of this name. It
+// was timed with one on an Orin, three levels at 3072x1024: a frame went from 2.95 to 2.90 ms at
+// <float, float, 4>, did not move at <__half, float, 4>, and went from 1.57 to 1.61 ms at
+// <__half, float, 3>, an instantiation that fits in 40 registers already and that the bound only
+// made ptxas compile differently.
 template <typename T, typename F_T, int CHANNELS>
 __global__ void FusedBatchedLaplacianBlendReconstructKernel(
     const T* gaussHigh1,

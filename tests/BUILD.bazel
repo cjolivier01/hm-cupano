@@ -1,6 +1,7 @@
 cc_binary(
     name = "test_cuda_blend",
     srcs = [
+        "benchPixelTypes.h",
         "testCudaBlend.cpp",
     ],
     linkopts = [
@@ -65,6 +66,7 @@ cc_binary(
 cc_binary(
     name = "test_cuda_blend3",
     srcs = [
+        "benchPixelTypes.h",
         "testCudaBlend3.cpp",
     ],
     linkopts = [
@@ -83,6 +85,7 @@ cc_binary(
 cc_binary(
     name = "test_cuda_blend_n",
     srcs = [
+        "benchPixelTypes.h",
         "testCudaBlendN.cpp",
     ],
     linkopts = [

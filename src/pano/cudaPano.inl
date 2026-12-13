@@ -330,17 +330,19 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
   }
 
   const std::array<CudaMat<T_compute>*, 2> full = {stitch_context.cudaFull1.get(), stitch_context.cudaFull2.get()};
-  // cudaFull1 doubles as the blend destination and is rewritten end to end every frame, so it is
-  // cleared every frame. cudaFull2 is only ever written by its own remap; see scratch_needs_clear.
-  CUDA_RETURN_IF_ERROR(cudaMemsetAsync(full[0]->data(), 0, full[0]->size(), stream));
-  if (stitch_context.scratch_needs_clear) {
-    CUDA_RETURN_IF_ERROR(cudaMemsetAsync(full[1]->data(), 0, full[1]->size(), stream));
-    stitch_context.scratch_needs_clear = stitch_context.compact_workspace;
-  }
+  // Each remap below stores to every pixel of its footprint, so a buffer only has to be cleared
+  // outside it. cudaFull1 doubles as the blend destination and is rewritten end to end every
+  // frame, so it needs that every frame. cudaFull2 is only ever written by its own remap; see
+  // scratch_needs_clear.
+  const bool clear_all_scratch = stitch_context.scratch_needs_clear;
+  const auto clear_stale = [&](size_t i, const cv::Rect& footprint) -> cudaError_t {
+    return (i == 0 || clear_all_scratch) ? full[i]->clear_outside(footprint, stream) : cudaSuccess;
+  };
   if (stitch_context.minimizes_blend) {
     CUDA_RETURN_IF_ERROR(render_hard_seam());
     for (size_t i = 0; i < inputs.size(); ++i) {
       const blend_roi::RemapRoi& remap_roi = stitch_context.remap_rois[i];
+      CUDA_RETURN_IF_ERROR(clear_stale(i, blend_roi::remap_footprint(remap_roi)));
       CUDA_RETURN_IF_ERROR(batched_remap_kernel_ex_offset_roi(
           inputs[i]->surface(),
           full[i]->surface(),
@@ -361,6 +363,9 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
     }
   } else {
     for (size_t i = 0; i < inputs.size(); ++i) {
+      const cv::Rect footprint(
+          canvas_manager.canvas_positions()[i], cv::Size(remap_x[i]->width(), remap_x[i]->height()));
+      CUDA_RETURN_IF_ERROR(clear_stale(i, footprint));
       CUDA_RETURN_IF_ERROR(batched_remap_kernel_ex_offset(
           inputs[i]->surface(),
           full[i]->surface(),
@@ -376,6 +381,7 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
           stream));
     }
   }
+  stitch_context.scratch_needs_clear = stitch_context.compact_workspace;
 
   CudaMat<T_compute>& blended = *stitch_context.cudaFull1;
   if (stitch_context.blend().mode == BlendMode::kAlpha) {
@@ -461,10 +467,10 @@ CudaStatus CudaStitchPano<T_pipeline, T_compute>::dump_soft_blend_pyramid(
   //
   //  - At level 0, d_gauss1[0] is cudaFull1, which the blend also used as its output. lap1 and
   //    blend at level 0 are therefore rebuilt from the panorama, not from image 1.
-  //  - The blend levels are rebuilt with FusedBatchedLaplacianBlendKernel, which substitutes a
-  //    zero pixel for a contributor the mask gave no weight. The unfused path ran the Laplacian
-  //    and the blend separately and multiplied the real value by zero, so where the product is a
-  //    negative zero the two differ in that sign. Nothing else differs.
+  //  - The blend levels are rebuilt with FusedBatchedLaplacianBlendKernel. Where one image has
+  //    all the weight it returns that image's Laplacian as it stands; BatchedBlendKernel, which
+  //    the unfused path ran over the two Laplacians, returns sole_term() of it. So where that
+  //    Laplacian is a negative zero the two differ in its sign. Nothing else differs.
   //
   // The Laplacian levels themselves run the same kernel on the same inputs as the unfused path.
   //
