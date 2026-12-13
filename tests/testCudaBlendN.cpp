@@ -137,6 +137,13 @@ int stitch_and_time(
 // this one again on the stitcher above would still come out right. This takes a second stitcher,
 // built the same way, whose first frame is the other one. A correct stitcher prints the first
 // frame's hash again.
+//
+// What it shows is a clear or a store that a later frame depends on: the hash moves only if a
+// pixel written while stitching the other frame is read while stitching this one. Past its own
+// remap footprint the only scratch a frame writes is the blend destination, so that buffer's
+// clear is what this checks. It says nothing about scratch no frame writes, which holds what the
+// allocator returned whichever frame came first. A standard workspace here blends into
+// cudaBlendOut, which no remap writes, so with one no remap buffer's clear is under test at all.
 template <typename T_input, typename T_pipeline, typename T_compute>
 int hash_after_another_frame(
     const Options& options,
