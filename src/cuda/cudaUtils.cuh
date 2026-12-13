@@ -449,10 +449,11 @@ __device__ __forceinline__ Pixel<T, CHANNELS> as_pixel(const typename PixelVecto
 
 // The pixel batched_remap_kernel_ex_offset() - or, with outsideAlpha 0, the three-camera fused
 // remap - would have left at (x, y) of a buffer that was clear outside the camera's remap grid,
-// called with a zero default pixel. Every branch follows that kernel's, so a blend reads the same
-// bits from here as from the buffer. The default is the one argument of that kernel this has no
-// counterpart for: the colour stored for an entry outside the frame is T_in{} here, which is what
-// every stitcher passes there.
+// called with a zero default pixel and with no_unmapped_write off. Every branch follows that
+// kernel's, so a blend reads the same bits from here as from the buffer. Those two arguments are
+// the ones this has no counterpart for: the colour stored for an entry outside the frame is
+// T_in{} here, and an unmapped entry is always a transparent pixel, never whatever the buffer
+// held. Both are what every stitcher passes to a soft blend's remap.
 template <typename T, int CHANNELS, typename T_in>
 __device__ __forceinline__ Pixel<T, CHANNELS> remapped_pixel(const RemapSource<T_in>& source, int b, int x, int y) {
   typename PixelVector<T, CHANNELS>::type value{};

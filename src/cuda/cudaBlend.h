@@ -474,11 +474,11 @@ inline std::vector<unsigned char> cudaLoneCameraMap(const float* weights, size_t
 /**
  * @brief cudaBatchedAlphaBlend() over two cameras that are remapped as they are read.
  *
- * The result is the one batched_remap_kernel_ex_offset(), called with a zero default pixel, into
- * two buffers, each clear outside its camera's remap grid, followed by cudaBatchedAlphaBlend()
- * would give - the same bits - in one pass over the canvas and without the buffers. Where the
- * mask gives one camera all the weight, the lone-tap table says which and where in its frame,
- * and that pixel is all that is read.
+ * The result is the one batched_remap_kernel_ex_offset(), called with a zero default pixel and
+ * with no_unmapped_write off, into two buffers, each clear outside its camera's remap grid,
+ * followed by cudaBatchedAlphaBlend() would give - the same bits - in one pass over the canvas
+ * and without the buffers. Where the mask gives one camera all the weight, the lone-tap table
+ * says which and where in its frame, and that pixel is all that is read.
  *
  * Compiled for the pixel types in CUPANO_REMAPPED_ALPHA_PAIRS (cudaUtils.cuh).
  *

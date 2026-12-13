@@ -2056,7 +2056,9 @@ TEST(CudaBlendRemappedTest, EntryPointsRefuseWhatTheyCannotBlend) {
   check_remapped_blend_refusals<5, Family::Many>();
 }
 
-// A lone-camera map says what the kernel's own test on the weights says, and no more.
+// A lone-camera map says what the kernel's own test on the weights says, and no more. The
+// expectations are written out by hand from those tests; no kernel runs here, and the masks of
+// the byte-for-byte comparisons above hold none of these edge weights.
 TEST(CudaBlendRemappedTest, LoneCameraMapsFollowTheKernelsTests) {
   const float nan = std::numeric_limits<float>::quiet_NaN();
   // Two cameras: camera 1's weight; all of it, none of it, or neither.

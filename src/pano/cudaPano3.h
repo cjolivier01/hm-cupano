@@ -63,8 +63,11 @@ struct StitchingContext3 {
   // cudaFull0 is the one buffer something else does write, end to end: the blend, when its
   // result goes there rather than straight to the canvas (see is_flat_like() and
   // blend_converts_to()), and a compact workspace's Laplacian blend of more than one level in
-  // any case, which runs in place over image 0's pyramid. Set by a frame that did either, and
-  // then the next frame has to clear it. The other two are only read.
+  // any case, which runs in place over image 0's pyramid. A frame that remaps assigns the flag,
+  // and then the next frame that remaps has to clear the buffer. A frame that reads the cameras
+  // through their maps remaps nothing and clears nothing: it sets the flag when it blends into
+  // the buffer and otherwise leaves it as it found it, so the flag stays set until a frame
+  // remaps. The other two are only read.
   bool blend_wrote_scratch{false};
 
   // Soft-seam: 3-channel mask; or if hard seam, single-channel:

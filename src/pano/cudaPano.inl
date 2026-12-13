@@ -699,7 +699,8 @@ CudaStatus CudaStitchPano<T_pipeline, T_compute>::dump_soft_blend_pyramid(
   if (stitch.laplacian_blend_context->reuseInputs)
     return CudaStatus(cudaErrorInvalidValue, "Intermediate pyramid dumps require non-reused scratch storage");
 
-  // A canvas of the dump's own. A full-canvas blend writes it directly, so cudaFull1 still holds
+  // A canvas of the dump's own. Where the canvas can take the blend - the compute type, or
+  // uchar4 over floating point - a full-canvas blend writes it directly, so cudaFull1 still holds
   // image 1 when the pyramid is rebuilt from it.
   auto canvas = std::make_unique<CudaMat<T_pipeline>>(batch_size(), canvas_width(), canvas_height(), 1, stream);
   if (!canvas->is_valid())

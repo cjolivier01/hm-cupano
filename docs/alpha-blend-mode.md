@@ -233,9 +233,12 @@ packed `Rgb10A2`, where the pipeline is `half4` - is the input of one of those p
 (`kStitcherAlphaBlendRemaps`). A `uchar3` pipeline, a `<half4, float4>` stitcher and every
 stitcher of the Vulkan build have no such pair, build no table and pay nothing for it. Nor is
 there a table for maps that are not as the uploader takes them - `CV_16U`, a camera's two the same
-size, rows in one run of memory - or when the table cannot be allocated; nothing is reported, and
-that stitcher remaps first. A frame takes the route when the stitcher has a table and the frame's
-own pixel type has a pair.
+size, rows in one run of memory - or when the device will not allocate or take the table; nothing
+is reported, no CUDA error is left behind for a later call to find, and that stitcher remaps
+first. A frame takes the route when the stitcher has a table and the frame's own pixel type has a
+pair. Building the table takes host memory for the length of the constructor: a float copy of the
+mask, four bytes per mask channel and pixel, which is released before the taps are worked out,
+and then five bytes per canvas pixel until the table is on the device.
 
 The result goes where the canvas can take it. A `uchar4` canvas over floating-point compute
 that is the size of the panorama is written by the kernel, each pixel converted as it is stored
@@ -295,9 +298,10 @@ It keeps no remapped frame, so its pyramid dump has to be given the frames; see
   does not have, and a table whose taps point somewhere else. The first two must not change a
   byte and the third must. The masks mix weights whose products a float holds exactly with
   weights whose products it does not, and the floating-point frames have negative zeros under
-  lone taps. It also checks what the entry points refuse, the lone-camera maps against the
-  kernels' own tests on the weights, and the limits of the table: the 14-bit coordinates, the
-  eight cameras, the grid edges and the unmapped marker.
+  lone taps. It also checks what the entry points refuse, the lone-camera maps against answers
+  written out by hand for the weights at the edges of the kernels' tests (-0.0, the floats next
+  to one, NaN, a negative weight, a weight above one), and the limits of the table: the 14-bit
+  coordinates, the eight cameras, the grid edges and the unmapped marker.
 - `CudaPanoDumpTest` in `cudaPano_test` compares the pyramid dump that takes frames, file for
   file, with the dump of a stitcher that remaps first, at one and three levels and a batch of
   two, and checks what it leaves: the stitcher's table and context where they were after a dump
