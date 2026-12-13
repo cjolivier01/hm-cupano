@@ -742,7 +742,8 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPanoN<T_pipeline, T
       return s;
   }
 
-  // A borrowed canvas is cudaBlendOut itself and holds the result already, whatever its shape.
+  // A borrowed canvas is a view of cudaBlendOut's memory, which the blend has just written. It is
+  // returned as it is: there is nothing to copy.
   if (blend_to_canvas || static_cast<const void*>(canvas->data_raw()) == stitch_context_->cudaBlendOut->data_raw())
     return std::move(canvas);
   {

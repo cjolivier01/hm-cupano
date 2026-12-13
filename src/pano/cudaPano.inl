@@ -438,7 +438,8 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
       : cv::Rect(0, 0, stitch_context.cudaFull1->width(), stitch_context.cudaFull1->height());
   const int src_x = stitch_context.minimizes_blend ? write_roi.x - stitch_context.blend_roi_canvas.x : 0;
   const int src_y = stitch_context.minimizes_blend ? write_roi.y - stitch_context.blend_roi_canvas.y : 0;
-  // A borrowed canvas is cudaFull1 itself and holds the result already, whatever its shape.
+  // A borrowed canvas is a view of cudaFull1's memory, which the blend has just written. It is
+  // returned as it is: there is nothing to copy.
   if (blend_to_canvas || static_cast<const void*>(canvas->data_raw()) == blended.data_raw())
     return std::move(canvas);
   const CudaStatus copy_status = copy_roi_batched<T_compute, T_pipeline>(

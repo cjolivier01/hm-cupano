@@ -45,8 +45,11 @@ CudaStatusOr<bool> blend_soft(
   }
   stitch_context.blend_wrote_scratch = blend_out == blended.data_raw() ||
       (stitch_context.compact_workspace && stitch_context.blend().mode == BlendMode::kLaplacian);
-  // A borrowed canvas is cudaFull0 itself and holds the result already, whatever its shape: the
-  // seam image sizes cudaFull0, and nothing holds it to the canvas's size.
+  // A borrowed canvas is a view of cudaFull0's memory, which the blend has just written. It is
+  // returned as it is: there is nothing to copy. The view has the canvas's shape and cudaFull0
+  // the seam image's, which nothing holds to the canvas's size. With a seam image of another
+  // width - or of another height, in a batch - the view does not find the rows where the blend
+  // put them, and copying cudaFull0 onto itself would not mend that.
   const bool canvas_holds_result = blend_to_canvas || static_cast<const void*>(canvas.data_raw()) == blended.data_raw();
   if (stitch_context.blend().mode == BlendMode::kAlpha) {
     CUDA_RETURN_IF_ERROR(

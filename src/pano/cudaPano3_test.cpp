@@ -1816,6 +1816,14 @@ void add_unmapped_border(cv::Mat& map_x, cv::Mat& map_y, const MapBorder& border
 // minimized blend passes the same rectangles relative to its ROI. The canvas is wide enough for
 // one to engage, and the band is far enough right and down for it to begin away from the
 // canvas's corner, where a rectangle left in canvas coordinates is another rectangle.
+//
+// What this leaves out. A rectangle that is too large passes, the whole image included: the
+// comparison shows that the rectangles the stitcher passes are not short, and not that it passes
+// any at all. The camera that fills the canvas has the same maps in both layouts, so its own
+// rectangle is not under test. The blocks lie inside the canvas and inside a minimized blend's
+// ROI: a camera the ROI's edge cuts through is not compared. A compact workspace builds its
+// first image's levels whole whatever it is told, so the compact runs say nothing of the first
+// camera's rectangle. One frame, float4, a batch of one.
 void check_extents_are_remap_footprints_3(bool minimize_blend, bool compact_workspace) {
   using Stitcher = hm::pano::cuda::CudaStitchPano3<float4, float4>;
   constexpr int n = 3;

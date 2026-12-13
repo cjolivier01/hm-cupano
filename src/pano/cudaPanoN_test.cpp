@@ -1279,12 +1279,21 @@ void add_unmapped_border(cv::Mat& map_x, cv::Mat& map_y, const MapBorder& border
 // The fixture is built so that the loss shows. All but one of the cameras are blocks inside the
 // last one, with every edge at an odd coordinate, where a rectangle one pixel short is one pixel
 // short a level down as well. Across a band around the blocks the labels take turns from pixel
-// to pixel, so that below level 0 every camera has a say all over the band, and a level the
-// pyramid cut short is not something the reconstruction puts back. The first camera and the last
-// take turns as the one that fills the canvas, which makes each camera a block at least once. A
-// minimized blend passes the same rectangles relative to its ROI. The canvas is wide enough for
-// one to engage, and the band is far enough right and down for it to begin away from the
-// canvas's corner, where a rectangle left in canvas coordinates is another rectangle.
+// to pixel. Four labels do not fit in a 2x2 block, so every camera has a say all over the band
+// from level 2 down, and at level 1 on at least every other pixel; a level the pyramid cut short
+// is not something the reconstruction puts back. The first camera and the last take turns as the
+// one that fills the canvas, which makes each camera a block at least once. A minimized blend
+// passes the same rectangles relative to its ROI. The canvas is wide enough for one to engage,
+// and the band is far enough right and down for it to begin away from the canvas's corner, where
+// a rectangle left in canvas coordinates is another rectangle.
+//
+// What this leaves out. A rectangle that is too large passes, the whole image included: the
+// comparison shows that the rectangles the stitcher passes are not short, and not that it passes
+// any at all. The camera that fills the canvas has the same maps in both layouts, so its own
+// rectangle is not under test. The blocks lie inside the canvas and inside a minimized blend's
+// ROI: a camera the ROI's edge cuts through is not compared. A compact workspace builds its
+// first image's levels whole whatever it is told, so the compact runs say nothing of the first
+// camera's rectangle. One frame, float4, a batch of one.
 void check_extents_are_remap_footprints_n(bool minimize_blend, bool compact_workspace) {
   using Stitcher = hm::pano::cuda::CudaStitchPanoN<float4, float4>;
   constexpr int n = 4;
