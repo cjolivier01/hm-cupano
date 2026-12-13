@@ -131,11 +131,13 @@ TEST(CudaMatBasic, FlatLikeNeedsTheSameTypeShapeBatchAndUnpaddedRows) {
   EXPECT_FALSE(flat_like(W, H, 0, B + 1)) << "larger batch";
   EXPECT_FALSE(flat_like(W, H, 0, B - 1)) << "smaller batch";
   EXPECT_FALSE(flat_like(W, H, flat_pitch + 5 * static_cast<int>(sizeof(float4)), B)) << "padded rows";
-  // Another pixel type is another array, whatever its shape; half4 and uchar4 differ from float4
-  // in size, and float3 only in what a pixel holds.
+  // Another pixel type is another array, whatever its shape. half4, uchar4 and float3 differ from
+  // float4 in size; int4 is the same sixteen bytes and differs only in what they hold.
   EXPECT_FALSE(is_flat_like(CudaMat<half4>(SurfaceInfo{W, H, 0, &memory}, B), workspace));
   EXPECT_FALSE(is_flat_like(CudaMat<uchar4>(SurfaceInfo{W, H, 0, &memory}, B), workspace));
   EXPECT_FALSE(is_flat_like(CudaMat<float3>(SurfaceInfo{W, H, 0, &memory}, B), workspace));
+  static_assert(sizeof(int4) == sizeof(float4), "int4 is here for having float4's size");
+  EXPECT_FALSE(is_flat_like(CudaMat<int4>(SurfaceInfo{W, H, 0, &memory}, B), workspace));
   // The workspace's own rows are never padded, and its pitch is not consulted.
   EXPECT_TRUE(is_flat_like(workspace, workspace));
 }
