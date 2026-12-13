@@ -68,6 +68,11 @@ struct StitchingContext {
 
   // Laplacian Blend Scratch context
   std::unique_ptr<CudaBatchLaplacianBlendContext<BaseScalar_t<T_compute>>> laplacian_blend_context;
+  // The dump that takes frames remaps them into cudaFull1 and cudaFull2 and blends them in a
+  // context of its own, so afterwards level 0 of the pyramid is its frames and every other level,
+  // which is in the context above, the last processed frame's. Set from then until a frame is
+  // remapped again; the dump that takes no frames refuses in between.
+  bool scratch_holds_dumped_frames{false};
 
   // Effective ROI metadata is kept with the scratch buffers so protected compatibility helpers
   // preserve the same minimized semantics as the public process path.
@@ -178,7 +183,9 @@ class CudaStitchPano {
   ///
   /// A blend that reads the cameras through their remap maps leaves no remapped frames behind,
   /// so there is no full-resolution level to build the rest from, and this returns an error
-  /// that says so. The overload that takes the frames works on either kind of stitcher.
+  /// that says so. The overload that takes the frames works on either kind of stitcher. That
+  /// overload leaves its own frames in the remap buffers, so this one also refuses after it,
+  /// until another frame has been remapped.
   CudaStatus dump_soft_blend_pyramid(const std::string& directory, cudaStream_t stream) const;
 
   /// Writes every pyramid level of the soft blend of these frames to @p directory.
@@ -187,8 +194,9 @@ class CudaStitchPano {
   /// scratch buffers and blended from there, as a stitcher without a lone-tap table blends every
   /// frame, in a blend context made for the dump and freed before this returns. The stitcher's
   /// own context is not touched: the dump leaves the workspace the size it was, and the next
-  /// frame comes out as it would have. A failure does not change status(). Serialize it against
-  /// processing, like the rest of the debug hooks.
+  /// frame comes out as it would have. Like a frame, though, it overwrites the scratch buffers,
+  /// and with them an output borrowed from the workspace. A failure does not change status().
+  /// Serialize it against processing, like the rest of the debug hooks.
   template <typename T_input = T_pipeline>
   CudaStatus dump_soft_blend_pyramid(
       const CudaMat<T_input>& inputImage1,

@@ -465,6 +465,7 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
     }
   }
   stitch_context.scratch_needs_clear = false;
+  stitch_context.scratch_holds_dumped_frames = false;
 
   // The blend writes over image 1 in cudaFull1, and the result is then copied to the canvas -
   // unless the canvas can take it as it comes, in which case the blend writes the canvas and
@@ -665,6 +666,15 @@ CudaStatus CudaStitchPano<T_pipeline, T_compute>::dump_soft_blend_pyramid(
         "through their remap maps never fills them. Pass the frames: dump_soft_blend_pyramid(image1, image2, "
         "directory, stream)");
   }
+  // The dump that takes frames remapped its own over the last frame's, and blended them in a
+  // context it has since freed: level 0 would be its frames and every other level the last
+  // frame's.
+  if (stitch_context_->scratch_holds_dumped_frames) {
+    return CudaStatus(
+        cudaErrorInvalidValue,
+        "The remap buffers hold the frames of the last dump that was given frames, and the rest of the pyramid is "
+        "the last processed frame's. Process a frame first, or pass the frames");
+  }
   return write_soft_blend_pyramid<T_compute>(context, directory, stream);
 }
 
@@ -695,8 +705,8 @@ CudaStatus CudaStitchPano<T_pipeline, T_compute>::dump_soft_blend_pyramid(
 
   // Without its lone-tap table the stitcher remaps both frames and blends the buffers, which is
   // the route that leaves a whole pyramid behind. That frame gets a blend context of its own, the
-  // shape of the stitcher's: a context keeps the pointers of the first frame it blends, the
-  // output's with them when it has one level, and the stitcher's is not the dump's to latch.
+  // shape of the stitcher's: a context allocates its levels on the first frame it blends and the
+  // Laplacians on the first dump, and keeps both, and the stitcher's is to stay as it was.
   using BlendContext = CudaBatchLaplacianBlendContext<BaseScalar_t<T_compute>>;
   std::unique_ptr<CudaMat<int>> lone_taps = std::move(stitch.cudaBlendLoneTaps);
   std::unique_ptr<BlendContext> own_context = std::move(stitch.laplacian_blend_context);
@@ -704,8 +714,9 @@ CudaStatus CudaStitchPano<T_pipeline, T_compute>::dump_soft_blend_pyramid(
       own_context->imageWidth, own_context->imageHeight, own_context->numLevels, own_context->batchSize);
 
   const CudaStatus status = [&]() -> CudaStatus {
-    // The canvas outlives the write: a one-level blend's reconstruction is the canvas itself.
     auto blended = process_impl_current(inputImage1, inputImage2, stream, std::move(canvas));
+    // Its frames stay in the remap buffers, and the stitcher's own context never blended them.
+    stitch.scratch_holds_dumped_frames = true;
     CUDA_RETURN_IF_ERROR(blended.status());
     return write_soft_blend_pyramid<T_compute>(*stitch.laplacian_blend_context, directory, stream);
   }();
