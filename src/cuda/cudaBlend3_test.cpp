@@ -22,6 +22,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 // Helper macro to check CUDA calls
@@ -526,6 +527,9 @@ float widen(float v) {
 float widen(__half v) {
   return __half2float(v);
 }
+float widen(unsigned char v) {
+  return v;
+}
 
 template <typename T>
 std::vector<T> narrow(const std::vector<float>& values) {
@@ -667,7 +671,7 @@ std::vector<T> alpha_blend_row_3(
   const std::vector<T> host_mask = narrow<T>(mask);
   const size_t bytes = images[0].size() * sizeof(T);
   // An output that was never stored must not pass for an answer.
-  const std::vector<T> stale(images[0].size(), static_cast<T>(-77.0f));
+  const std::vector<T> stale(images[0].size(), static_cast<T>(std::is_same<T, unsigned char>::value ? 77.0f : -77.0f));
   std::array<T*, 3> d = {nullptr, nullptr, nullptr};
   T *dm = nullptr, *dout = nullptr;
   for (int i = 0; i < 3; ++i) {
@@ -700,9 +704,18 @@ std::vector<T> alpha_blend_row_3(
 // and it carries that image's alpha. The other two are not consulted, so nothing they hold - a
 // negative, whose `0 * value` used to be -0.0, or a NaN - can show in it. BatchedBlendKernelN
 // gives the same answer.
+//
+// A byte has no sign to lose and no NaN to pick up. With T = unsigned char the pixels hold plain
+// 8-bit values, and what this adds is that the byte instantiation of the shortcut runs at all:
+// no other test blends bytes through this kernel.
 template <typename T>
 void check_sole_weighted_image_is_its_own_sum_3() {
   const float nan = std::numeric_limits<float>::quiet_NaN();
+  const bool bytes = std::is_same<T, unsigned char>::value;
+  const std::vector<float> weighted_values =
+      bytes ? std::vector<float>{0.0f, 7.0f, 200.0f, 255.0f} : std::vector<float>{-0.0f, 0.0f, 7.5f, -2.0f};
+  const std::vector<float> other_values =
+      bytes ? std::vector<float>{5.0f, 0.0f, 255.0f} : std::vector<float>{5.0f, -5.0f, -0.0f, nan};
   constexpr float kWeightedAlpha = 128.0f;
   constexpr float kOtherAlpha = 255.0f;
   for (int channels : {3, 4}) {
@@ -710,8 +723,8 @@ void check_sole_weighted_image_is_its_own_sum_3() {
       std::array<std::vector<float>, 3> images;
       std::vector<float> mask, expected;
       for (int owner = 0; owner < 3; ++owner) {
-        for (float weighted : {-0.0f, 0.0f, 7.5f, -2.0f}) {
-          for (float other : {5.0f, -5.0f, -0.0f, nan}) {
+        for (float weighted : weighted_values) {
+          for (float other : other_values) {
             for (int image = 0; image < 3; ++image) {
               for (int c = 0; c < channels; ++c) {
                 const bool alpha = channels == 4 && c == 3;
@@ -960,6 +973,9 @@ TEST(CudaBlend3AlphaTest, SoleWeightedImageIsItsOwnWeightedSum) {
 }
 TEST(CudaBlend3AlphaTest, SoleWeightedImageIsItsOwnWeightedSumHalf) {
   check_sole_weighted_image_is_its_own_sum_3<__half>();
+}
+TEST(CudaBlend3AlphaTest, SoleWeightedImageIsItsOwnWeightedSumBytes) {
+  check_sole_weighted_image_is_its_own_sum_3<unsigned char>();
 }
 TEST(CudaBlend3AlphaTest, UnweightedImageCannotSignAZero) {
   check_unweighted_image_cannot_sign_a_zero_3<float>();

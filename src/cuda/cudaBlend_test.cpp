@@ -694,6 +694,9 @@ float to_float(float v) {
 float to_float(__half v) {
   return __half2float(v);
 }
+float to_float(unsigned char v) {
+  return v;
+}
 
 template <typename T>
 std::vector<T> narrow(const std::vector<float>& values) {
@@ -831,7 +834,7 @@ std::vector<T> alpha_blend_row_2(
   const int width = static_cast<int>(mask.size());
   const size_t bytes = h1.size() * sizeof(T);
   // An output that was never stored must not pass for an answer.
-  const std::vector<T> stale(h1.size(), static_cast<T>(-77.0f));
+  const std::vector<T> stale(h1.size(), static_cast<T>(std::is_same<T, unsigned char>::value ? 77.0f : -77.0f));
   T *d1 = nullptr, *d2 = nullptr, *dm = nullptr, *dout = nullptr;
   EXPECT_EQ(cudaMalloc(&d1, bytes), cudaSuccess);
   EXPECT_EQ(cudaMalloc(&d2, bytes), cudaSuccess);
@@ -866,9 +869,18 @@ std::vector<T> alpha_blend_row_2(
 // At four channels the other camera is tried transparent as well as opaque. Beside a transparent
 // camera the weighted pixel used to be copied as it stood, so a -0.0 kept its sign there; it is
 // +0.0 now, as it is beside an opaque one.
+//
+// A byte has no sign to lose and no NaN to pick up. With T = unsigned char the pixels hold plain
+// 8-bit values, and what this adds is that the byte instantiation of the shortcut runs at all:
+// no other test blends bytes through this kernel.
 template <typename T>
 void check_sole_weighted_camera_is_its_own_sum_2() {
   const float nan = std::numeric_limits<float>::quiet_NaN();
+  const bool bytes = std::is_same<T, unsigned char>::value;
+  const std::vector<float> weighted_values =
+      bytes ? std::vector<float>{0.0f, 7.0f, 200.0f, 255.0f} : std::vector<float>{-0.0f, 0.0f, 7.5f, -2.0f};
+  const std::vector<float> other_values =
+      bytes ? std::vector<float>{5.0f, 0.0f, 255.0f} : std::vector<float>{5.0f, -5.0f, -0.0f, 0.0f, nan};
   constexpr float kWeightedAlpha = 128.0f;
   for (int channels : {1, 3, 4}) {
     for (float other_alpha : {255.0f, 0.0f}) {
@@ -876,8 +888,8 @@ void check_sole_weighted_camera_is_its_own_sum_2() {
         continue;
       for (bool in_place : {false, true}) {
         std::vector<float> image1, image2, mask, expected;
-        for (float weighted : {-0.0f, 0.0f, 7.5f, -2.0f}) {
-          for (float other : {5.0f, -5.0f, -0.0f, 0.0f, nan}) {
+        for (float weighted : weighted_values) {
+          for (float other : other_values) {
             for (float m : {1.0f, 0.0f}) {
               std::vector<float>& weighted_image = m == 1.0f ? image1 : image2;
               std::vector<float>& other_image = m == 1.0f ? image2 : image1;
@@ -1073,6 +1085,9 @@ TEST(CudaBlendAlphaTest, SoleWeightedCameraIsItsOwnWeightedSum) {
 }
 TEST(CudaBlendAlphaTest, SoleWeightedCameraIsItsOwnWeightedSumHalf) {
   check_sole_weighted_camera_is_its_own_sum_2<__half>();
+}
+TEST(CudaBlendAlphaTest, SoleWeightedCameraIsItsOwnWeightedSumBytes) {
+  check_sole_weighted_camera_is_its_own_sum_2<unsigned char>();
 }
 TEST(CudaBlendAlphaTest, TransparentWeightedCameraHandsThePixelOver) {
   check_transparent_weighted_camera_hands_over_2<float>();
