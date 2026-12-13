@@ -33,11 +33,14 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano3<T_pipeline, T
   assert(canvas->batch_size() == stitch_context.batch_size());
 
   // No canvas clear: the two paths that used to need one - a hard seam, and the hard baseline
-  // under minimized blending - both run launchFusedRemapHardSeam3 over the whole canvas, and it
-  // writes every pixel, black where the owning camera has no valid source.
-
-  if (stitch_context.is_hard_seam()) {
-    CUDA_RETURN_IF_ERROR(launchFusedRemapHardSeam3(
+  // under minimized blending - both remap over the whole canvas with a kernel that writes every
+  // pixel, black where the owning camera has no valid source: the tapped one where this stitcher
+  // has the seam map's lone-tap table for these frames, launchFusedRemapHardSeam3 otherwise.
+  const std::array<const CudaMat<T_input>*, 3> inputs = {&inputImage0, &inputImage1, &inputImage2};
+  const auto render_hard_seam = [&]() -> CudaStatus {
+    if (detail3::hard_seam_reads_taps<T_pipeline, T_compute, T_input>(stitch_context, inputs))
+      return detail3::render_hard_seam_from_taps(stitch_context, inputs, *canvas, stream);
+    return launchFusedRemapHardSeam3(
         inputImage0,
         inputImage1,
         inputImage2,
@@ -50,31 +53,21 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano3<T_pipeline, T
         *stitch_context.cudaBlendHardSeam,
         *canvas,
         canvas_manager,
-        stream));
+        stream);
+  };
+
+  if (stitch_context.is_hard_seam()) {
+    CUDA_RETURN_IF_ERROR(render_hard_seam());
     return std::move(canvas);
   }
 
   if (stitch_context.minimizes_blend) {
-    CUDA_RETURN_IF_ERROR(launchFusedRemapHardSeam3(
-        inputImage0,
-        inputImage1,
-        inputImage2,
-        *stitch_context.remap_0_x,
-        *stitch_context.remap_0_y,
-        *stitch_context.remap_1_x,
-        *stitch_context.remap_1_y,
-        *stitch_context.remap_2_x,
-        *stitch_context.remap_2_y,
-        *stitch_context.cudaBlendHardSeam,
-        *canvas,
-        canvas_manager,
-        stream));
+    CUDA_RETURN_IF_ERROR(render_hard_seam());
   }
 
   // The fused remap leaves a pixel that maps outside its frame transparent, which is the one
   // thing it does differently from the reference remap; see RemapSource.
   if (detail3::alpha_blend_remaps<T_pipeline, T_compute, T_input>(stitch_context)) {
-    const std::array<const CudaMat<T_input>*, 3> inputs = {&inputImage0, &inputImage1, &inputImage2};
     CUDA_RETURN_IF_ERROR(
         detail3::blend_alpha_remapped(stitch_context, canvas_manager, inputs, /*outside_alpha=*/0, *canvas, stream));
     return std::move(canvas);

@@ -135,6 +135,48 @@ CudaStatusOr<bool> blend_soft(
   return canvas_holds_result;
 }
 
+// Which camera owns a canvas pixel under a hard seam, and where that camera's maps put the pixel,
+// are the same every frame, so the seam map's lone-tap table holds both and the remap reads a tap
+// and a frame pixel where it would read the seam map, two map entries and the pixel. Whether
+// this stitcher has the table and these frames are ones a tap can address; otherwise the seam is
+// rendered from the map and the maps. Shared by the reference and fused three-image paths.
+template <typename T_pipeline, typename T_compute, typename T_input>
+bool hard_seam_reads_taps(
+    const StitchingContext3<T_pipeline, T_compute>& stitch_context,
+    const std::array<const CudaMat<T_input>*, 3>& inputs) {
+  if constexpr (kHardSeamTaps<T_input, T_pipeline>) {
+    const std::array<CudaSurface<T_input>, 3> frames = {
+        inputs[0]->surface(), inputs[1]->surface(), inputs[2]->surface()};
+    return stitch_context.cudaHardSeamTaps != nullptr && hard_seam_taps_cover(frames.data(), 3);
+  } else {
+    return false;
+  }
+}
+
+// Writes every canvas pixel, black where no camera owns it or its owner has no source for it.
+template <typename T_pipeline, typename T_compute, typename T_input>
+CudaStatus render_hard_seam_from_taps(
+    const StitchingContext3<T_pipeline, T_compute>& stitch_context,
+    const std::array<const CudaMat<T_input>*, 3>& inputs,
+    CudaMat<T_pipeline>& canvas,
+    cudaStream_t stream) {
+  if constexpr (kHardSeamTaps<T_input, T_pipeline>) {
+    const std::array<CudaSurface<T_input>, 3> frames = {
+        inputs[0]->surface(), inputs[1]->surface(), inputs[2]->surface()};
+    return CudaStatus(
+        batched_remap_hard_seam_taps<T_input, T_pipeline>(
+            frames.data(),
+            3,
+            T_input{},
+            stitch_context.cudaHardSeamTaps->data(),
+            canvas.surface(),
+            stitch_context.batch_size(),
+            stream));
+  } else {
+    return CudaStatus(cudaErrorNotSupported, "This hard seam does not read a tap table for these pixel types");
+  }
+}
+
 // A blend that is one pass over the whole canvas - alpha, or a Laplacian of one level - can read
 // each camera through its remap maps instead of remapping it first: one kernel, a single camera
 // read at every pixel outside the seam bands, and no remap buffer written or read. The
@@ -328,6 +370,19 @@ CudaStitchPano3<T_pipeline, T_compute>::CudaStitchPano3(
     stitch_context_->remap_2_y = std::make_unique<CudaMat<uint16_t>>(masks.img2_row);
   };
 
+  // The hard-seam map and its lone-tap table: camera i owns the pixels labelled i.
+  const auto upload_hard_seam = [&]() {
+    stitch_context_->cudaBlendHardSeam = std::make_unique<CudaMat<unsigned char>>(seam_indexed);
+    if constexpr (kHardSeamTapsInto<T_pipeline>) {
+      stitch_context_->cudaHardSeamTaps = upload_hard_seam_taps(
+          seam_indexed,
+          {0, 1, 2},
+          {masks.img0_col, masks.img1_col, masks.img2_col},
+          {masks.img0_row, masks.img1_row, masks.img2_row},
+          canvas_manager_->canvas_positions());
+    }
+  };
+
   if (!stitch_context_->is_hard_seam()) {
     cv::Mat seam_index_for_blend = seam_indexed;
 
@@ -388,7 +443,7 @@ CudaStitchPano3<T_pipeline, T_compute>::CudaStitchPano3(
         blend_roi_canvas_ = {};
       }
       if (minimizes_blend()) {
-        stitch_context_->cudaBlendHardSeam = std::make_unique<CudaMat<unsigned char>>(seam_indexed);
+        upload_hard_seam();
         seam_index_for_blend = seam_indexed(blend_roi_canvas_);
         if (!feather_weights_full.empty()) {
           feather_weights_full = feather_weights_full(blend_roi_canvas_).clone();
@@ -452,7 +507,7 @@ CudaStitchPano3<T_pipeline, T_compute>::CudaStitchPano3(
   } else {
     upload_remappers();
     // Hard-seam: single channel
-    stitch_context_->cudaBlendHardSeam = std::make_unique<CudaMat<unsigned char>>(seam_indexed);
+    upload_hard_seam();
   }
 }
 
@@ -557,11 +612,16 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano3<T_pipeline, T
   const std::array<const CudaMat<uint16_t>*, 3> remap_y = {
       stitch_context.remap_0_y.get(), stitch_context.remap_1_y.get(), stitch_context.remap_2_y.get()};
 
-  if (stitch_context.is_hard_seam() || stitch_context.minimizes_blend) {
+  // The per-camera launches below write only the pixels each camera owns and has a source for,
+  // so the canvas is cleared first. The tapped hard seam writes every pixel and needs no clear.
+  const bool hard_seam_taps = detail3::hard_seam_reads_taps<T_pipeline, T_compute, T_input>(stitch_context, inputs);
+  if ((stitch_context.is_hard_seam() || stitch_context.minimizes_blend) && !hard_seam_taps) {
     CUDA_RETURN_IF_ERROR(cudaMemsetAsync(canvas->data(), 0, canvas->size(), stream));
   }
 
   const auto render_hard_seam = [&]() -> CudaStatus {
+    if (hard_seam_taps)
+      return detail3::render_hard_seam_from_taps(stitch_context, inputs, *canvas, stream);
     for (size_t i = 0; i < inputs.size(); ++i) {
       CudaStatus status = remap_to_surface_for_hard_seam(
           *inputs[i],

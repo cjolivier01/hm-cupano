@@ -20,6 +20,11 @@ namespace hm {
 namespace pano {
 namespace cuda {
 
+namespace detail2 {
+// The label each camera owns in the two-camera seam map: image 1's pixels are 1, image 2's are 0.
+inline constexpr std::array<unsigned char, 2> kSeamLabels = {1, 0};
+} // namespace detail2
+
 template <typename T_pipeline, typename T_compute>
 CudaStitchPano<T_pipeline, T_compute>::CudaStitchPano(
     int batch_size,
@@ -88,6 +93,19 @@ CudaStitchPano<T_pipeline, T_compute>::CudaStitchPano(
   full_seam = full_seam.clone();
   cv::Mat blend_seam = full_seam;
 
+  // The hard-seam map and its lone-tap table.
+  const auto upload_hard_seam = [&]() {
+    stitch_context_->cudaBlendHardSeam = std::make_unique<CudaMat<unsigned char>>(full_seam);
+    if constexpr (kHardSeamTapsInto<T_pipeline>) {
+      stitch_context_->cudaHardSeamTaps = upload_hard_seam_taps(
+          full_seam,
+          {detail2::kSeamLabels[0], detail2::kSeamLabels[1]},
+          {masks.img1_col, masks.img2_col},
+          {masks.img1_row, masks.img2_row},
+          canvas_manager_->canvas_positions());
+    }
+  };
+
   // Two-image seam labels double as blend weights: label 1 owns image 1, label 0 owns image 2, and
   // the kernel computes m*image1 + (1-m)*image2. Order the feather inputs to match, so channel 1 is
   // image 1's weight.
@@ -148,7 +166,7 @@ CudaStitchPano<T_pipeline, T_compute>::CudaStitchPano(
     }
 
     if (minimizes_blend()) {
-      stitch_context_->cudaBlendHardSeam = std::make_unique<CudaMat<unsigned char>>(full_seam);
+      upload_hard_seam();
       blend_seam = full_seam(blend_roi_canvas_).clone();
       if (!feather_weight_full.empty()) {
         feather_weight_full = feather_weight_full(blend_roi_canvas_).clone();
@@ -214,7 +232,7 @@ CudaStitchPano<T_pipeline, T_compute>::CudaStitchPano(
     }
   } else {
     assert(full_seam.type() == CV_8U);
-    stitch_context_->cudaBlendHardSeam = std::make_unique<CudaMat<unsigned char>>(full_seam);
+    upload_hard_seam();
   }
 }
 
@@ -313,8 +331,26 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
   // No canvas clear: the fused hard-seam remap writes every canvas pixel, including the ones no
   // camera owns. Running it as one launch over the canvas rather than one per camera over that
   // camera's remap grid also visits fewer pixels in total, because the grids overlap.
+  //
+  // Which camera owns a pixel and where its maps put the pixel are the same every frame, so the
+  // seam map's lone-tap table holds both, and the remap reads a tap and a frame pixel where it
+  // would read the seam map, two map entries and the pixel. Frames too large for a tap to
+  // address go by the seam map and the maps.
   const auto render_hard_seam = [&]() -> CudaStatus {
-    constexpr std::array<unsigned char, 2> kSeamLabels = {1, 0};
+    if constexpr (kHardSeamTaps<T_input, T_pipeline>) {
+      const std::array<CudaSurface<T_input>, 2> frames = {inputs[0]->surface(), inputs[1]->surface()};
+      if (stitch_context.cudaHardSeamTaps && hard_seam_taps_cover(frames.data(), 2)) {
+        return CudaStatus(
+            batched_remap_hard_seam_taps<T_input, T_pipeline>(
+                frames.data(),
+                2,
+                default_pixel,
+                stitch_context.cudaHardSeamTaps->data(),
+                canvas->surface(),
+                stitch_context.batch_size(),
+                stream));
+      }
+    }
     std::array<HardSeamSource<T_input>, 2> sources{};
     for (size_t i = 0; i < inputs.size(); ++i) {
       sources[i].src = inputs[i]->surface();
@@ -324,7 +360,7 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
       sources[i].offsetY = canvas_manager.canvas_positions()[i].y;
       sources[i].remapW = remap_x[i]->width();
       sources[i].remapH = remap_x[i]->height();
-      sources[i].label = kSeamLabels[i];
+      sources[i].label = detail2::kSeamLabels[i];
     }
     const cudaError_t cuerr = batched_remap_hard_seam_kernel_2<T_input, T_pipeline>(
         sources[0],

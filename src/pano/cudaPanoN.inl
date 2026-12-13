@@ -3,6 +3,7 @@
 #include <opencv2/imgproc.hpp>
 #include <algorithm>
 #include <cmath>
+#include <numeric>
 #include <optional>
 #include <type_traits>
 
@@ -92,9 +93,20 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
   // the end of this constructor.
   cv::Mat lone_tap_mask;
 
+  // The hard-seam map and its lone-tap table: camera i owns the pixels labelled i.
+  const auto upload_hard_seam = [&]() {
+    stitch_context_->cudaBlendHardSeam = std::make_unique<CudaMat<unsigned char>>(seam_index_padded);
+    if constexpr (kHardSeamTapsInto<T_pipeline>) {
+      std::vector<unsigned char> camera_labels(n);
+      std::iota(camera_labels.begin(), camera_labels.end(), static_cast<unsigned char>(0));
+      stitch_context_->cudaHardSeamTaps = upload_hard_seam_taps(
+          seam_index_padded, camera_labels, masks.img_col, masks.img_row, canvas_manager_->canvas_positions());
+    }
+  };
+
   // Seam mask setup
   if (stitch_context_->is_hard_seam()) {
-    stitch_context_->cudaBlendHardSeam = std::make_unique<CudaMat<unsigned char>>(seam_index_padded);
+    upload_hard_seam();
   } else {
     // Soft seam mask as base scalars [H x W x N], optionally cropped to the blend ROI.
     //
@@ -130,8 +142,6 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
 
     cv::Mat seam_index_for_blend = seam_index_padded;
     if (minimize_blend_) {
-      stitch_context_->cudaBlendHardSeam = std::make_unique<CudaMat<unsigned char>>(seam_index_padded);
-
       // The crossfade spans radius/2 either side of the seam, so the write ROI must cover it.
       const int feather_pad =
           blend.mode == BlendMode::kAlpha ? static_cast<int>(std::ceil(feather_roi_radius_px / 2.0f)) + 1 : 0;
@@ -173,6 +183,10 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
               blend_roi::remap_roi(canvas_manager_->canvas_positions()[i], masks.img_col[i].size(), blend_roi_canvas_);
         }
       }
+      // The hard baseline is rendered only under a blend that did minimize; one that fell back to
+      // the whole canvas never reads the seam map or its table.
+      if (minimizes_blend())
+        upload_hard_seam();
     }
 
     // Either a one-hot CV_8U partition or the CV_32F feathered field; both convert below.
@@ -679,12 +693,31 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPanoN<T_pipeline, T
 
   const T_input default_pixel = T_input{};
 
-  if (stitch_context_->is_hard_seam()) {
-    // No canvas clear: batched_remap_hard_seam_kernel_n writes every canvas pixel, black where
-    // the owning camera has no valid source.
+  // The fused hard-seam remap over the whole canvas. No canvas clear: either kernel writes every
+  // canvas pixel, black where the owning camera has no valid source.
+  //
+  // Which camera owns a pixel and where its maps put the pixel are the same every frame, so the
+  // seam map's lone-tap table holds both, and the remap reads a tap and a frame pixel where it
+  // would read the seam map, the camera's grid, two map entries and the pixel. That kernel takes
+  // the frames by value; the one that goes by the seam map and the maps, which is the one for
+  // frames too large for a tap to address, reads them from a device array uploaded every frame.
+  const auto render_hard_seam = [&]() -> CudaStatus {
     std::vector<CudaSurface<T_input>> h_inputs(stitch_context_->n_images);
     for (int i = 0; i < stitch_context_->n_images; ++i) {
       h_inputs[i] = inputs[i]->surface();
+    }
+    if constexpr (kHardSeamTaps<T_input, T_pipeline>) {
+      if (stitch_context_->cudaHardSeamTaps && hard_seam_taps_cover(h_inputs.data(), stitch_context_->n_images)) {
+        return CudaStatus(
+            batched_remap_hard_seam_taps<T_input, T_pipeline>(
+                h_inputs.data(),
+                stitch_context_->n_images,
+                default_pixel,
+                stitch_context_->cudaHardSeamTaps->data(),
+                canvas->surface(),
+                stitch_context_->batch_size(),
+                stream));
+      }
     }
     auto cuerr = cudaMemcpyAsync(
         reinterpret_cast<CudaSurface<T_input>*>(stitch_context_->d_input_surfaces.get()),
@@ -695,20 +728,22 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPanoN<T_pipeline, T
     if (cuerr != cudaSuccess)
       return CudaStatus(cuerr);
 
-    cuerr = batched_remap_hard_seam_kernel_n<T_input, T_pipeline>(
-        reinterpret_cast<CudaSurface<T_input>*>(stitch_context_->d_input_surfaces.get()),
-        stitch_context_->d_remap_x_ptrs.get(),
-        stitch_context_->d_remap_y_ptrs.get(),
-        stitch_context_->d_offsets.get(),
-        stitch_context_->d_remap_sizes.get(),
-        stitch_context_->n_images,
-        stitch_context_->cudaBlendHardSeam->data(),
-        canvas->surface(),
-        stitch_context_->batch_size(),
-        stream);
-    if (cuerr != cudaSuccess)
-      return CudaStatus(cuerr);
+    return CudaStatus(
+        batched_remap_hard_seam_kernel_n<T_input, T_pipeline>(
+            reinterpret_cast<CudaSurface<T_input>*>(stitch_context_->d_input_surfaces.get()),
+            stitch_context_->d_remap_x_ptrs.get(),
+            stitch_context_->d_remap_y_ptrs.get(),
+            stitch_context_->d_offsets.get(),
+            stitch_context_->d_remap_sizes.get(),
+            stitch_context_->n_images,
+            stitch_context_->cudaBlendHardSeam->data(),
+            canvas->surface(),
+            stitch_context_->batch_size(),
+            stream));
+  };
 
+  if (stitch_context_->is_hard_seam()) {
+    CUDA_RETURN_IF_ERROR(render_hard_seam());
     return std::move(canvas);
   }
 
@@ -732,32 +767,8 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPanoN<T_pipeline, T
 
     // First fill the entire canvas using a fused hard-seam remap. This gives a correct baseline outside the
     // soft seam ROI at much lower cost than remapping N full-frame buffers.
-    std::vector<CudaSurface<T_input>> h_inputs(stitch_context_->n_images);
-    for (int i = 0; i < stitch_context_->n_images; ++i) {
-      h_inputs[i] = inputs[i]->surface();
-    }
-    auto cuerr = cudaMemcpyAsync(
-        reinterpret_cast<CudaSurface<T_input>*>(stitch_context_->d_input_surfaces.get()),
-        h_inputs.data(),
-        static_cast<size_t>(stitch_context_->n_images) * sizeof(CudaSurface<T_input>),
-        cudaMemcpyHostToDevice,
-        stream);
-    if (cuerr != cudaSuccess)
-      return CudaStatus(cuerr);
-
-    cuerr = batched_remap_hard_seam_kernel_n<T_input, T_pipeline>(
-        reinterpret_cast<CudaSurface<T_input>*>(stitch_context_->d_input_surfaces.get()),
-        stitch_context_->d_remap_x_ptrs.get(),
-        stitch_context_->d_remap_y_ptrs.get(),
-        stitch_context_->d_offsets.get(),
-        stitch_context_->d_remap_sizes.get(),
-        stitch_context_->n_images,
-        stitch_context_->cudaBlendHardSeam->data(),
-        canvas->surface(),
-        stitch_context_->batch_size(),
-        stream);
-    if (cuerr != cudaSuccess)
-      return CudaStatus(cuerr);
+    CUDA_RETURN_IF_ERROR(render_hard_seam());
+    cudaError_t cuerr = cudaSuccess;
 
     // Remap only each image's intersection with the blend ROI into the compute buffers.
     for (int i = 0; i < stitch_context_->n_images; ++i) {

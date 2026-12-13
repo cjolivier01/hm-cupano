@@ -726,6 +726,14 @@ inline constexpr bool kHardSeamTaps =
 #endif
 
 /**
+ * @brief Whether any frames a stitcher that writes `T_output` canvases is handed can take that
+ *        route: frames of the canvas's own pixel type, or packed Rgb10A2. A stitcher builds the
+ *        table only then; any other would upload four bytes a canvas pixel and never read them.
+ */
+template <typename T_output>
+inline constexpr bool kHardSeamTapsInto = kHardSeamTaps<T_output, T_output> || kHardSeamTaps<Rgb10A2, T_output>;
+
+/**
  * @brief Uploads the lone-tap table of a hard-seam map over cameras with these remap maps, for
  *        batched_remap_hard_seam_taps().
  *
