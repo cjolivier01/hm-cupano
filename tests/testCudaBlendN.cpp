@@ -44,7 +44,7 @@ struct Options {
 };
 
 template <typename T_input, typename T_pipeline, typename T_compute>
-int run(
+int stitch_and_time(
     const Options& options,
     const std::vector<cv::Mat>& imgs_cv,
     const hm::pano::ControlMasksN& control_masks,
@@ -86,8 +86,10 @@ int run(
   canvas.put(blendedCanvasResult.ConsumeValueOrDie());
 
   cudaStreamSynchronize(stream);
-  // The frame that finds the scratch as the allocator left it. With --perf the hash printed at the
-  // end is of the last frame instead, which finds it as the frame before left it.
+  // The frame that finds the scratch as the allocator left it. With --perf the hash printed after
+  // the loop is of the last frame instead, which finds it as the frame before left it. That frame
+  // was this same one, so the two hashes differ only if what a frame leaves behind changes the
+  // next stitch of the same picture; see hash_after_another_frame.
   if (options.canvas_hash) {
     std::cout << "First canvas hash: " << std::hex << hm::bench::canvas_hash(canvas.latest()) << std::dec << std::endl;
   }
@@ -116,8 +118,10 @@ int run(
   }
 
   // Dumped after the timing loop, not before it: with --perf this writes the steady-state frame
-  // rather than the first one, which is what catches scratch a later frame inherits from an
-  // earlier one. Without --perf there is only ever one frame and nothing changes.
+  // rather than the first one. The loop repeats one frame, so this catches inherited scratch that
+  // builds up, such as a pyramid that takes in its own last output and drifts. It cannot catch a
+  // stale pixel that is handed through as it is: left by the same picture, it is the pixel this
+  // frame should have anyway. Without --perf there is only ever one frame and nothing changes.
   if (!options.output.empty())
     cv::imwrite(options.output, hm::bench::to_writable_mat(canvas.latest().download()));
   if (options.canvas_hash) {
@@ -125,6 +129,69 @@ int run(
   }
 
   return cudaSuccess;
+}
+
+// The third --canvas-hash line: the frame above, stitched after a different one. A stale pixel
+// that survives into the next frame is invisible while every frame is the same picture, and one
+// that is never rewritten stays the first frame's for good, so stitching another frame and then
+// this one again on the stitcher above would still come out right. This takes a second stitcher,
+// built the same way, whose first frame is the other one. A correct stitcher prints the first
+// frame's hash again.
+template <typename T_input, typename T_pipeline, typename T_compute>
+int hash_after_another_frame(
+    const Options& options,
+    const std::vector<cv::Mat>& imgs_cv,
+    const hm::pano::ControlMasksN& control_masks,
+    cudaStream_t stream) {
+  hm::pano::cuda::CudaStitchPanoN<T_pipeline, T_compute> pano(
+      options.batch_size,
+      options.blend_settings,
+      control_masks,
+      /*minimize_blend=*/options.minimize_blend != 0,
+      /*quiet=*/true,
+      /*max_output_width=*/0,
+      /*compact_workspace=*/options.compact_workspace != 0);
+  if (!pano.status().ok()) {
+    std::cerr << pano.status().message() << std::endl;
+    return pano.status().code();
+  }
+
+  hm::bench::Canvas<T_pipeline> canvas(
+      options.borrow_output != 0, pano.batch_size(), pano.canvas_width(), pano.canvas_height());
+  for (const bool other : {true, false}) {
+    std::vector<std::unique_ptr<hm::CudaMat<T_input>>> inputs;
+    std::vector<const hm::CudaMat<T_input>*> input_ptrs;
+    for (int i = 0; i < options.num_images; ++i) {
+      const cv::Mat bgr = other ? hm::bench::other_frame(imgs_cv[i]) : imgs_cv[i];
+      inputs.emplace_back(
+          std::make_unique<hm::CudaMat<T_input>>(as_batch(hm::bench::to_input_mat<T_input>(bgr), options.batch_size)));
+      input_ptrs.push_back(inputs.back().get());
+    }
+    auto result = pano.process(input_ptrs, stream, canvas.take(), canvas.borrow());
+    if (!result.ok()) {
+      std::cerr << result.status().message() << std::endl;
+      return result.status().code();
+    }
+    canvas.put(result.ConsumeValueOrDie());
+    cudaStreamSynchronize(stream);
+  }
+  std::cout << "Canvas hash after another frame: " << std::hex << hm::bench::canvas_hash(canvas.latest()) << std::dec
+            << std::endl;
+  return cudaSuccess;
+}
+
+template <typename T_input, typename T_pipeline, typename T_compute>
+int run(
+    const Options& options,
+    const std::vector<cv::Mat>& imgs_cv,
+    const hm::pano::ControlMasksN& control_masks,
+    cudaStream_t stream) {
+  // One stitcher at a time: the first is gone, and its workspace with it, before the second is built.
+  const int rc = stitch_and_time<T_input, T_pipeline, T_compute>(options, imgs_cv, control_masks, stream);
+  if (rc != cudaSuccess || !options.canvas_hash) {
+    return rc;
+  }
+  return hash_after_another_frame<T_input, T_pipeline, T_compute>(options, imgs_cv, control_masks, stream);
 }
 
 int dispatch(

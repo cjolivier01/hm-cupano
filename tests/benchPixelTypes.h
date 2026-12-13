@@ -111,6 +111,15 @@ inline cv::Mat to_input_mat<Rgb10A2>(const cv::Mat& bgr) {
   return packed;
 }
 
+// A second frame for --canvas-hash: the picture inverted, so that every channel of every pixel
+// differs from the first frame's whatever the picture is. Flipping or shifting it would leave a
+// flat area, or a channel that only varies the other way, as it was.
+inline cv::Mat other_frame(const cv::Mat& bgr) {
+  cv::Mat inverted;
+  cv::bitwise_not(bgr, inverted);
+  return inverted;
+}
+
 // cv::imwrite cannot write CV_16F. Bring a half canvas back to 8-bit so `--output` produces a
 // PNG for every variant. That rounds, so two half canvases with the same PNG need not be the same
 // canvas; canvas_hash() is for that question.
