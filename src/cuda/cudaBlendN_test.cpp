@@ -336,9 +336,11 @@ TEST(CudaBlendNTest, MaskCachePreservesDynamicMaskCompatibility) {
       cudaSuccess);
   expect_output(100.0f);
 
+#if GPU_BACKEND_CUDA || GPU_BACKEND_HIP
   // A call the context refuses must not pass for the one that built the mask levels. The first
   // image is zero from here on, which honours an extent that leaves its last column out, so that
-  // extent has room to grow. d_mask1 now picks the second image and d_mask2 the third.
+  // extent has room to grow. d_mask1 now picks the second image and d_mask2 the third. The Vulkan
+  // backend takes no notice of the extents and refuses nothing, so this part is not its test.
   CUDA_CHECK(cudaMemset(d_image1, 0, h_image1.size() * sizeof(float)));
   CudaBatchLaplacianBlendContextN<float, N> refused(W, H, L, B);
   const ImageExtent narrow{0, 0, W - 1, H};
@@ -361,6 +363,7 @@ TEST(CudaBlendNTest, MaskCachePreservesDynamicMaskCompatibility) {
           d_images, d_mask2, d_output, refused, 0, /*cacheMaskPyramid=*/true)),
       cudaSuccess);
   expect_output(100.0f);
+#endif
 
   cudaFree(d_image1);
   cudaFree(d_image2);
