@@ -868,8 +868,14 @@ def test_a_script_has_its_work_done_by_a_loaded_server_and_takes_it_along(tmp_pa
     # with. The script puts its own checkout before them all, though the path names it, and
     # so has that one's cupano all the same. One that left a path that names its checkout as
     # it found it would have the other's.
-    named = [str(another), str(benchmark.REPO_ROOT), environment.get("PYTHONPATH", "")]
-    environment["PYTHONPATH"] = os.pathsep.join(filter(None, named))
+    #
+    # What this process was started with is handed on as this process read it. A `.` or an
+    # empty entry names the directory a process is in, and the script is started in the one
+    # that holds the other tifffile: it would import that one itself.
+    inherited = environment.get("PYTHONPATH")
+    inherited = inherited.split(os.pathsep) if inherited else []
+    named = [str(another), str(benchmark.REPO_ROOT), *map(os.path.abspath, inherited)]
+    environment["PYTHONPATH"] = os.pathsep.join(named)
     # What keeps a start directory off a module path is the script's to set.
     environment.pop("PYTHONSAFEPATH", None)
     sweep = subprocess.Popen(
@@ -892,9 +898,11 @@ def test_a_script_has_its_work_done_by_a_loaded_server_and_takes_it_along(tmp_pa
         # looks where PYTHONPATH says and, left to itself, in the directory it is started from
         # before anywhere else. Asked for a cupano it would have found the other checkout's,
         # and the work would have run that one. It would have found the start directory's
-        # tifffile, had the script not kept that directory off its path.
+        # tifffile, had the script not kept that directory off its path. The script's own is
+        # not that one: having the script's copy would then say nothing of the server.
         in_script, in_work = said.pop("origins")
         assert Path(in_script["cupano"]).parents[1] == benchmark.REPO_ROOT
+        assert elsewhere not in [Path(file).parent for file in in_script.values()]
         assert in_work == in_script
         # The result is of the script's own class. The process that made it was forked from a
         # server that was started with the library path the script was started with, and that
