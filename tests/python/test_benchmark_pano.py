@@ -4,6 +4,7 @@ import json
 import multiprocessing
 import os
 import re
+import select
 import signal
 import subprocess
 import sys
@@ -683,7 +684,11 @@ def test_a_script_has_its_work_done_by_a_loaded_server_and_takes_it_along(tmp_pa
         )
     )
     told = tmp_path / "child"
-    environment = {**benchmark.binary_environment(), "LD_LIBRARY_PATH": "/started/with"}
+    # A directory in front of the path this process started with, and not in its place: an
+    # interpreter that finds its libraries through that path has to find them still.
+    startup = benchmark.STARTUP_LD_LIBRARY_PATH
+    started_with = "/started/with" + (f":{startup}" if startup else "")
+    environment = {**benchmark.binary_environment(), "LD_LIBRARY_PATH": started_with}
     sweep = subprocess.Popen(
         [sys.executable, str(script), str(benchmark.REPO_ROOT / "scripts"), str(told)],
         cwd=benchmark.REPO_ROOT,
@@ -692,7 +697,11 @@ def test_a_script_has_its_work_done_by_a_loaded_server_and_takes_it_along(tmp_pa
         text=True,
     )
     try:
-        said = json.loads(sweep.stdout.readline())
+        # A script that hangs fails here, and so does one that ends without a line.
+        ready, _, _ = select.select([sweep.stdout], [], [], 120)
+        line = sweep.stdout.readline() if ready else ""
+        assert line, "the script printed no line: what it wrote to stderr says why"
+        said = json.loads(line)
         # The result is of the script's own class. The process that made it was forked from a
         # server that had the script's imports already, and that was started with the library
         # path the script was started with.
@@ -701,7 +710,7 @@ def test_a_script_has_its_work_done_by_a_loaded_server_and_takes_it_along(tmp_pa
             born_with=["cupano", "cv2", "torch"],
             here=[],
             forked_from_this=False,
-            started_with=["/started/with"],
+            started_with=[started_with],
         )
         # Now the script is killed while its work is under way. Nothing of it runs after that,
         # so the work has to end by itself: left alone it would finish its frames and then
