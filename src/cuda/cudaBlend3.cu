@@ -1351,8 +1351,8 @@ __global__ CUPANO_ORIN_LAUNCH_BOUNDS void FusedBatchedLaplacianBlendReconstructK
 // downsample averages its 2x2 blocks into level 1, and the kernel that produces level 0 reads one
 // pixel of it. Neither needs the image in a buffer. FusedBatchedDownsampleRemappedKernel3 gathers
 // the blocks through the maps, and the kernels below gather the pixel, so the three remap passes
-// and all three full-resolution buffers go, and every level above 0 is built and blended as
-// before.
+// and all three full-resolution buffers go. Every level above 1 is built, and every level above
+// 0 blended, as before.
 //
 // blend_laplacian_pixel3() for that level. Where the lone-tap table (kNoLoneTap, cudaTypes.h) has
 // a tap, the mask gives one camera all the weight and the tap says where in its frame the maps

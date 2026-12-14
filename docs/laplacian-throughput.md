@@ -233,26 +233,39 @@ medians of five runs of 100 frames.
 | Four cameras, half4, compact | 2.600 ms | 2.507 ms |
 | Four cameras, Rgb10A2 to half4, compact | 2.321 ms | 2.259 ms |
 
-Two cameras through the N-camera stitcher are 5.9 to 6.7% slower without the
-bound in a standard workspace and 2.6 to 3.8% in a compact one. Eleven levels
+Two cameras through the N-camera stitcher are 5.9 to 6.8% slower without the
+bound in a standard workspace and 2.5 to 3.8% in a compact one. Eleven levels
 lose the same milliseconds as three, on a longer frame. At 3840x2160 inputs and
 eleven levels a standard frame is 6.6 to 14.1% slower without it with three
 cameras and 3.9 to 4.5% with four. The half3 rows, whose kernels fit in 40
 registers already, stay within 0.6% either way at every size.
 
 The two- and three-camera kernels share their pixel functions with the flat
-kernels. The N-camera ones do not: `blend_laplacian_pixel_n_remapped()` repeats
-`blend_laplacian_pixel_n()` step for step. Sharing one body changed the code of
+kernels. The N-camera ones do not. `blend_laplacian_pixel_n_remapped()` repeats
+`blend_laplacian_pixel_n()` step for step, with the flat function's upsample
+geometry and its Laplacian of one contributor in `upsample_taps_n()` and
+`laplacian_pixel_n()`, and `FusedBatchedDownsampleRemappedKernelN` repeats the
+body of `FusedBatchedDownsampleKernelN`. Sharing one body changed the code of
 34 flat N kernels, and their launch bounds were chosen from timings of the code
-they had, so the flat text is untouched and the two functions have to be edited
-together. `cudaBlend_test` compares their output byte for byte.
+they had, so the flat text is untouched and each of those four has to be edited
+with the flat code it repeats. `cudaBlend_test` compares their output byte for
+byte.
 
 A two- or three-camera blend context latches its level-0 pointers on the first
 call. It therefore serves flat calls or gathered ones, whichever came first, and
 returns `cudaErrorInvalidValue` to the other kind. The N context binds level 0
 on every call and takes both. A compact context has no level-0 image to blend
 into when the cameras are gathered, so these entry points take one canvas-sized
-scratch buffer for it. A standard workspace ignores that argument.
+scratch buffer for it. A standard workspace ignores that argument, and so does
+a compact one of one level, which is a single pass. That is the level count the
+image has room for: the three-camera and N contexts lower theirs when the
+levels are sized, and a first blend reads `levelsThatFit()` before that.
+
+A context's levels are sized for one channel count, by a request ahead, by the
+first reference blend or by `cudaBatchedLaplacianBlendOptimized3()`, and every
+entry point that takes a context and a count returns `cudaErrorInvalidValue`
+for another: the blends, `allocateLevels()` and
+`cudaMaterializeLaplacianPyramids()`.
 
 A stitcher on this route keeps no remapped frame, so there is nothing to rebuild
 a pyramid from afterwards. `CudaStitchPano::dump_soft_blend_pyramid(image1,

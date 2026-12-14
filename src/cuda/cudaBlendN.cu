@@ -171,8 +171,8 @@ __global__ void FusedBatchedDownsampleKernelN(
 // the frames and the full-resolution remapped images are never stored. remapped_pixel() returns
 // what the remap would have left in the buffer the other kernel reads, so the averages are the
 // same bits. The cameras arrive by value and are indexed by the counter of the unrolled loop only;
-// see BatchedBlendKernelN. Apart from the load the body is a copy of that kernel's, line for line,
-// and has to change with it.
+// see BatchedBlendKernelN. Apart from the load the body is a copy of
+// FusedBatchedDownsampleKernelN's, line for line, and has to change with it.
 template <typename T, typename F_T, int N_IMAGES, int CHANNELS, typename T_in>
 __global__ void FusedBatchedDownsampleRemappedKernelN(
     const RemapSources<T_in, N_IMAGES> images,
@@ -1218,7 +1218,8 @@ __global__ CUPANO_ORIN_LAUNCH_BOUNDS void FusedBatchedLaplacianBlendReconstructK
 // downsample averages its 2x2 blocks into level 1, and the kernel that produces level 0 reads one
 // pixel of it. Neither needs the image in a buffer. FusedBatchedDownsampleRemappedKernelN gathers
 // the blocks through the maps, and the kernels below gather the pixel, so the N_IMAGES remap
-// passes and full-resolution buffers go, and every level above 0 is built and blended as before.
+// passes and full-resolution buffers go. Every level above 1 is built, and every level above 0
+// blended, as before.
 // -----------------------------------------------------------------------------
 
 // Where the four low-resolution neighbours of one high-resolution pixel are, and what each weighs
