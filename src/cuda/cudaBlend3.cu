@@ -1467,11 +1467,12 @@ __global__ void FusedBatchedLaplacianBlendRemappedKernel3(
 // half-resolution levels under it. OUT is as for BatchedBlendKernel3.
 //
 // CUPANO_ORIN_LAUNCH_BOUNDS: left alone this kernel takes 48 registers at half4 from half4, 50
-// from Rgb10A2 and 57 or 58 at float4 from uchar4, which gives an Orin SM ten, nine and eight
-// resident blocks of the twelve it has room for. Held to 40 it spills - frames of 40 to 56 bytes -
-// and a frame of three levels still goes from 1.738 to 1.650 ms, from 1.575 to 1.451 ms and from
-// 2.063 to 1.826 ms, on an Orin at 4096x1024. The three-channel instantiations fit already and do
-// not move: 1.297 ms against 1.292.
+// from Rgb10A2 and, at float4 from uchar4, 57 where it writes a uchar4 canvas, as the frame timed
+// here does, and 58 where it stages the result in a float4 buffer. That gives an Orin SM ten, nine
+// and eight resident blocks of the twelve it has room for. Held to 40 it spills - frames of 40 to
+// 56 bytes - and a frame of three levels still goes from 1.738 to 1.650 ms, from 1.575 to 1.451 ms
+// and from 2.063 to 1.826 ms, on an Orin at 4096x1024. The three-channel instantiations fit
+// already and do not move: 1.297 ms against 1.292.
 template <typename T, typename F_T, int CHANNELS, typename OUT, typename T_in>
 __global__ CUPANO_ORIN_LAUNCH_BOUNDS void FusedBatchedLaplacianBlendReconstructRemappedKernel3(
     const RemapSource<T_in> image1,

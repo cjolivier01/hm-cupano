@@ -246,7 +246,10 @@ struct CudaBatchLaplacianBlendContext3 {
   std::array<std::vector<ImageExtent>, 3> levelExtents;
   hm::gpu::CudaStreamFence completion;
   size_t allocation_size{0}; ///< Total allocated device memory size (in bytes).
-  int allocatedChannels{0}; ///< Channels the level buffers are sized for; 0 before allocateLevels().
+  /// Channels the level buffers are sized for; 0 until allocateLevels() or
+  /// cudaBatchedLaplacianBlendOptimized3() has sized them. The optimized blender sets it together
+  /// with `initialized`, so non-zero without `initialized` means levels asked for ahead.
+  int allocatedChannels{0};
 
   std::vector<int> widths; ///< Width of images at each pyramid level.
   std::vector<int> heights; ///< Height of images at each pyramid level.

@@ -184,6 +184,18 @@ way. The pyramid is now held from construction and not from the first frame, so
 a program that builds a second stitcher before it drops the first holds two
 pyramids at that moment, where it held one until the new stitcher's first frame.
 
+A constructor that was refused a level still asks for the table, and can be
+given it. `allocateLevels()` stops at its first refusal, so that takes a refused
+buffer larger than the table's four bytes a canvas pixel: a level-1 image buffer
+from float4 at a batch of two or half4 at a batch of three, or the N-camera mask
+level from five cameras at float compute. With a batch of one and up to four
+cameras a refused level means a refused table. The first frame of a stitcher
+that was given it asks for the rest of the pyramid on a device that now holds
+the table too. If memory was released in between, enough for the levels without
+the table and not with it, that frame is refused a level and returns the error,
+where a stitcher that built no table and asked for its levels at the first frame
+stitched. The window is one table wide.
+
 The order ends with the constructor. A canvas that `process()` allocates, on
 every call, for a caller that hands it none and cannot be lent the workspace's
 is still asked for after the table. A device that had room for the table and has
@@ -204,18 +216,25 @@ file that carries it gets smaller all the same: nvcc stored the old image as it
 was and stores the new one compressed. `cuobjdump -xelf` shows what it unpacks
 to.
 
-On SM 8.7 the level-0 kernels need a few more registers than their flat twins.
-The two-camera ones are unbounded, as the flat ones are: at most 53 registers
-against 49 in a standard workspace, and 48 against 45 in a compact one. The
-three-camera standard kernel and both N-camera kernels keep
-`CUPANO_ORIN_LAUNCH_BOUNDS` and compile to 40 registers, at the price of deeper
-spill frames: up to 56 bytes for three cameras, where the flat kernel has 40,
-and up to 64 for N, where the flat ones have 24. Without the bound those
-kernels take up to 58 and 54 registers and have no frame beyond the 8 bytes of
-the alpha diagnostic, so the frames are spills and not copies of the camera
-table. The gathered downsample needs no more registers than the flat one (30 at
-most against 39). On SM 8.9, where nothing is bounded, no N-camera kernel has a
-stack frame.
+On SM 8.7 the level-0 kernels need about as many registers as their flat twins,
+and the count depends on where the result goes. The two-camera ones are
+unbounded, as the flat ones are. In a standard workspace the one that writes a
+uchar4 canvas, which is what a `uchar4` stitcher over `float4` runs into a
+canvas of the panorama's size, takes 47 registers where the flat kernel takes
+49. The one that stages the result in a float4 buffer takes 53 from uchar4
+frames and 51 from float4 frames, where the flat takes 48. In a compact
+workspace it is 48 against 45, from uchar4 frames. The three-camera standard
+kernel and both N-camera kernels keep `CUPANO_ORIN_LAUNCH_BOUNDS` and compile to
+40 registers, at the price of deeper spill frames: up to 56 bytes for three
+cameras, where the flat kernel has 40, and up to 64 for N, where the flat ones
+have 24. Without the bound those kernels take up to 58 and 54 registers and have
+no frame beyond the 8 bytes of the alpha diagnostic, so the frames are spills
+and not copies of the camera table. The uchar4 rows of the table below run
+instantiations that take fewer: 57 with three cameras and up to 51 with N where
+the kernel writes a uchar4 canvas, and up to 50 in a compact N workspace. The
+gathered downsample needs no more registers than the flat one (30 at most
+against 39). On SM 8.9, where nothing is bounded, no N-camera kernel has a stack
+frame.
 
 The bound on those three was timed on its own: the same build with and without
 it on the three kernels, on an Orin with 2048x1024 inputs and three levels,
@@ -232,13 +251,32 @@ medians of five runs of 100 frames.
 | Four cameras, uchar4 to float4, compact | 3.342 ms | 3.241 ms |
 | Four cameras, half4, compact | 2.600 ms | 2.507 ms |
 | Four cameras, Rgb10A2 to half4, compact | 2.321 ms | 2.259 ms |
+| Six cameras, uchar4 to float4, standard | 3.646 ms | 3.455 ms |
+| Six cameras, half4, standard | 3.266 ms | 3.080 ms |
+| Six cameras, Rgb10A2 to half4, standard | 2.816 ms | 2.686 ms |
+| Six cameras, uchar4 to float4, compact | 4.947 ms | 4.862 ms |
+| Six cameras, half4, compact | 3.869 ms | 3.845 ms |
+| Six cameras, Rgb10A2 to half4, compact | 3.433 ms | 3.349 ms |
+| Eight cameras, uchar4 to float4, standard | 5.319 ms | 4.657 ms |
+| Eight cameras, half4, standard | 4.410 ms | 4.177 ms |
+| Eight cameras, Rgb10A2 to half4, standard | 3.783 ms | 3.641 ms |
+| Eight cameras, uchar4 to float4, compact | 6.897 ms | 6.501 ms |
+| Eight cameras, half4, compact | 5.191 ms | 5.039 ms |
+| Eight cameras, Rgb10A2 to half4, compact | 4.607 ms | 4.481 ms |
 
 Two cameras through the N-camera stitcher are 5.9 to 6.8% slower without the
 bound in a standard workspace and 2.5 to 3.8% in a compact one. Eleven levels
 lose the same milliseconds as three, on a longer frame. At 3840x2160 inputs and
 eleven levels a standard frame is 6.6 to 14.1% slower without it with three
 cameras and 3.9 to 4.5% with four. The half3 rows, whose kernels fit in 40
-registers already, stay within 0.6% either way at every size.
+registers already, stay within 0.6% either way at every size and camera count.
+
+The six- and eight-camera rows are a later session of the same two builds. Over
+three and eleven levels the unbounded build is 4.0 to 6.1% slower with six
+cameras in a standard workspace and 3.6 to 14.2% with eight, and 0.6 to 2.7%
+and 2.3 to 6.1% in a compact one. Eight cameras have the deepest spill frames,
+and there they still cost less than the extra resident blocks give. Three, five
+and seven cameras through the N-camera kernels were not timed.
 
 The two- and three-camera kernels share their pixel functions with the flat
 kernels. The N-camera ones do not. `blend_laplacian_pixel_n_remapped()` repeats

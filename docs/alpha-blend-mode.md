@@ -287,8 +287,9 @@ takes a seam image that is not the canvas's size, is returned as it is, as the r
 returns it. A frame that
 staged or borrowed has written a buffer the remaps fill, and sets `blend_wrote_scratch` so that
 a frame that remaps afterwards clears that buffer first; no other frame on this route writes
-the workspace at all. With N cameras `cudaBlendOut` is a remap buffer only in a compact
-workspace, so only there is the flag set.
+the workspace at all, except a compact Laplacian of more than one level, which blends level 0
+into that buffer on every frame and sets the flag too. With N cameras `cudaBlendOut` is a remap
+buffer only in a compact workspace, so only there is the flag set.
 
 A Laplacian of one level has no pyramid either. It is `BatchedBlendKernel{,3,N}` over the hard
 mask, so it takes the same route, and with no seam band every pixel its camera maps has a tap.
