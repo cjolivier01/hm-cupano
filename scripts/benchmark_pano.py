@@ -323,7 +323,7 @@ def write_whole(path: Path, write: Callable[[Path], object]) -> None:
     An input is written only where it is missing, so one that an interrupted run left half
     written would be kept by every run after it. The 8K ones are 17 and 33 MB. The file beside
     it is this process's alone, so two sweeps that share a directory each rename a whole file.
-    cv2.imwrite() says False where it could not write, and a full disk can leave an empty file.
+    A writer that returns False could not write, and neither could one that left an empty file.
     """
     partial = path.with_name(f"partial.{os.uname().nodename}.{os.getpid()}.{path.name}")
     try:
@@ -333,6 +333,18 @@ def write_whole(path: Path, write: Callable[[Path], object]) -> None:
     except BaseException:
         partial.unlink(missing_ok=True)
         raise
+
+
+def write_encoded(path: Path, image: np.ndarray) -> None:
+    """Writes the file cv2.imwrite() would, and raises where the write fails.
+
+    imwrite() says True over a PNG whose last block did not fit the disk, a short file that
+    is not empty and that no reader takes. Python's own write raises there.
+    """
+    encoded, data = cv2.imencode(path.suffix, image)
+    if not encoded:
+        raise OSError(f"Could not encode {path}")
+    path.write_bytes(data)
 
 
 def write_position_tiff(
@@ -410,7 +422,7 @@ def prepare_benchmark_directory(
         image_path = base_directory / shared_image_name(index)
         if not image_path.exists():
             image = patterned_bgr(width, height, index)
-            write_whole(image_path, lambda path: cv2.imwrite(str(path), image))
+            write_whole(image_path, lambda path: write_encoded(path, image))
         map_x_path = base_directory / f"mapping_{index:04d}_x.tif"
         map_y_path = base_directory / f"mapping_{index:04d}_y.tif"
         if not map_x_path.exists() or not map_y_path.exists():
@@ -419,8 +431,8 @@ def prepare_benchmark_directory(
                 if warp
                 else (identity_map_x(width, height), identity_map_y(width, height))
             )
-            write_whole(map_x_path, lambda path: cv2.imwrite(str(path), map_x))
-            write_whole(map_y_path, lambda path: cv2.imwrite(str(path), map_y))
+            write_whole(map_x_path, lambda path: write_encoded(path, map_x))
+            write_whole(map_y_path, lambda path: write_encoded(path, map_y))
         position_path = base_directory / f"mapping_{index:04d}.tif"
         if not position_path.exists():
             position = (index * stride, y_offsets[index])
@@ -437,9 +449,7 @@ def prepare_benchmark_directory(
         # not cover it, leaving two thirds of the panorama black and disabling minimize_blend.
         seam = np.zeros((canvas_height, canvas_width), dtype=np.uint8)
         seam[:, stride + overlap // 2 :] = 255
-        write_whole(
-            base_directory / "seam_file.png", lambda path: cv2.imwrite(str(path), seam)
-        )
+        write_whole(base_directory / "seam_file.png", lambda path: write_encoded(path, seam))
         return base_directory
 
     directory = base_directory / (

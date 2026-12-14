@@ -5,6 +5,7 @@ import json
 import multiprocessing
 import os
 import re
+import resource
 import select
 import signal
 import subprocess
@@ -131,18 +132,47 @@ def test_a_write_that_fails_is_an_error_and_leaves_no_input_behind(tmp_path: Pat
         partial.write_bytes(b"half")
         return False
 
-    # cv2.imwrite() returns False where it could not write, and removes what it wrote or not.
+    # A writer that returns False could not write, whether it removed what it wrote or not.
     for writer in (refused, lambda partial: False):
         with pytest.raises(OSError, match=f"Could not write {path}"):
             benchmark.write_whole(path, writer)
         assert list(tmp_path.iterdir()) == []
-    # It can also say True over a file that holds nothing, as it did for a seam on a full disk.
+    # Neither could one that left a file that holds nothing, as cv2.imwrite() did for a seam
+    # on a full disk, saying True.
     with pytest.raises(OSError, match=f"Could not write {path}"):
         benchmark.write_whole(path, lambda partial: partial.touch())
     assert list(tmp_path.iterdir()) == []
-    # What the other writers return, None, is no failure.
+    # What the script's writers return, None, is no failure.
     benchmark.write_whole(path, lambda partial: partial.write_bytes(b"whole") and None)
     assert path.read_bytes() == b"whole"
+
+
+def test_an_input_that_lost_its_last_block_is_not_kept(tmp_path: Path) -> None:
+    # A disk that fills during the last block of a file. cv2.imwrite() says True there, over a
+    # PNG that is short and not empty, and no reader takes such a file.
+    config = benchmark.two_image_config()
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+
+    def prepare_with_room_for(size: int, root: Path) -> None:
+        # Python ignores SIGXFSZ, so a write past this size fails as one to a full disk does.
+        resource.setrlimit(resource.RLIMIT_FSIZE, (size, hard))
+        try:
+            with pytest.raises(OSError, match="File too large"):
+                benchmark.prepare_benchmark_directory(root, 256, 32, 128, config)
+        finally:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+
+    whole = benchmark.prepare_benchmark_directory(tmp_path / "whole", 256, 32, 128, config)
+    image = (whole / "left.png").stat().st_size
+    seam = (whole / "seam_file.png").read_bytes()
+    # The first camera's image, the first file of a new directory. It is kept once written,
+    # so a short one would be every later sweep's.
+    prepare_with_room_for(image - 100, tmp_path / "short")
+    assert [entry for entry in (tmp_path / "short").rglob("*") if not entry.is_dir()] == []
+    # The seam, which every sweep writes again, in a directory that has the rest.
+    prepare_with_room_for(len(seam) - 100, tmp_path / "whole")
+    assert (whole / "seam_file.png").read_bytes() == seam
+    assert not list(tmp_path.rglob("partial.*"))
 
 
 def test_two_sweeps_can_write_one_input_at_once(monkeypatch, tmp_path: Path) -> None:
