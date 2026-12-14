@@ -44,7 +44,8 @@ def test_default_sizes_end_with_uhd_and_match_the_makefile(monkeypatch) -> None:
     listed = " ".join(f"{width}x{height}" for width, height in sizes)
     assert f"'BENCHMARK_SIZES Override benchmark input sizes (default: {listed}).'" in makefile
     assert "@$(call run_pano_benchmark,$(BENCHMARK_SIZES))" in makefile
-    assert "--sizes $(1)" in makefile
+    macro = re.search(r"^define run_pano_benchmark\n(.*?)^endef$", makefile, re.S | re.M)
+    assert macro and "--sizes $(1)" in macro.group(1)
     # So does the README.
     readme = (benchmark.REPO_ROOT / "README.md").read_text()
     (said,) = [line for line in readme.splitlines() if line.startswith("The standard input sizes")]
