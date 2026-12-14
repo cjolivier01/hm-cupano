@@ -198,21 +198,26 @@ def test_inputs_are_the_files_opencv_and_tifffile_write(tmp_path: Path) -> None:
     # The script has OpenCV encode an input and writes the bytes itself, and has tifffile
     # write a position to memory. They have to be the files cv2.imwrite() and tifffile write:
     # inputs are compared across revisions byte for byte, and a sweep is not run again for a
-    # change that leaves them as they were. The image and the map are 2048x1024, more than
-    # one buffer of the PNG encoder and more rows than a strip of the TIFF one holds: an
-    # encoder parameter that only shows from there on leaves a 256x32 input as it was.
-    seam = np.zeros((1024, 3072), dtype=np.uint8)
-    seam[:, 1536:] = 255
-    inputs = {
-        "left.png": benchmark.patterned_bgr(2048, 1024, 0),
-        "mapping_0000_x.tif": benchmark.identity_map_x(2048, 1024),
-        "seam_file.png": seam,
-    }
-    for name, image in inputs.items():
-        assert benchmark.cv2.imwrite(str(tmp_path / f"opencv.{name}"), image)
-        benchmark.write_encoded(tmp_path / name, image)
-        same = (tmp_path / name).read_bytes() == (tmp_path / f"opencv.{name}").read_bytes()
-        assert same, f"{name} is not the file cv2.imwrite() writes"
+    # change that leaves them as they were. The image, the map and the seam are compared at
+    # two sizes, because an encoder parameter can leave one as it was. A strip of the TIFF
+    # encoder holds 16 rows of a map 256 wide and 2 of one 2048 wide, and a strip height set
+    # to what a width has anyway changes nothing there. The larger image is more than one
+    # buffer of the PNG encoder, so another buffer size shows in it; the smaller fits one.
+    for width, height in ((256, 32), (2048, 1024)):
+        directory = tmp_path / f"{width}x{height}"
+        directory.mkdir()
+        seam = np.zeros((height, 3 * width // 2), dtype=np.uint8)
+        seam[:, 3 * width // 4 :] = 255
+        inputs = {
+            "left.png": benchmark.patterned_bgr(width, height, 0),
+            "mapping_0000_x.tif": benchmark.identity_map_x(width, height),
+            "seam_file.png": seam,
+        }
+        for name, image in inputs.items():
+            assert benchmark.cv2.imwrite(str(directory / f"opencv.{name}"), image)
+            benchmark.write_encoded(directory / name, image)
+            same = (directory / name).read_bytes() == (directory / f"opencv.{name}").read_bytes()
+            assert same, f"{width}x{height}: {name} is not the file cv2.imwrite() writes"
     # A camera's position, against tifffile handed a file and the script's arguments.
     tifffile.imwrite(
         tmp_path / "tifffile.mapping_0000.tif",
