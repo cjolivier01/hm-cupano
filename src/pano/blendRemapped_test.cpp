@@ -48,6 +48,8 @@ struct State {
   std::mutex mutex;
   bool watching = false;
   size_t limit = 0, held = 0;
+  // The first request, counted from the start of the watch, from which no ordered one is given.
+  size_t no_levels_from = 0;
   std::vector<Request> journal;
   std::unordered_map<void*, size_t> given;
 };
@@ -67,7 +69,8 @@ cudaError_t request(void** pointer, size_t bytes, bool ordered, const Call& call
   bool refuse = false;
   {
     std::lock_guard<std::mutex> lock(s.mutex);
-    refuse = s.watching && (bytes > s.limit || s.held > s.limit - bytes);
+    refuse = s.watching &&
+        (bytes > s.limit || s.held > s.limit - bytes || (ordered && s.journal.size() >= s.no_levels_from));
   }
   const cudaError_t status = call(refuse ? size_t{1} << 60 : bytes);
   std::lock_guard<std::mutex> lock(s.mutex);
@@ -90,19 +93,21 @@ inline void released(void* pointer) {
     s.given.erase(it);
   }
 }
-// Records the requests made while it lives, and lets them hold no more than `limit` bytes at a
-// time.
+// A device with no room for another level of a pyramid and room for anything else: from the
+// `first`-th request of a watch on, every ordered request is refused. A constructor stops asking
+// for levels at the first one it is refused, so with `first` the place of a level in the journal
+// of an unlimited watch, a stitcher is built with the levels before that one, without the rest,
+// and with whatever it asks for after them.
+struct NoLevelsFrom {
+  size_t first;
+};
+// Records the requests made while it lives. It lets them hold no more than `limit` bytes at a
+// time, or refuses the levels a NoLevelsFrom names.
 class Watch {
  public:
-  explicit Watch(size_t limit = std::numeric_limits<size_t>::max()) {
-    State& s = state();
-    std::lock_guard<std::mutex> lock(s.mutex);
-    s.journal.clear();
-    s.given.clear();
-    s.held = 0;
-    s.limit = limit;
-    s.watching = true;
-  }
+  explicit Watch(size_t limit = std::numeric_limits<size_t>::max())
+      : Watch(limit, std::numeric_limits<size_t>::max()) {}
+  explicit Watch(NoLevelsFrom levels) : Watch(std::numeric_limits<size_t>::max(), levels.first) {}
   ~Watch() {
     std::lock_guard<std::mutex> lock(state().mutex);
     state().watching = false;
@@ -114,6 +119,18 @@ class Watch {
   size_t held() const {
     std::lock_guard<std::mutex> lock(state().mutex);
     return state().held;
+  }
+
+ private:
+  Watch(size_t limit, size_t no_levels_from) {
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.journal.clear();
+    s.given.clear();
+    s.held = 0;
+    s.limit = limit;
+    s.no_levels_from = no_levels_from;
+    s.watching = true;
   }
 };
 } // namespace device_requests
@@ -1701,19 +1718,24 @@ void expect_a_device_short_of_the_table_keeps_the_pyramid(
   expect_the_same_bytes<uchar4>(*short_of, *whole, cameras, run);
 }
 
-// A device that refuses a level while a stitcher is built. The constructor does not report it,
-// prints nothing and leaves no error behind, and the first frame asks again. On a device that
-// has room by then the stitcher gets the rest of its pyramid and blends the bytes of one that
-// never went short. On the same device it is refused again and returns that. What comes after
+// A device that refuses a level in the middle of a pyramid while a stitcher is built, and gives
+// it everything else: the levels before that one and the table, which is asked for after them.
+// The constructor does not report it, prints nothing and leaves no error behind, and the
+// stitcher comes up with part of its pyramid. The first frame asks for the rest, buffer by
+// buffer: the level that was refused has some of its buffers and not the others. On a device
+// that has room by then the stitcher gets them, in a frame that reads the cameras through the
+// table where the blend is over the whole canvas, and blends the bytes of one that never went
+// short. On a device that still has none it is refused again and returns that. What comes after
 // such a frame is the stitcher's own and older than the levels. The two- and three-camera
 // stitchers keep the first error a frame returns and return it for every frame from then on.
 // The N-camera stitcher keeps none: each frame asks again. `make` is () -> a stitcher, built
-// quiet.
+// quiet, and `gathers` whether its frames read the cameras through a lone-tap table.
 template <class Make, class Run>
 void expect_a_refused_level_fails_the_first_frame(
     const Make& make,
     const std::vector<Camera>& cameras,
     Run run,
+    bool gathers,
     bool keeps_the_error) {
   using Request = device_requests::Request;
   std::vector<Request> asked;
@@ -1724,18 +1746,34 @@ void expect_a_refused_level_fails_the_first_frame(
     asked = watch.journal();
   }
   ASSERT_TRUE(whole->status().ok()) << whole->status().message();
-  const auto level = std::find_if(asked.begin(), asked.end(), [](const Request& r) { return r.ordered; });
-  ASSERT_TRUE(level != asked.end());
-  // Room for everything up to the first level, and for half of that.
-  const size_t short_of_a_level = level->held + level->bytes / 2;
+  ASSERT_EQ(gathers, whole->blend_taps() != nullptr);
+  const size_t whole_pyramid = std::get<0>(whole->pyramid());
+  // The level in the middle of the ones the constructor asks for.
+  std::vector<size_t> levels;
+  for (size_t i = 0; i < asked.size(); ++i) {
+    if (asked[i].ordered)
+      levels.push_back(i);
+  }
+  ASSERT_GE(levels.size(), 3u);
+  const device_requests::NoLevelsFrom no_more{levels[levels.size() / 2]};
+  const auto refusals = [](const std::vector<Request>& journal) {
+    return std::count_if(journal.begin(), journal.end(), [](const Request& r) { return r.pointer == nullptr; });
+  };
   {
-    device_requests::Watch watch(short_of_a_level);
+    device_requests::Watch watch(no_more);
     relieved = make();
+    asked = watch.journal();
   }
   ASSERT_TRUE(relieved->status().ok()) << relieved->status().message();
-  EXPECT_LT(std::get<0>(relieved->pyramid()), std::get<0>(whole->pyramid()));
+  // One request refused: some of the pyramid, none of the levels after it, and the table.
+  EXPECT_EQ(refusals(asked), 1);
+  EXPECT_GT(std::get<0>(relieved->pyramid()), 0u);
+  EXPECT_LT(std::get<0>(relieved->pyramid()), whole_pyramid);
+  EXPECT_EQ(gathers, relieved->blend_taps() != nullptr);
   expect_the_same_bytes<uchar4>(*relieved, *whole, cameras, run);
-  EXPECT_EQ(std::get<0>(relieved->pyramid()), std::get<0>(whole->pyramid())) << "the frames did not ask for the rest";
+  EXPECT_EQ(std::get<0>(relieved->pyramid()), whole_pyramid) << "the frames did not ask for the rest";
+  // The frame that asked for the rest went by the table where there is one: nothing remapped.
+  EXPECT_EQ(relieved->scratch_needs_clear(), gathers);
   ASSERT_FALSE(::testing::Test::HasFatalFailure());
   // The frames and the canvas are the caller's, and are there before the device goes short.
   Frames<uchar4> inputs;
@@ -1743,7 +1781,7 @@ void expect_a_refused_level_fails_the_first_frame(
   ASSERT_FALSE(::testing::Test::HasFatalFailure());
   auto canvas = dirty_canvas(*whole);
   {
-    device_requests::Watch watch(short_of_a_level);
+    device_requests::Watch watch(no_more);
     testing::internal::CaptureStdout();
     testing::internal::CaptureStderr();
     refused = make();
@@ -1751,8 +1789,11 @@ void expect_a_refused_level_fails_the_first_frame(
     ASSERT_TRUE(refused->status().ok()) << refused->status().message();
     EXPECT_EQ(printed, "");
     EXPECT_EQ(cudaGetLastError(), cudaSuccess);
-    EXPECT_LT(std::get<0>(refused->pyramid()), std::get<0>(whole->pyramid()));
+    EXPECT_GT(std::get<0>(refused->pyramid()), 0u);
+    EXPECT_LT(std::get<0>(refused->pyramid()), whole_pyramid);
+    EXPECT_EQ(gathers, refused->blend_taps() != nullptr);
     EXPECT_FALSE(std::get<2>(refused->pyramid()));
+    const size_t part = std::get<0>(refused->pyramid());
     // The blend reports the refusal on stderr, which is kept out of this test's log: "out of
     // memory" reads there as a device that was full.
     testing::internal::CaptureStderr();
@@ -1761,6 +1802,7 @@ void expect_a_refused_level_fails_the_first_frame(
     ASSERT_FALSE(result.ok());
     EXPECT_EQ(result.status().code(), cudaErrorMemoryAllocation);
     EXPECT_FALSE(std::get<2>(refused->pyramid()));
+    EXPECT_EQ(std::get<0>(refused->pyramid()), part);
   }
   // The error is the caller's to clear, as after any call that failed.
   (void)cudaGetLastError();
@@ -1774,6 +1816,7 @@ void expect_a_refused_level_fails_the_first_frame(
   }
   EXPECT_TRUE(refused->status().ok()) << refused->status().message();
   expect_the_same_bytes<uchar4>(*refused, *whole, cameras, run);
+  EXPECT_EQ(std::get<0>(refused->pyramid()), whole_pyramid);
 }
 
 TEST(BlendRemappedTest, ADeviceShortOfATableKeepsThePyramid) {
@@ -1844,6 +1887,7 @@ TEST(BlendRemappedTest, AStitcherRefusedALevelFailsItsFirstFrame) {
             [&]() { return std::make_unique<Pano2<P, C>>(kBatch, blend, m, true, minimize, 0, compact); },
             rig.cameras,
             run_two,
+            /*gathers=*/!minimize,
             /*keeps_the_error=*/true);
       }
       for (bool fused : {false, true}) {
@@ -1854,6 +1898,7 @@ TEST(BlendRemappedTest, AStitcherRefusedALevelFailsItsFirstFrame) {
             [&]() { return std::make_unique<Pano3<P, C>>(kBatch, blend, m, true, 0, minimize, compact); },
             rig.cameras,
             run_three(fused),
+            /*gathers=*/!minimize,
             /*keeps_the_error=*/true);
       }
       {
@@ -1863,6 +1908,7 @@ TEST(BlendRemappedTest, AStitcherRefusedALevelFailsItsFirstFrame) {
             [&]() { return std::make_unique<PanoN<P, C>>(kBatch, blend, rig.masks, minimize, true, 0, compact); },
             rig.cameras,
             run_n,
+            /*gathers=*/!minimize,
             /*keeps_the_error=*/false);
       }
     }
