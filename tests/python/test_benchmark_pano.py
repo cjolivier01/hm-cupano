@@ -60,8 +60,10 @@ def test_default_sizes_end_with_uhd_and_match_the_makefile(monkeypatch) -> None:
     assert re.findall(r"\d+x\d+", said.split(". ")[0]) == listed.split()
 
 
-def test_default_pixel_types_match_the_makefile_and_the_readme() -> None:
-    pairs = " ".join(benchmark.PIXEL_TYPES)
+def test_default_pixel_types_match_the_makefile_and_the_readme(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["benchmark_pano.py"])
+    default = benchmark.parse_args().pixel_types
+    pairs = " ".join(default)
     # `make benchmark` always passes --pixel-types as well, so the Makefile's default is the
     # one it runs, and the help text of `make print_targets` repeats it.
     makefile = (benchmark.REPO_ROOT / "Makefile").read_text()
@@ -74,7 +76,7 @@ def test_default_pixel_types_match_the_makefile_and_the_readme() -> None:
     readme = (benchmark.REPO_ROOT / "README.md").read_text()
     sentence = r"once for each input/compute pair, (.*?) by default.*?only when (\S+) is among"
     said = re.search(sentence, readme)
-    assert said and re.findall(r"`(.+?)`", said.group(1)) == list(benchmark.PIXEL_TYPES)
+    assert said and re.findall(r"`(.+?)`", said.group(1)) == default
     assert said.group(2) == f"`{benchmark.PYTHON_PIXEL_TYPES}`"
 
 
