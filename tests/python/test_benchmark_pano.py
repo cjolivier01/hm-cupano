@@ -175,9 +175,8 @@ def test_an_input_that_lost_its_last_block_is_not_kept(tmp_path: Path) -> None:
     assert not list(tmp_path.rglob("partial.*"))
 
 
-def test_two_sweeps_can_write_one_input_at_once(monkeypatch, tmp_path: Path) -> None:
+def test_two_sweeps_can_write_one_input_at_once(tmp_path: Path) -> None:
     path = tmp_path / "seam_file.png"
-    another = os.getpid() + 1
     names = []
 
     def second_sweep(partial: Path) -> None:
@@ -187,11 +186,9 @@ def test_two_sweeps_can_write_one_input_at_once(monkeypatch, tmp_path: Path) -> 
     def first_sweep(partial: Path) -> None:
         names.append(partial.name)
         partial.write_bytes(b"half")
-        # Every sweep rewrites its seams, so another process on the same directory can write
-        # this one, start to finish, while this process is in the middle of it.
-        with monkeypatch.context() as patch:
-            patch.setattr(os, "getpid", lambda: another)
-            benchmark.write_whole(path, second_sweep)
+        # Every sweep rewrites its seams, so another sweep on the same directory can write
+        # this one, start to finish, while this sweep is in the middle of it.
+        benchmark.write_whole(path, second_sweep)
         assert path.read_bytes() == b"the second sweep's seam"
         partial.write_bytes(b"the first sweep's seam")
 
@@ -199,12 +196,11 @@ def test_two_sweeps_can_write_one_input_at_once(monkeypatch, tmp_path: Path) -> 
     # Each renamed a file of its own, whole, and the name is the last writer's.
     assert path.read_bytes() == b"the first sweep's seam"
     assert [entry.name for entry in tmp_path.iterdir()] == ["seam_file.png"]
-    # The extension stays last: OpenCV and tifffile choose the encoder by it.
-    host = os.uname().nodename
-    assert names == [
-        f"partial.{host}.{os.getpid()}.seam_file.png",
-        f"partial.{host}.{another}.seam_file.png",
-    ]
+    # No two writes share a name, and nothing of a name is the host's or the process's: two
+    # containers can have both alike. The extension stays last: OpenCV and tifffile choose
+    # the encoder by it.
+    assert len(set(names)) == 2
+    assert all(re.fullmatch(r"partial\.[0-9a-f]{16}\.seam_file\.png", name) for name in names)
 
 
 def test_two_sweeps_can_link_one_input_at_once(monkeypatch, tmp_path: Path) -> None:

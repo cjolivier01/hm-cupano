@@ -7,6 +7,7 @@ import json
 import multiprocessing
 import os
 import re
+import secrets
 import shutil
 import signal
 import subprocess
@@ -322,10 +323,11 @@ def write_whole(path: Path, write: Callable[[Path], object]) -> None:
 
     An input is written only where it is missing, so one that an interrupted run left half
     written would be kept by every run after it. The 8K ones are 17 and 33 MB. The file beside
-    it is this process's alone, so two sweeps that share a directory each rename a whole file.
-    A writer that returns False could not write, and neither could one that left an empty file.
+    it has a name no other write has, so two sweeps that share a directory each rename a whole
+    file, whatever host, container or process each is in. A writer that returns False could
+    not write, and neither could one that left an empty file.
     """
-    partial = path.with_name(f"partial.{os.uname().nodename}.{os.getpid()}.{path.name}")
+    partial = path.with_name(f"partial.{secrets.token_hex(8)}.{path.name}")
     try:
         if write(partial) is False or partial.stat().st_size == 0:
             raise OSError(f"Could not write {path}")
