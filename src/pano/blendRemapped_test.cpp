@@ -212,6 +212,15 @@ struct Pano2 : cuda::CudaStitchPano<P, C> {
     const auto& context = *this->stitch_context_->laplacian_blend_context;
     return {context.allocation_size, context.allocatedChannels != 0, context.initialized};
   }
+  // Where the blend context was told each camera can be non-zero, and where the blend's buffers
+  // sit on the canvas: its corner, or the corner of the region a minimized blend is over.
+  std::vector<ImageExtent> image_extents() const {
+    const auto& extents = this->stitch_context_->laplacian_blend_context->imageExtents;
+    return {extents.begin(), extents.end()};
+  }
+  cv::Point blend_origin() const {
+    return this->minimizes_blend() ? this->blend_roi_canvas().tl() : cv::Point(0, 0);
+  }
   // A blend context belongs to one route, so a stitcher sent down the other needs another.
   void swap_blend_context(Pano2& other) {
     std::swap(this->stitch_context_->laplacian_blend_context, other.stitch_context_->laplacian_blend_context);
@@ -256,6 +265,15 @@ struct Pano3 : cuda::CudaStitchPano3<P, C> {
   std::tuple<size_t, bool, bool> pyramid() const {
     const auto& context = *this->stitch_context_->laplacian_blend_context;
     return {context.allocation_size, context.allocatedChannels != 0, context.initialized};
+  }
+  // Where the blend context was told each camera can be non-zero, and where the blend's buffers
+  // sit on the canvas: its corner, or the corner of the region a minimized blend is over.
+  std::vector<ImageExtent> image_extents() const {
+    const auto& extents = this->stitch_context_->laplacian_blend_context->imageExtents;
+    return {extents.begin(), extents.end()};
+  }
+  cv::Point blend_origin() const {
+    return this->minimizes_blend() ? this->blend_roi_canvas().tl() : cv::Point(0, 0);
   }
   // A blend context belongs to one route, so a stitcher sent down the other needs another.
   void swap_blend_context(Pano3& other) {
@@ -312,6 +330,21 @@ struct PanoN : cuda::CudaStitchPanoN<P, C> {
             return {context.allocation_size, context.allocatedChannels != 0, context.initialized};
         },
         this->stitch_context_->laplacian_blend_context);
+  }
+  // Where the blend context was told each camera can be non-zero, and where the blend's buffers
+  // sit on the canvas: its corner, or the corner of the region a minimized blend is over.
+  std::vector<ImageExtent> image_extents() const {
+    return std::visit(
+        [](const auto& context) -> std::vector<ImageExtent> {
+          if constexpr (std::is_same_v<std::decay_t<decltype(context)>, std::monostate>)
+            return {};
+          else
+            return {context.imageExtents.begin(), context.imageExtents.end()};
+        },
+        this->stitch_context_->laplacian_blend_context);
+  }
+  cv::Point blend_origin() const {
+    return this->minimizes_blend() ? this->blend_roi_canvas().tl() : cv::Point(0, 0);
   }
   // The N-camera blend context takes either route's calls.
   void swap_blend_context(PanoN&) {}
@@ -1524,6 +1557,10 @@ TEST(BlendRemappedTest, NoTableFromMapsThatAreNotAsUploaded) {
 // there before the first frame and no frame asks for more, on either route and under a blend
 // that minimizes. `run` is as for expect_the_same_bytes(), and `in_context` whether the frames
 // blend in the context at all: one level over the whole canvas is a single pass that does not.
+//
+// Whichever route blends in the context first tells it where each camera can be non-zero: the
+// camera's grid, where the blend's buffers put it. A context told nothing builds every level
+// whole, which changes no byte and costs the time the extents are there to save.
 template <class Pano, class Run>
 void expect_the_pyramid_is_there_before_the_first_frame(
     Pano& pano,
@@ -1548,6 +1585,20 @@ void expect_the_pyramid_is_there_before_the_first_frame(
     ASSERT_TRUE(result.ok()) << result.status().message();
     ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
     EXPECT_EQ(pano.pyramid(), std::make_tuple(bytes, true, in_context)) << "frame=" << frame;
+  }
+  if (!in_context)
+    return;
+  const std::vector<ImageExtent> extents = pano.image_extents();
+  const cv::Point origin = pano.blend_origin();
+  EXPECT_EQ(pano.minimizes_blend(), origin != cv::Point(0, 0));
+  ASSERT_EQ(extents.size(), cameras.size());
+  for (size_t i = 0; i < cameras.size(); ++i) {
+    const Camera& c = cameras[i];
+    const int x = c.x - origin.x, y = c.y - origin.y;
+    EXPECT_EQ(
+        std::make_tuple(extents[i].x0, extents[i].y0, extents[i].x1, extents[i].y1),
+        std::make_tuple(x, y, x + c.grid_w, y + c.grid_h))
+        << "camera " << i;
   }
 }
 
@@ -1940,30 +1991,44 @@ TEST(BlendRemappedTest, LevelsAskedForAheadWaitForTheDefaultStream) {
   ASSERT_EQ(cudaSuccess, cudaStreamCreateWithFlags(&held, cudaStreamNonBlocking));
   ASSERT_EQ(cudaSuccess, cudaEventCreateWithFlags(&passed, cudaEventDisableTiming));
   Gate gate;
-  ASSERT_EQ(cudaSuccess, cudaLaunchHostFunc(held, wait_at_the_gate, &gate));
-  ASSERT_EQ(cudaSuccess, cudaEventRecord(passed, held));
-  // As a context's cleanup makes the default stream wait for the context's last blend.
-  ASSERT_EQ(cudaSuccess, cudaStreamWaitEvent(nullptr, passed, 0));
   std::atomic<bool> let_go{false};
-  std::thread opener([&] {
-    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  const auto open_the_gate = [&] {
     let_go = true;
     {
       std::lock_guard<std::mutex> lock(gate.mutex);
       gate.open = true;
     }
     gate.opened.notify_all();
+  };
+  std::thread opener;
+  // On every way out of this test the gate is opened, the opener joined and the held stream
+  // drained before `gate` goes. A host function left waiting at a gate that is gone would hold
+  // the default stream up for every test after this one, which would hang where this one failed.
+  struct Finally {
+    std::function<void()> then;
+    ~Finally() {
+      then();
+    }
+  } finally{[&] {
+    open_the_gate();
+    if (opener.joinable())
+      opener.join();
+    EXPECT_EQ(cudaSuccess, cudaStreamSynchronize(held));
+    EXPECT_EQ(cudaSuccess, cudaEventDestroy(passed));
+    EXPECT_EQ(cudaSuccess, cudaStreamDestroy(held));
+  }};
+  ASSERT_EQ(cudaSuccess, cudaLaunchHostFunc(held, wait_at_the_gate, &gate));
+  EXPECT_EQ(cudaSuccess, cudaEventRecord(passed, held));
+  // As a context's cleanup makes the default stream wait for the context's last blend.
+  EXPECT_EQ(cudaSuccess, cudaStreamWaitEvent(nullptr, passed, 0));
+  opener = std::thread([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    open_the_gate();
   });
-  {
-    CudaBatchLaplacianBlendContext<float> context(64, 48, 3, 1);
-    allocate_levels_ahead(context, 4);
-    EXPECT_TRUE(let_go.load()) << "the levels were handed back while the default stream was still waiting";
-    EXPECT_GT(context.allocation_size, 0u);
-    opener.join();
-  }
-  EXPECT_EQ(cudaSuccess, cudaStreamSynchronize(held));
-  EXPECT_EQ(cudaSuccess, cudaEventDestroy(passed));
-  EXPECT_EQ(cudaSuccess, cudaStreamDestroy(held));
+  CudaBatchLaplacianBlendContext<float> context(64, 48, 3, 1);
+  allocate_levels_ahead(context, 4);
+  EXPECT_TRUE(let_go.load()) << "the levels were handed back while the default stream was still waiting";
+  EXPECT_GT(context.allocation_size, 0u);
 }
 #endif
 
