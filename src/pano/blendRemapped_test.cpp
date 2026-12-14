@@ -2396,11 +2396,13 @@ TEST(HardSeamTapsTest, AHardSeamAskedToMinimizeIsAHardSeam) {
 // handed in.
 //
 // The map that is not as uploaded is a row map a row too tall. Where the blend minimizes it is
-// the map of a camera between the seams: a blend does not minimize over a rig where a camera
-// that owns pixels outside the seam region has maps of two sizes. Both cameras of a two-camera
-// rig own such pixels, so no minimized blend of two cameras gets here. The N-camera stitcher
-// takes its canvas height from the row maps, so its camera is one that stops short of the bottom
-// of the canvas by more than that row.
+// the map of a camera that owns nothing outside what the blend writes: a blend does not minimize
+// over a rig where a camera that owns pixels outside that region has maps of two sizes. With
+// three cameras and with four that is a camera between the seams. With two, both cameras of the
+// rig with its seam in the middle own such pixels, so the rig is the one with its seam by the
+// right edge (edge_seam_rig()), where what the blend writes runs to that edge and the second
+// camera owns nothing outside it. The N-camera stitcher takes its canvas height from the row
+// maps, so its camera is one that stops short of the bottom of the canvas by more than that row.
 TEST(HardSeamTapsTest, AStitcherOverMapsThatAreNotAsUploadedHasNoTable) {
   const auto taller = [](const cv::Mat& map) {
     cv::Mat out(map.rows + 1, map.cols, CV_16U, cv::Scalar(0));
@@ -2452,8 +2454,9 @@ TEST(HardSeamTapsTest, AStitcherOverMapsThatAreNotAsUploadedHasNoTable) {
   const SeamCase hard_seam{"hard seam", BlendSettings(0), false};
   for (const SeamCase& seam : {hard_seam, SeamCase{"minimized, three levels", BlendSettings(3), true}}) {
     SCOPED_TRACE(seam.name);
+    const Rig rig_of_two = seam.minimize ? edge_seam_rig(2) : warped_rig(2);
     const auto two = [&](bool table, bool quiet) {
-      ControlMasks m = two_camera_masks(rig_for(seam, 2).masks);
+      ControlMasks m = two_camera_masks(rig_of_two.masks);
       if (!table)
         m.img2_row = taller(m.img2_row);
       return std::make_unique<Pano2<uchar4, float4>>(kBatch, seam.blend, m, quiet, seam.minimize);
@@ -2470,8 +2473,7 @@ TEST(HardSeamTapsTest, AStitcherOverMapsThatAreNotAsUploadedHasNoTable) {
         m.img_row[1] = taller(m.img_row[1]);
       return std::make_unique<PanoN<uchar4, float4>>(kBatch, seam.blend, m, seam.minimize, quiet);
     };
-    if (!seam.minimize)
-      expect_it_says_so(two, seam, "CudaStitchPano: no hard-seam tap table");
+    expect_it_says_so(two, seam, "CudaStitchPano: no hard-seam tap table");
     expect_it_says_so(three, seam, "CudaStitchPano3: no hard-seam tap table");
     expect_it_says_so(four, seam, "CudaStitchPanoN: no hard-seam tap table");
   }
