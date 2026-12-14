@@ -20,6 +20,11 @@ namespace hm {
 namespace pano {
 namespace cuda {
 
+namespace detail2 {
+// The label each camera owns in the two-camera seam map: image 1's pixels are 1, image 2's are 0.
+inline constexpr std::array<unsigned char, 2> kSeamLabels = {1, 0};
+} // namespace detail2
+
 template <typename T_pipeline, typename T_compute>
 CudaStitchPano<T_pipeline, T_compute>::CudaStitchPano(
     int batch_size,
@@ -216,6 +221,31 @@ CudaStitchPano<T_pipeline, T_compute>::CudaStitchPano(
     assert(full_seam.type() == CV_8U);
     stitch_context_->cudaBlendHardSeam = std::make_unique<CudaMat<unsigned char>>(full_seam);
   }
+
+  // The hard-seam tap table, where this stitcher has a hard-seam map to render from and the map
+  // is the canvas's size (hard_seam_taps_would_fit()). It is the last thing this constructor asks
+  // the device for, after the seam map, the scratch buffers and mask of a blend that minimizes
+  // and the remap maps, none of whose allocations is checked (upload_hard_seam_taps()). That is
+  // the constructor's order: a canvas process() allocates for a caller that hands it none, and a
+  // Laplacian pyramid at its first blend, are still asked for after the table, and so is what
+  // dump_soft_blend_pyramid() allocates: the pyramids it rebuilds and, where it is handed frames,
+  // a canvas and a blend context of its own. No stitcher gets this table and the blend's: that
+  // one is for a blend of the whole canvas, this one for a hard seam or under a blend that
+  // minimizes. In each of the three stitchers the blend's is asked for first all the same.
+  if constexpr (kHardSeamTapsInto<T_pipeline>) {
+    if (stitch_context_->cudaBlendHardSeam) {
+      const bool fits = hard_seam_taps_would_fit(full_seam, canvas_width, canvas_height);
+      if (fits)
+        stitch_context_->cudaHardSeamTaps = upload_hard_seam_taps(
+            full_seam,
+            {detail2::kSeamLabels[0], detail2::kSeamLabels[1]},
+            {masks.img1_col, masks.img2_col},
+            {masks.img1_row, masks.img2_row},
+            canvas_manager_->canvas_positions());
+      if (!stitch_context_->cudaHardSeamTaps)
+        note_missing_tap_table("CudaStitchPano", "hard-seam tap", full_seam.size(), quiet, fits);
+    }
+  }
 }
 
 namespace tmp {
@@ -313,8 +343,27 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
   // No canvas clear: the fused hard-seam remap writes every canvas pixel, including the ones no
   // camera owns. Running it as one launch over the canvas rather than one per camera over that
   // camera's remap grid also visits fewer pixels in total, because the grids overlap.
+  //
+  // Which camera owns a pixel and where its maps put the pixel are the same every frame, so the
+  // seam map's lone-tap table holds both, and the remap reads a tap and a frame pixel where it
+  // would read the seam map, two map entries and the pixel. Frames too large for a tap to
+  // address go by the seam map and the maps, and so does a canvas that is not the table's size.
   const auto render_hard_seam = [&]() -> CudaStatus {
-    constexpr std::array<unsigned char, 2> kSeamLabels = {1, 0};
+    if constexpr (kHardSeamTaps<T_input, T_pipeline>) {
+      const std::array<CudaSurface<T_input>, 2> frames = {inputs[0]->surface(), inputs[1]->surface()};
+      if (hard_seam_taps_fit(stitch_context.cudaHardSeamTaps.get(), *canvas) &&
+          hard_seam_taps_cover(frames.data(), 2)) {
+        return CudaStatus(
+            batched_remap_hard_seam_taps<T_input, T_pipeline>(
+                frames.data(),
+                2,
+                default_pixel,
+                stitch_context.cudaHardSeamTaps->data(),
+                canvas->surface(),
+                stitch_context.batch_size(),
+                stream));
+      }
+    }
     std::array<HardSeamSource<T_input>, 2> sources{};
     for (size_t i = 0; i < inputs.size(); ++i) {
       sources[i].src = inputs[i]->surface();
@@ -324,7 +373,7 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
       sources[i].offsetY = canvas_manager.canvas_positions()[i].y;
       sources[i].remapW = remap_x[i]->width();
       sources[i].remapH = remap_x[i]->height();
-      sources[i].label = kSeamLabels[i];
+      sources[i].label = detail2::kSeamLabels[i];
     }
     const cudaError_t cuerr = batched_remap_hard_seam_kernel_2<T_input, T_pipeline>(
         sources[0],

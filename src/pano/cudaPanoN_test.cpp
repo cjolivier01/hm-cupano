@@ -58,6 +58,22 @@ bool has_remap_maps(const Stitcher& stitcher) {
   return Probe::of(stitcher);
 }
 
+// Takes a stitcher's hard-seam tap table away and says whether it had one. With the table a hard
+// seam reads a tap and a frame pixel. Without it the kernels that go by the seam map and the remap
+// maps render the seam, as they do for frames and canvases the table does not serve.
+template <class Stitcher>
+bool drop_hard_seam_taps(Stitcher& stitcher) {
+  struct Probe : Stitcher {
+    static bool drop(Stitcher& s) {
+      auto& taps = (s.*(&Probe::stitch_context_))->cudaHardSeamTaps;
+      const bool had_one = taps != nullptr;
+      taps.reset();
+      return had_one;
+    }
+  };
+  return Probe::drop(stitcher);
+}
+
 constexpr float kTol = 1e-4f;
 
 // cudaMalloc hands back zeroed pages often enough that a canvas nothing wrote looks exactly like
@@ -211,7 +227,8 @@ cv::Mat run_pano(
     const std::vector<const CudaMat<float4>*>& inputs,
     hm::pano::BlendSettings blend,
     bool minimize_blend,
-    int max_output_width = 0) {
+    int max_output_width = 0,
+    bool hard_seam_taps = true) {
   hm::pano::cuda::CudaStitchPanoN<float4, float4> pano(
       /*batch_size=*/1,
       /*blend=*/blend,
@@ -221,6 +238,14 @@ cv::Mat run_pano(
       /*max_output_width=*/max_output_width);
   if (!pano.status().ok()) {
     ADD_FAILURE() << pano.status().message();
+    return {};
+  }
+  // Whether there is a table to take away is the backend's to say. Where no hard seam reads one
+  // the stitcher has none, and its frames go by the seam map with the table asked for or not.
+  if (!hard_seam_taps && drop_hard_seam_taps(pano) != hm::kHardSeamTapsInto<float4>) {
+    ADD_FAILURE()
+        << (hm::kHardSeamTapsInto<float4> ? "this stitcher had no hard-seam tap table to take away"
+                                          : "this stitcher had a hard-seam tap table no kernel reads");
     return {};
   }
 
@@ -912,7 +937,9 @@ TEST(CudaPanoNAlphaTest, RejectsRemapMapsThatAreNot16Bit) {
 // Counterpart to CudaPanoHardSeamTest.UnmappedSamplesComeOutBlackWithoutACanvasClear. The
 // N-camera hard seam lost the same full-canvas memset, and every other seam in this file is a
 // total partition with resolvable remap tables, so a kernel that skipped the store for a pixel
-// it could not source would go unnoticed. Punch an unmapped hole to make the case exist.
+// it could not source would go unnoticed. Punch an unmapped hole to make the case exist. Two
+// kernels owe that black: the one that reads the seam map's tap table, and
+// batched_remap_hard_seam_kernel_n(), which renders the seam once the table is taken away.
 TEST(CudaPanoNHardSeamTest, UnmappedSamplesComeOutBlackWithoutACanvasClear) {
   constexpr int W = 96;
   constexpr int H = 48;
@@ -931,17 +958,21 @@ TEST(CudaPanoNHardSeamTest, UnmappedSamplesComeOutBlackWithoutACanvasClear) {
   std::vector<cv::Mat> imgs = {make_pattern_image_f4(W, H, 0), make_pattern_image_f4(W, H, 1)};
   auto up = upload_inputs(imgs);
 
-  const cv::Mat out = run_pano(masks, up.ptrs, hm::pano::BlendSettings::HardSeam(), /*minimize_blend=*/false);
-  ASSERT_FALSE(out.empty());
-  ASSERT_EQ(out.type(), CV_32FC4);
+  for (const bool taps : {true, false}) {
+    SCOPED_TRACE(taps ? "from the tap table" : "from the seam map");
+    const cv::Mat out = run_pano(
+        masks, up.ptrs, hm::pano::BlendSettings::HardSeam(), /*minimize_blend=*/false, /*max_output_width=*/0, taps);
+    ASSERT_FALSE(out.empty());
+    ASSERT_EQ(out.type(), CV_32FC4);
 
-  for (int y = hole.y; y < hole.y + hole.height; ++y) {
-    for (int x = hole.x; x < hole.x + hole.width; ++x) {
-      const cv::Vec4f pixel = out.at<cv::Vec4f>(y, x);
-      ASSERT_EQ(pixel, cv::Vec4f(0.0f, 0.0f, 0.0f, 0.0f)) << "unmapped pixel kept at (" << x << "," << y << ")";
+    for (int y = hole.y; y < hole.y + hole.height; ++y) {
+      for (int x = hole.x; x < hole.x + hole.width; ++x) {
+        const cv::Vec4f pixel = out.at<cv::Vec4f>(y, x);
+        ASSERT_EQ(pixel, cv::Vec4f(0.0f, 0.0f, 0.0f, 0.0f)) << "unmapped pixel kept at (" << x << "," << y << ")";
+      }
     }
+    EXPECT_NE(out.at<cv::Vec4f>(hole.y, hole.x + hole.width + 1), cv::Vec4f(0.0f, 0.0f, 0.0f, 0.0f));
   }
-  EXPECT_NE(out.at<cv::Vec4f>(hole.y, hole.x + hole.width + 1), cv::Vec4f(0.0f, 0.0f, 0.0f, 0.0f));
 }
 
 // A compact workspace aliases the blend output onto cudaFull[0], so that buffer's clear cannot be

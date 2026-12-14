@@ -143,6 +143,63 @@ cudaError_t batched_remap_hard_seam_kernel_2(
     cudaStream_t stream);
 
 /**
+ * @brief Whether a lone-tap table can stand in for the seam map and the remap maps of a hard seam
+ *        over these frames: there are 2 to kLoneTapCameraLimit of them, none wider or higher
+ *        than kLoneTapCoordLimit.
+ *
+ * A map entry the table has no bits for is then outside every frame, which is what the table
+ * takes it to be.
+ */
+template <typename T>
+inline bool hard_seam_taps_cover(const CudaSurface<T>* frames, int n_images) {
+  if (n_images < 2 || n_images > kLoneTapCameraLimit)
+    return false;
+  for (int i = 0; i < n_images; ++i) {
+    if (frames[i].width > static_cast<unsigned>(kLoneTapCoordLimit) ||
+        frames[i].height > static_cast<unsigned>(kLoneTapCoordLimit))
+      return false;
+  }
+  return true;
+}
+
+/**
+ * @brief The fused hard-seam remap with the seam map and the remap maps looked up beforehand.
+ *
+ * Which camera owns a canvas pixel, and which frame position that camera's maps give for it,
+ * never change from frame to frame. `d_taps` is cudaLoneTaps() of the seam map, turned into a
+ * lone-camera map, and the cameras' maps: one int per canvas pixel that names the camera and the
+ * frame position, or kNoLoneTap. The kernel reads the tap and then the frame pixel, where
+ * batched_remap_hard_seam_kernel_2(), ...n() and the three-camera fused hard seam read the seam
+ * map, then two map entries, then the pixel, each load waiting on the one before.
+ *
+ * Every destination pixel is written, and with what those kernels write: the frame pixel where a
+ * tap names one inside the frame it is handed, and remap_default<T_out>(@p deflt) everywhere
+ * else, which is @p deflt itself where the frames are the canvas's type and transparent zero for
+ * packed frames. A caller that wants the three- and N-camera kernels' black passes a zero
+ * @p deflt.
+ *
+ * Compiled from the CUDA sources for the pixel types those kernels are.
+ *
+ * @param frames   The cameras' frames, in the order the tap table numbers the cameras. Host
+ *                 memory; they go to the kernel by value.
+ * @param n_images How many. The frames have to satisfy hard_seam_taps_cover(), or this returns
+ *                 cudaErrorInvalidValue.
+ * @param d_taps   [dest.height x dest.width], on the device. The kernel finds a pixel's tap at
+ *                 `y * dest.width + x` and is not told the table's size: a caller whose table
+ *                 was built for another canvas must not come here (hard_seam_taps_fit(),
+ *                 cudaMat.h).
+ */
+template <typename T, typename T_out = T>
+cudaError_t batched_remap_hard_seam_taps(
+    const CudaSurface<T>* frames,
+    int n_images,
+    T deflt,
+    const int* d_taps,
+    CudaSurface<T_out> dest,
+    int batchSize,
+    cudaStream_t stream);
+
+/**
  * @brief Fused hard-seam remap for N images.
  *
  * For each output pixel, selects the contributing image from `dest_image_map`, then applies that image's

@@ -628,17 +628,60 @@ inline std::unique_ptr<CudaMat<int>> upload_tap_table(const int* taps, int width
     (void)cudaGetLastError();
   return nullptr;
 }
+
+/// Uploads cudaLoneTaps() of a lone-camera map, one entry a pixel of a canvas this size, over
+/// cameras with these remap maps. Null as upload_lone_taps() is.
+inline std::unique_ptr<CudaMat<int>> upload_taps(
+    const std::vector<unsigned char>& lone_camera,
+    int width,
+    int height,
+    const std::vector<cv::Mat>& remap_x,
+    const std::vector<cv::Mat>& remap_y,
+    const std::vector<cv::Point>& positions) {
+  if (remap_x.size() != remap_y.size() || remap_x.size() != positions.size())
+    return nullptr;
+  std::vector<HostRemapMaps> cameras;
+  for (size_t i = 0; i < remap_x.size(); ++i) {
+    const cv::Mat& x = remap_x[i];
+    const cv::Mat& y = remap_y[i];
+    if (x.type() != CV_16U || y.type() != CV_16U || x.size() != y.size() || !x.isContinuous() || !y.isContinuous())
+      return nullptr;
+    cameras.push_back(
+        HostRemapMaps{
+            x.ptr<unsigned short>(), y.ptr<unsigned short>(), positions[i].x, positions[i].y, x.cols, x.rows});
+  }
+  const std::vector<int> taps =
+      cudaLoneTaps(lone_camera.data(), width, height, cameras.data(), static_cast<int>(cameras.size()));
+  return upload_tap_table(taps.data(), width, height);
+}
 } // namespace detail
 
-/// Says, unless `quiet`, that a stitcher goes without a tap table it would have used. Its frames
-/// then take the route that needs none, which is slower, and nothing else would say why. `size` is
-/// the table's, which is that of the seam image it is built over.
-inline void note_missing_tap_table(const char* stitcher, const char* table, cv::Size size, bool quiet) {
+/// Says, unless `quiet`, that a stitcher goes without a tap table it would have used, and why. Its
+/// frames then take the route that needs none, and nothing else would say why. `size` is the
+/// table's, which is that of the seam image it is built over. With `fits` the stitcher asked for
+/// the table and got none: the device did not give it, or the maps are not ones a table is built
+/// from. That route is slower and writes the same bytes. Without it the stitcher did not ask,
+/// because its seam map is not the canvas's size (hard_seam_taps_would_fit()); `size` is then
+/// that seam map's. Slower is not all there is to say of the route then, so the line says how it
+/// reads the map: by the canvas's width and height. A map of another width is read sheared, and
+/// one of the canvas's width that is higher is read cut. One with fewer entries than the canvas,
+/// which only the three-camera stitcher keeps, is read past its end. All of it is as it was
+/// before there were tables.
+inline void note_missing_tap_table(
+    const char* stitcher,
+    const char* table,
+    cv::Size size,
+    bool quiet,
+    bool fits = true) {
   if (!quiet)
     std::cout << stitcher << ": no " << table << " table (" << size.width << "x" << size.height << ", "
-              << static_cast<size_t>(size.area()) * sizeof(int)
-              << " bytes): the device did not give it, or this stitcher's maps cannot give one; frames take "
-              << "the slower route that needs none" << std::endl;
+              << static_cast<size_t>(size.area()) * sizeof(int) << " bytes): "
+              << (fits ? "the device did not give it, or this stitcher's maps cannot give one; frames take the "
+                         "slower route that needs none"
+                       : "the seam map is that size and the canvas is not, so no canvas of this stitcher's would "
+                         "read it; frames take the older route, which reads the seam map by the canvas's width "
+                         "and height")
+              << std::endl;
 }
 
 /**
@@ -669,18 +712,6 @@ inline std::unique_ptr<CudaMat<int>> upload_lone_taps(
     const std::vector<cv::Mat>& remap_x,
     const std::vector<cv::Mat>& remap_y,
     const std::vector<cv::Point>& positions) {
-  if (remap_x.size() != remap_y.size() || remap_x.size() != positions.size())
-    return nullptr;
-  std::vector<HostRemapMaps> cameras;
-  for (size_t i = 0; i < remap_x.size(); ++i) {
-    const cv::Mat& x = remap_x[i];
-    const cv::Mat& y = remap_y[i];
-    if (x.type() != CV_16U || y.type() != CV_16U || x.size() != y.size() || !x.isContinuous() || !y.isContinuous())
-      return nullptr;
-    cameras.push_back(
-        HostRemapMaps{
-            x.ptr<unsigned short>(), y.ptr<unsigned short>(), positions[i].x, positions[i].y, x.cols, x.rows});
-  }
   // Widening is exact, so these are the values a kernel sees when it casts a weight to float.
   cv::Mat weights;
   device_mask.convertTo(weights, CV_32F);
@@ -689,9 +720,113 @@ inline std::unique_ptr<CudaMat<int>> upload_lone_taps(
   const int height = weights.rows;
   // Four bytes a mask channel and pixel on the host, not needed while the table is built.
   weights.release();
-  const std::vector<int> taps =
-      cudaLoneTaps(lone.data(), width, height, cameras.data(), static_cast<int>(cameras.size()));
-  return detail::upload_tap_table(taps.data(), width, height);
+  return detail::upload_taps(lone, width, height, remap_x, remap_y, positions);
+}
+
+/**
+ * @brief Whether a hard seam from `T_input` frames into a `T_output` canvas can read a lone-tap
+ *        table in place of the seam map and the remap maps: batched_remap_hard_seam_taps().
+ *
+ * That is compiled from the CUDA sources for the types in INSTANTIATE_BATCHED_REMAP_HARD_SEAM_TAPS
+ * (cudaRemap.cu), which this has to match. Any other backend reads the seam map and the maps.
+ */
+template <typename T_input, typename T_output>
+inline constexpr bool kHardSeamTaps =
+#if GPU_BACKEND_CUDA || GPU_BACKEND_HIP
+    (std::is_same_v<T_input, T_output> &&
+     (std::is_same_v<T_input, uchar3> || std::is_same_v<T_input, uchar4> || std::is_same_v<T_input, float3> ||
+      std::is_same_v<T_input, float4> || std::is_same_v<T_input, half4> || std::is_same_v<T_input, float1> ||
+      std::is_same_v<T_input, uchar1> || std::is_same_v<T_input, __half>)) ||
+    (std::is_same_v<T_input, Rgb10A2> && std::is_same_v<T_output, half4>);
+#else
+    false;
+#endif
+
+/**
+ * @brief Whether any frames a stitcher that writes `T_output` canvases is handed can take that
+ *        route: frames of the canvas's own pixel type, or packed Rgb10A2. A stitcher builds the
+ *        table only then; any other would upload four bytes a canvas pixel and never read them.
+ */
+template <typename T_output>
+inline constexpr bool kHardSeamTapsInto = kHardSeamTaps<T_output, T_output> || kHardSeamTaps<Rgb10A2, T_output>;
+
+/**
+ * @brief Uploads the lone-tap table of a hard-seam map over cameras with these remap maps, for
+ *        batched_remap_hard_seam_taps().
+ *
+ * @param labels        The seam map as it is uploaded: CV_8U, one label per canvas pixel, in one
+ *                      run of rows, which is how the uploader copies it.
+ * @param camera_labels The label each camera owns, in the order the remap takes the cameras. A
+ *                      pixel with any other label belongs to no camera.
+ * @param remap_x,remap_y,positions As for upload_lone_taps().
+ * @return The table, the size of the seam map, or null where there is none to be had: a number of
+ *         cameras that kernel does not take (fewer than two, or more than a tap can number), a
+ *         seam map that is not as above, or whatever leaves upload_lone_taps() without one, a
+ *         table the device will not take included. A stitcher without a table renders the seam
+ *         from the seam map and the remap maps, and says that it goes without where it has a
+ *         number of cameras that kernel takes (note_missing_tap_table()). As there, the device's
+ *         refusal is not thrown and, where no CUDA error was pending before it, leaves none for
+ *         a later call to find (detail::upload_tap_table()); the stitchers ask for this table
+ *         after everything else they allocate at construction, so that a device with room for
+ *         all of that but the table refuses the table and not a scratch buffer or a map; and a
+ *         host out of memory throws. The order covers the constructor only. On the frame route
+ *         a canvas process() allocates for a caller that hands it none, a Laplacian pyramid
+ *         allocated at the first blend and, in the N-camera stitcher, the blend context's table
+ *         of level pointers at that blend are asked for after the table, and so is what the
+ *         two-camera stitcher's pyramid dump allocates. The stitchers ask for no table over a
+ *         seam map that is not their canvas's size (hard_seam_taps_would_fit()).
+ */
+inline std::unique_ptr<CudaMat<int>> upload_hard_seam_taps(
+    const cv::Mat& labels,
+    const std::vector<unsigned char>& camera_labels,
+    const std::vector<cv::Mat>& remap_x,
+    const std::vector<cv::Mat>& remap_y,
+    const std::vector<cv::Point>& positions) {
+  if (labels.type() != CV_8U || !labels.isContinuous() || camera_labels.size() != remap_x.size() ||
+      camera_labels.size() < 2 || camera_labels.size() > static_cast<size_t>(kLoneTapCameraLimit))
+    return nullptr;
+  // The first camera that owns a label has it, as in the kernels this stands in for.
+  unsigned char camera_of_label[256];
+  std::fill(std::begin(camera_of_label), std::end(camera_of_label), kNoLoneCamera);
+  for (size_t camera = camera_labels.size(); camera-- > 0;)
+    camera_of_label[camera_labels[camera]] = static_cast<unsigned char>(camera);
+  std::vector<unsigned char> lone(labels.total());
+  for (int y = 0; y < labels.rows; ++y) {
+    const unsigned char* row = labels.ptr<unsigned char>(y);
+    for (int x = 0; x < labels.cols; ++x)
+      lone[static_cast<size_t>(y) * labels.cols + x] = camera_of_label[row[x]];
+  }
+  return detail::upload_taps(lone, labels.cols, labels.rows, remap_x, remap_y, positions);
+}
+
+/**
+ * @brief Whether a hard seam can be rendered into `canvas` from this lone-tap table: there is a
+ *        table, and the canvas is its width and height.
+ *
+ * batched_remap_hard_seam_taps() finds a canvas pixel's tap at `y * canvas width + x`, in a table
+ * that is the size of the stitcher's seam map. On a canvas of another width it would read other
+ * pixels' taps, and on one with more pixels it would read past the table. Such a canvas is
+ * rendered from the seam map and the remap maps, as it was before there were tables. The canvas's
+ * rows may be padded: the kernel addresses it a pixel at a time.
+ */
+template <typename T_canvas>
+inline bool hard_seam_taps_fit(const CudaMat<int>* taps, const CudaMat<T_canvas>& canvas) {
+  return taps != nullptr && taps->width() == canvas.width() && taps->height() == canvas.height();
+}
+
+/**
+ * @brief Whether the table of this seam map would fit a stitcher's own canvas: the map is the
+ *        panorama's width and height.
+ *
+ * A table is the size of the seam map it is built from. One of another size fits no canvas the
+ * stitcher allocates (hard_seam_taps_fit()), so every such frame would go by the seam map with
+ * four bytes a seam-map pixel on the device unread. The stitchers build no table then and say so
+ * (note_missing_tap_table()). The three-camera stitcher uploads its seam map as it is handed, of
+ * whatever size. The other two stretch a smaller one to the canvas first and, in a build without
+ * assertions, keep a larger one.
+ */
+inline bool hard_seam_taps_would_fit(const cv::Mat& labels, int canvas_width, int canvas_height) {
+  return labels.cols == canvas_width && labels.rows == canvas_height;
 }
 
 /**

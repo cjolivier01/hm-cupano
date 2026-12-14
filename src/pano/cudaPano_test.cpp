@@ -58,6 +58,22 @@ bool has_remap_maps(const Stitcher& stitcher) {
   return Probe::of(stitcher);
 }
 
+// Takes a stitcher's hard-seam tap table away and says whether it had one. With the table a hard
+// seam reads a tap and a frame pixel. Without it the kernels that go by the seam map and the remap
+// maps render the seam, as they do for frames and canvases the table does not serve.
+template <class Stitcher>
+bool drop_hard_seam_taps(Stitcher& stitcher) {
+  struct Probe : Stitcher {
+    static bool drop(Stitcher& s) {
+      auto& taps = (s.*(&Probe::stitch_context_))->cudaHardSeamTaps;
+      const bool had_one = taps != nullptr;
+      taps.reset();
+      return had_one;
+    }
+  };
+  return Probe::drop(stitcher);
+}
+
 constexpr float kTol = 1e-4f;
 
 // cudaMalloc hands back zeroed pages often enough that a canvas nothing wrote looks exactly like
@@ -873,7 +889,9 @@ TEST(CudaPanoAlphaTest, RejectsRemapMapsThatAreNot16Bit) {
 // pixels they could not source. The memset is gone, so the kernel owes those pixels black
 // itself. Nothing else in this file produces one: every seam here is a total partition whose
 // remap tables resolve, so the canvas comes out fully sourced and a kernel that silently
-// skipped a store would still pass. Punch an unmapped hole to make the case exist.
+// skipped a store would still pass. Punch an unmapped hole to make the case exist. Two kernels
+// owe that black: the one that reads the seam map's tap table, and
+// batched_remap_hard_seam_kernel_2(), which renders the seam once the table is taken away.
 TEST(CudaPanoHardSeamTest, UnmappedSamplesComeOutBlackWithoutACanvasClear) {
   constexpr int kWidth = 128;
   constexpr int kHeight = 64;
@@ -894,21 +912,31 @@ TEST(CudaPanoHardSeamTest, UnmappedSamplesComeOutBlackWithoutACanvasClear) {
 
   auto left = upload<float4>(make_pattern_image_f4(kWidth, kHeight, 0));
   auto right = upload<float4>(make_pattern_image_f4(kWidth, kHeight, 1));
-  auto out_or = pano.process(*left, *right, 0, make_stale_canvas<float4>(pano.canvas_width(), pano.canvas_height()));
-  ASSERT_TRUE(out_or.ok()) << out_or.status().message();
-  CUDA_CHECK(cudaDeviceSynchronize());
-  const cv::Mat out = out_or.ConsumeValueOrDie()->download();
-  ASSERT_EQ(out.type(), CV_32FC4);
-  ASSERT_EQ(out.cols, canvas_width);
-
-  for (int y = hole.y; y < hole.y + hole.height; ++y) {
-    for (int x = hole.x; x < hole.x + hole.width; ++x) {
-      const cv::Vec4f pixel = out.at<cv::Vec4f>(y, x);
-      ASSERT_EQ(pixel, cv::Vec4f(0.0f, 0.0f, 0.0f, 0.0f)) << "unmapped pixel kept at (" << x << "," << y << ")";
+  for (const bool taps : {true, false}) {
+    SCOPED_TRACE(taps ? "from the tap table" : "from the seam map");
+    if (!taps) {
+      // Whether the first pass had a table to read is the backend's to say. Where no hard seam
+      // reads one it went by the seam map already, and this pass would be that one again.
+      ASSERT_EQ(drop_hard_seam_taps(pano), (hm::kHardSeamTapsInto<float4>));
+      if (!hm::kHardSeamTapsInto<float4>)
+        break;
     }
+    auto out_or = pano.process(*left, *right, 0, make_stale_canvas<float4>(pano.canvas_width(), pano.canvas_height()));
+    ASSERT_TRUE(out_or.ok()) << out_or.status().message();
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const cv::Mat out = out_or.ConsumeValueOrDie()->download();
+    ASSERT_EQ(out.type(), CV_32FC4);
+    ASSERT_EQ(out.cols, canvas_width);
+
+    for (int y = hole.y; y < hole.y + hole.height; ++y) {
+      for (int x = hole.x; x < hole.x + hole.width; ++x) {
+        const cv::Vec4f pixel = out.at<cv::Vec4f>(y, x);
+        ASSERT_EQ(pixel, cv::Vec4f(0.0f, 0.0f, 0.0f, 0.0f)) << "unmapped pixel kept at (" << x << "," << y << ")";
+      }
+    }
+    // And the rest of the canvas is real content, not the poison the canvas arrived with.
+    EXPECT_NE(out.at<cv::Vec4f>(hole.y, hole.x + hole.width + 1), cv::Vec4f(0.0f, 0.0f, 0.0f, 0.0f));
   }
-  // And the rest of the canvas is real content, not the poison the canvas arrived with.
-  EXPECT_NE(out.at<cv::Vec4f>(hole.y, hole.x + hole.width + 1), cv::Vec4f(0.0f, 0.0f, 0.0f, 0.0f));
 }
 
 namespace {

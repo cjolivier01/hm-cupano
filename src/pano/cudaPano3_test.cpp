@@ -65,6 +65,22 @@ bool has_remap_maps(const Stitcher& stitcher) {
   return Probe::of(stitcher);
 }
 
+// Takes a stitcher's hard-seam tap table away and says whether it had one. With the table a hard
+// seam reads a tap and a frame pixel. Without it the kernels that go by the seam map and the remap
+// maps render the seam, as they do for frames and canvases the table does not serve.
+template <class Stitcher>
+bool drop_hard_seam_taps(Stitcher& stitcher) {
+  struct Probe : Stitcher {
+    static bool drop(Stitcher& s) {
+      auto& taps = (s.*(&Probe::stitch_context_))->cudaHardSeamTaps;
+      const bool had_one = taps != nullptr;
+      taps.reset();
+      return had_one;
+    }
+  };
+  return Probe::drop(stitcher);
+}
+
 cv::Mat make_identity_map_x(int width, int height) {
   cv::Mat map(height, width, CV_16U);
   for (int y = 0; y < height; ++y) {
@@ -127,7 +143,8 @@ cv::Mat run_pano3(
     int num_levels,
     bool minimize_blend,
     bool fused,
-    int max_output_width = 0) {
+    int max_output_width = 0,
+    bool hard_seam_taps = true) {
   std::array<std::unique_ptr<hm::CudaMat<float4>>, 3> inputs = {
       std::make_unique<hm::CudaMat<float4>>(host_inputs[0]),
       std::make_unique<hm::CudaMat<float4>>(host_inputs[1]),
@@ -141,6 +158,14 @@ cv::Mat run_pano3(
       minimize_blend);
   if (!pano.status().ok()) {
     ADD_FAILURE() << pano.status().message();
+    return {};
+  }
+  // Whether there is a table to take away is the backend's to say. Where no hard seam reads one
+  // the stitcher has none, and its frames go by the seam map with the table asked for or not.
+  if (!hard_seam_taps && drop_hard_seam_taps(pano) != hm::kHardSeamTapsInto<float4>) {
+    ADD_FAILURE()
+        << (hm::kHardSeamTapsInto<float4> ? "this stitcher had no hard-seam tap table to take away"
+                                          : "this stitcher had a hard-seam tap table no kernel reads");
     return {};
   }
 
@@ -638,11 +663,17 @@ TEST(CudaStitchPano3_MinimizeBlend, HardSeamIgnoresMinimizeRequest) {
   const std::array<cv::Mat, 3> inputs = {
       make_pattern_image(W, H, 0), make_pattern_image(W, H, 1), make_pattern_image(W, H, 2)};
 
-  const cv::Mat fused = run_pano3(masks, inputs, /*num_levels=*/0, /*minimize_blend=*/true, /*fused=*/true);
-  const cv::Mat legacy = run_pano3(masks, inputs, /*num_levels=*/0, /*minimize_blend=*/true, /*fused=*/false);
-  ASSERT_FALSE(fused.empty());
-  ASSERT_FALSE(legacy.empty());
-  expect_mats_near(fused, legacy, /*tolerance=*/0.0f);
+  // With the seam map's tap table both routes are one kernel. Without it they are the fused
+  // kernel and the per-camera remaps, which is the pair this compares.
+  for (const bool taps : {true, false}) {
+    SCOPED_TRACE(taps ? "from the tap table" : "from the seam map");
+    const cv::Mat fused = run_pano3(masks, inputs, /*num_levels=*/0, /*minimize_blend=*/true, /*fused=*/true, 0, taps);
+    const cv::Mat legacy =
+        run_pano3(masks, inputs, /*num_levels=*/0, /*minimize_blend=*/true, /*fused=*/false, 0, taps);
+    ASSERT_FALSE(fused.empty());
+    ASSERT_FALSE(legacy.empty());
+    expect_mats_near(fused, legacy, /*tolerance=*/0.0f);
+  }
 }
 
 TEST(CudaStitchPano3_MinimizeBlend, BatchTwoUsesCallerStreamAcrossFrames) {
@@ -1473,11 +1504,15 @@ TEST(CudaStitchPano3_Workspace, AlternatingRemapRoutesMatchDedicatedStitchers) {
 
 // Counterpart to CudaPanoHardSeamTest.UnmappedSamplesComeOutBlackWithoutACanvasClear and its
 // N-camera twin. The three-camera hard seam lost the same full-canvas memset on the fused route,
-// so FusedRemapHardSeam3 owes black to a pixel it cannot source. Every other seam in this file is
-// a total partition with resolvable remap tables, so a kernel that handed that pixel back whatever
-// the canvas arrived with would still pass. Punch an unmapped hole to make the case exist, and run
-// it on both routes: the reference route gets its black from a memset, the fused one from the
-// store itself, and both owe the same answer.
+// so a kernel owes black to a pixel it cannot source. Every other seam in this file is a total
+// partition with resolvable remap tables, so a kernel that handed that pixel back whatever the
+// canvas arrived with would still pass. Punch an unmapped hole to make the case exist, and run it
+// on both routes, with the seam map's tap table and without. With the table both routes are the
+// kernel that reads it, and the black is that kernel's store. Without it the fused route gets it
+// from FusedRemapHardSeam3's own store, and the reference route from the launch of the camera
+// that owns the pixel, which stores the default for a map entry it cannot follow. That route's
+// memset is for the pixels no launch writes, and blendRemapped_test holds it. All four owe the
+// same answer.
 TEST(CudaStitchPano3_HardSeam, UnmappedSamplesComeOutBlackWithoutACanvasClear) {
   constexpr int W = 192;
   constexpr int H = 64;
@@ -1498,21 +1533,26 @@ TEST(CudaStitchPano3_HardSeam, UnmappedSamplesComeOutBlackWithoutACanvasClear) {
   const std::array<cv::Mat, 3> host_inputs = {
       make_pattern_image(W, H, 0), make_pattern_image(W, H, 1), make_pattern_image(W, H, 2)};
 
-  for (const bool fused : {false, true}) {
-    SCOPED_TRACE(fused ? "fused" : "reference");
-    const cv::Mat out = run_pano3(masks, host_inputs, /*num_levels=*/0, /*minimize_blend=*/false, fused);
-    ASSERT_FALSE(out.empty());
-    ASSERT_EQ(out.type(), CV_32FC4);
-    ASSERT_EQ(out.cols, W);
+  for (const bool taps : {true, false}) {
+    for (const bool fused : {false, true}) {
+      SCOPED_TRACE(
+          ::testing::Message() << (fused ? "fused" : "reference")
+                               << (taps ? ", from the tap table" : ", from the seam map"));
+      const cv::Mat out = run_pano3(
+          masks, host_inputs, /*num_levels=*/0, /*minimize_blend=*/false, fused, /*max_output_width=*/0, taps);
+      ASSERT_FALSE(out.empty());
+      ASSERT_EQ(out.type(), CV_32FC4);
+      ASSERT_EQ(out.cols, W);
 
-    for (int y = hole.y; y < hole.y + hole.height; ++y) {
-      for (int x = hole.x; x < hole.x + hole.width; ++x) {
-        const cv::Vec4f pixel = out.at<cv::Vec4f>(y, x);
-        ASSERT_EQ(pixel, cv::Vec4f(0.0f, 0.0f, 0.0f, 0.0f)) << "unmapped pixel kept at (" << x << "," << y << ")";
+      for (int y = hole.y; y < hole.y + hole.height; ++y) {
+        for (int x = hole.x; x < hole.x + hole.width; ++x) {
+          const cv::Vec4f pixel = out.at<cv::Vec4f>(y, x);
+          ASSERT_EQ(pixel, cv::Vec4f(0.0f, 0.0f, 0.0f, 0.0f)) << "unmapped pixel kept at (" << x << "," << y << ")";
+        }
       }
+      // And the rest of the canvas is real content, not the poison run_pano3 seeded it with.
+      EXPECT_NE(out.at<cv::Vec4f>(hole.y, hole.x + hole.width + 1), cv::Vec4f(0.0f, 0.0f, 0.0f, 0.0f));
     }
-    // And the rest of the canvas is real content, not the poison run_pano3 seeded it with.
-    EXPECT_NE(out.at<cv::Vec4f>(hole.y, hole.x + hole.width + 1), cv::Vec4f(0.0f, 0.0f, 0.0f, 0.0f));
   }
 }
 
