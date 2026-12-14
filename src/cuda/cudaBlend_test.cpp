@@ -873,6 +873,29 @@ TEST(CudaBlendSmallTest, OptimizedBlendRefusesLevelsAskedForAhead) {
     EXPECT_EQ(optimized(), cudaSuccess);
     CUDA_CHECK(cudaDeviceSynchronize());
   }
+  {
+    // The levels of a context this blender initialized are its own, sized for its first call's
+    // channels. It records that count as allocateLevels() does, so a second count is refused by
+    // this blender, by the reference one and by a request ahead, each of which would otherwise
+    // run four-channel kernels over levels sized for three.
+    CudaBatchLaplacianBlendContext3<float> context(w, h, levels, batch);
+    const auto optimized = [&](int count) {
+      return cudaBatchedLaplacianBlendOptimized3<float, float>(
+          d_image, d_image, d_image, d_mask, d_output, context, count, 0);
+    };
+    ASSERT_EQ(optimized(3), cudaSuccess);
+    EXPECT_TRUE(context.initialized);
+    EXPECT_EQ(context.allocatedChannels, 3);
+    EXPECT_EQ(optimized(4), cudaErrorInvalidValue);
+    EXPECT_EQ(
+        (cudaBatchedLaplacianBlendWithContext3<float, float>(
+            d_image, d_image, d_image, d_mask, d_output, context, 4, 0)),
+        cudaErrorInvalidValue);
+    EXPECT_EQ(context.allocateLevels(4), cudaErrorInvalidValue);
+    EXPECT_EQ(context.allocatedChannels, 3);
+    EXPECT_EQ(optimized(3), cudaSuccess);
+    CUDA_CHECK(cudaDeviceSynchronize());
+  }
   CUDA_CHECK(cudaFree(d_image));
   CUDA_CHECK(cudaFree(d_mask));
   CUDA_CHECK(cudaFree(d_output));
@@ -1529,6 +1552,11 @@ void check_one_level_materialize() {
       // The buffers stay with the context, so a second call has nothing to allocate.
       ASSERT_EQ((cudaMaterializeLaplacianPyramids<T, float>(context, channels, stream)), cudaSuccess);
       ASSERT_EQ(context.allocation_size, 3 * bytes);
+      // They are sized for the channels the context blended at, as the images it reads are. At
+      // another count the kernels would run past the end of all of them.
+      EXPECT_EQ(
+          (cudaMaterializeLaplacianPyramids<T, float>(context, channels == 3 ? 4 : 3, stream)), cudaErrorInvalidValue);
+      EXPECT_EQ(context.allocation_size, 3 * bytes);
       CUDA_CHECK(cudaStreamSynchronize(stream));
     }
     CUDA_CHECK(cudaFree(d_left));
@@ -3815,6 +3843,17 @@ TEST(CudaBlendSmallTest, RejectsUnsupportedChannelCounts) {
       EXPECT_EQ((cudaMaterializeLaplacianPyramids<float, float>(context, bad, stream)), cudaErrorInvalidValue)
           << "channels=" << bad;
     }
+    // A count the launches take is still not one this context's levels are sized for.
+    for (const int other : {1, 3}) {
+      EXPECT_EQ(
+          (cudaBatchedLaplacianBlendWithContext<float, float>(
+              d_image, d_image, d_mask, d_out, context, other, stream, false)),
+          cudaErrorInvalidValue)
+          << "channels=" << other;
+      EXPECT_EQ((cudaMaterializeLaplacianPyramids<float, float>(context, other, stream)), cudaErrorInvalidValue)
+          << "channels=" << other;
+    }
+    EXPECT_EQ((cudaMaterializeLaplacianPyramids<float, float>(context, channels, stream)), cudaSuccess);
     CUDA_CHECK(cudaStreamSynchronize(stream));
   }
   CUDA_CHECK(cudaDeviceSynchronize());

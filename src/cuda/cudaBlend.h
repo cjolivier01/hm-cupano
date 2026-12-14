@@ -462,7 +462,8 @@ cudaError_t cudaBatchedLaplacianBlendToCanvas(
  * converted, and `d_blend[0]` is then the pixel the canvas's value was cast from.
  *
  * Requires an initialized, non-`reuseInputs` context: with reused scratch the Laplacian buffers
- * alias the Gaussian pyramid and cannot hold both. The buffers it allocates belong to the
+ * alias the Gaussian pyramid and cannot hold both. `channels` has to be the count the context
+ * blended at, which its levels are sized for. The buffers it allocates belong to the
  * context and live until the context is destroyed, so a single call permanently gives back the
  * memory a standard workspace saves by not allocating them.
  */

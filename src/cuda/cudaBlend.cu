@@ -2308,6 +2308,10 @@ cudaError_t cudaMaterializeLaplacianPyramids(
     return cudaErrorInvalidValue;
   if (!context.initialized || context.reuseInputs)
     return cudaErrorInvalidValue;
+  // The Gaussian levels this reads are sized for the count the context blended at, and so are the
+  // buffers it allocates once and keeps.
+  if (context.allocatedChannels != channels)
+    return cudaErrorInvalidValue;
   // A context whose cameras are remapped as they are read has no level-0 images to take a
   // Laplacian of.
   if (!context.d_gauss1[0] || !context.d_gauss2[0])

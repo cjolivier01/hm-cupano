@@ -453,7 +453,8 @@ cudaError_t cudaBatchedLaplacianBlendOptimized3(
   // The block below does not look for them and would allocate its own over them.
   if (!context.initialized && context.allocatedChannels)
     return cudaErrorInvalidValue;
-  // The reference blender's levels are sized for its channel count, and this one reads them.
+  // The levels are sized for one channel count, whichever blender allocated them, and both
+  // blenders read and write every one of them.
   if (context.allocatedChannels && context.allocatedChannels != channels)
     return cudaErrorInvalidValue;
   // A context that blends cameras through their remap maps has no level-0 images, which is how
@@ -511,6 +512,10 @@ cudaError_t cudaBatchedLaplacianBlendOptimized3(
     }
 
     context.initialized = true;
+    // What the levels above are sized for, as allocateLevels() records it for the reference
+    // blender's. Set with `initialized`, so the test above for levels asked for ahead still tells
+    // those from this blender's own.
+    context.allocatedChannels = channels;
   }
 
   // Level 0 is the caller's own memory, so bind it every call rather than only on the first one,
