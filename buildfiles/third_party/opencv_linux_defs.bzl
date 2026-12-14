@@ -1,3 +1,5 @@
+load("@rules_cc//cc:defs.bzl", "cc_library")
+
 def _candidate_prefixes(version):
     # Search order: prefer /usr includes first to avoid stale local installs, then /usr/local.
     return [
@@ -288,7 +290,7 @@ def opencv_library(name, backend = "auto", visibility = None):
         "-l:libopencv_videoio.so",
     ] + cuda_linkopts
 
-    native.cc_library(
+    cc_library(
         name = name,
         hdrs = detected.headers,
         includes = detected.includes,

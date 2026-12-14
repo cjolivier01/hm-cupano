@@ -213,6 +213,8 @@ def _opencv_linux_repo_impl(ctx):
         """
 load("@//buildfiles/third_party:opencv_linux_defs.bzl", "opencv_library")
 
+package(features = ["system_include_paths"])
+
 opencv_library(
     name = "opencv",
     backend = "{backend}",
@@ -225,7 +227,7 @@ def _local_rocm_repo_impl(ctx):
 
     build = [
         'load("@rules_cc//cc:defs.bzl", "cc_import", "cc_library")',
-        'package(default_visibility = ["//visibility:public"])',
+        'package(default_visibility = ["//visibility:public"], features = ["system_include_paths"])',
     ]
 
     if layout:
@@ -290,4 +292,22 @@ opencv_linux_repository = repository_rule(
         "HIP_PATH",
         "PATH",
     ],
+)
+
+def _repository_alias_impl(ctx):
+    build = ['package(default_visibility = ["//visibility:public"])']
+    for target in ctx.attr.targets:
+        build.append('alias(name = "%s", actual = "@%s//:%s")' % (target, ctx.attr.repository, target))
+    ctx.file("BUILD.bazel", "\n".join(build) + "\n")
+
+# Another name for targets of a repository of this workspace. A pinned
+# dependency's build files can name a repository differently from this one:
+# WORKSPACE's repo_mapping did this, and a repository declared with
+# use_repo_rule does not accept one.
+repository_alias = repository_rule(
+    implementation = _repository_alias_impl,
+    attrs = {
+        "repository": attr.string(mandatory = True, doc = "The repository's name in this workspace."),
+        "targets": attr.string_list(mandatory = True, doc = "The targets of its root package to alias."),
+    },
 )

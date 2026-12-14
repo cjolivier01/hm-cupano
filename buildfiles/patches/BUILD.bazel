@@ -1,0 +1,2 @@
+# Patches MODULE.bazel applies to pinned repositories.
+exports_files(glob(["*.patch"]))

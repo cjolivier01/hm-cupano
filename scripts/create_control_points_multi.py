@@ -379,7 +379,6 @@ def configure_stitching_multi(
                 return [
                     "bazelisk",
                     "run",
-                    "--noenable_bzlmod",
                     "@multiblend//:multiblend",
                     "--",
                 ]
@@ -387,7 +386,6 @@ def configure_stitching_multi(
                 return [
                     "bazel",
                     "run",
-                    "--noenable_bzlmod",
                     "@multiblend//:multiblend",
                     "--",
                 ]
@@ -396,12 +394,11 @@ def configure_stitching_multi(
                 return [
                     "bazelisk",
                     "run",
-                    "--noenable_bzlmod",
                     "@enblend//:enblend",
                     "--",
                 ]
             if shutil.which("bazel"):
-                return ["bazel", "run", "--noenable_bzlmod", "@enblend//:enblend", "--"]
+                return ["bazel", "run", "@enblend//:enblend", "--"]
         if shutil.which(name):
             return [name]
         return [name]

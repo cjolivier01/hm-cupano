@@ -19,6 +19,16 @@ build --repo_env=VULKAN_SDK
 build --repo_env=GPU_BACKEND
 build --flag_alias=cuda_archs=@rules_cuda//cuda:archs
 
+# Two things kept as Bazel 6 had them. rules_cc's toolchain now gives every
+# shared library it links a SONAME: the file's name for a cc_binary, the name
+# of its _solib link for a cc_library. None had one. Bazel 9 gives actions and
+# tests a fixed PATH and no LD_LIBRARY_PATH; they get the caller's. A test's
+# HOME is Bazel 9's all the same: a directory of the test's own, where Bazel 6
+# left HOME unset.
+build --features=-set_soname
+build --host_features=-set_soname
+build --noincompatible_strict_action_env
+
 #build -c opt
 build:opt -c opt
 build:opt --copt=-O3
@@ -72,4 +82,3 @@ build:vulkan --define=backend=vulkan
 build:vulkan --cxxopt=-DUSE_VULKAN
 build:vulkan --host_cxxopt=-DUSE_VULKAN
 
-common --enable_bzlmod

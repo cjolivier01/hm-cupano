@@ -1,6 +1,309 @@
-module(
-    name = "hm_cupano",
+module(name = "hm_cupano")
+
+bazel_dep(name = "bazel_skylib", version = "1.9.2")
+bazel_dep(name = "googletest", version = "1.17.0.bcr.2")
+bazel_dep(name = "platforms", version = "1.1.0")
+bazel_dep(name = "rules_cc", version = "0.2.30")
+bazel_dep(name = "rules_cuda", version = "0.4.0")
+bazel_dep(name = "rules_shell", version = "0.10.0")
+
+# The installed CUDA toolkit: CUDA_PATH, else the one `ptxas` is found in, else
+# /usr/local/cuda. rules_cuda registers the toolchains of the repository it
+# calls `cuda`; the build files here know it as `local_cuda`.
+cuda = use_extension("@rules_cuda//cuda:extensions.bzl", "toolchain")
+cuda.toolkit(
+    name = "cuda",
+    toolkit_path = "",
 )
+use_repo(cuda, local_cuda = "cuda")
 
 ffmpeg_ext = use_extension("//bazel:ffmpeg_extension.bzl", "ffmpeg_ext")
 use_repo(ffmpeg_ext, "ffmpeg_linux")
+
+git_repository = use_repo_rule("@bazel_tools//tools/build_defs/repo:git.bzl", "git_repository")
+
+new_local_repository = use_repo_rule("@bazel_tools//tools/build_defs/repo:local.bzl", "new_local_repository")
+
+local_rocm_repository = use_repo_rule("//bazel:dependencies.bzl", "local_rocm_repository")
+
+opencv_linux_repository = use_repo_rule("//bazel:dependencies.bzl", "opencv_linux_repository")
+
+repository_alias = use_repo_rule("//bazel:dependencies.bzl", "repository_alias")
+
+local_cuda_sdk_repository = use_repo_rule("@jetson-utils//bazel:dependencies.bzl", "local_cuda_sdk_repository")
+
+git_repository(
+    name = "jetson-utils",
+    commit = "c0754dd37535a50f423a3cb4aa601e36ddf77242",
+    remote = "ssh://git@github.com/cjolivier01/jetson-utils",
+)
+
+local_cuda_sdk_repository(name = "cuda_sdk")
+
+# Local ROCm (HIP) headers and runtime.
+local_rocm_repository(name = "local_rocm")
+
+# jetson-utils names the same SDK `rocm_sdk_includes`.
+repository_alias(
+    name = "rocm_sdk_includes",
+    repository = "local_rocm",
+    targets = [
+        "amdhip64",
+        "hipcc",
+        "rocm_sdk_core",
+    ],
+)
+
+new_local_repository(
+    name = "glib",
+    build_file = "//buildfiles:third_party/glib.BUILD",
+    path = "/usr",
+)
+
+new_local_repository(
+    name = "gstreamer",
+    build_file = "//buildfiles:third_party/gstreamer.BUILD",
+    path = "/usr",
+)
+
+new_local_repository(
+    name = "json_glib",
+    build_file = "//buildfiles:third_party/json_glib.BUILD",
+    path = "/usr",
+)
+
+new_local_repository(
+    name = "libsoup",
+    build_file = "//buildfiles:third_party/libsoup.BUILD",
+    path = "/usr",
+)
+
+opencv_linux_repository(name = "opencv_linux")
+
+git_repository(
+    name = "yaml-cpp",
+    build_file = "//buildfiles:third_party/yaml-cpp.BUILD",
+    remote = "https://github.com/jbeder/yaml-cpp.git",
+    tag = "0.8.0",
+)
+
+# External seam blender used to compute indexed seam masks for N-image/3-image
+# paths: scripts/generate_seam.py runs it. The fork's build file predates
+# Bazel 9 and gets the rule loads it needs here.
+git_repository(
+    name = "multiblend",
+    commit = "58b6801d80403ddc68151ea0d4250f82ceda70d7",
+    patch_args = ["-p1"],
+    patches = ["//buildfiles/patches:multiblend_rule_loads.patch"],
+    remote = "https://github.com/cjolivier01/multiblend",
+)
+
+# Optional seam blender alternative (two-image default; can also be used for
+# three). Fork with Bazel build rules for enblend/enfuse. The patch adds the
+# rule load its build file lacks and keeps its own include directories
+# -isystem.
+git_repository(
+    name = "enblend",
+    commit = "211ec910fed567ac12b6e1ba455e77764585c367",
+    patch_args = ["-p1"],
+    patches = ["//buildfiles/patches:enblend_bazel9.patch"],
+    remote = "https://github.com/cjolivier01/enblend-enfuse",
+)
+
+# System libraries required by multiblend and enblend
+new_local_repository(
+    name = "libtiff",
+    path = "/usr",
+    build_file_content = """
+load("@rules_cc//cc:defs.bzl", "cc_library")
+
+package(features = ["system_include_paths"])
+
+cc_library(
+    name = "tiff",
+    hdrs = glob(["include/tiff*.h", "include/x86_64-linux-gnu/tiff*.h"], allow_empty = True),
+    includes = ["include", "include/x86_64-linux-gnu"],
+    linkopts = [
+        "-L/usr/lib/x86_64-linux-gnu",
+        "-L/usr/lib",
+        "-Wl,-rpath,/usr/lib/x86_64-linux-gnu",
+        "-ltiff",
+        "-lwebp",
+        "-lsharpyuv",
+        "-lLerc",
+        "-ljbig",
+        "-ldeflate",
+        "-lz",
+    ],
+    visibility = ["//visibility:public"],
+)
+""",
+)
+
+new_local_repository(
+    name = "libjpeg",
+    path = "/usr",
+    build_file_content = """
+load("@rules_cc//cc:defs.bzl", "cc_library")
+
+package(features = ["system_include_paths"])
+
+cc_library(
+    name = "jpeg",
+    hdrs = glob(["include/j*.h", "include/x86_64-linux-gnu/j*.h"], allow_empty = True),
+    includes = ["include", "include/x86_64-linux-gnu"],
+    linkopts = [
+        "-L/usr/lib/x86_64-linux-gnu",
+        "-L/usr/lib",
+        "-Wl,-rpath,/usr/lib/x86_64-linux-gnu",
+        "-ljpeg",
+    ],
+    visibility = ["//visibility:public"],
+)
+""",
+)
+
+new_local_repository(
+    name = "libpng",
+    path = "/usr",
+    build_file_content = """
+load("@rules_cc//cc:defs.bzl", "cc_library")
+
+package(features = ["system_include_paths"])
+
+cc_library(
+    name = "png",
+    hdrs = glob(["include/png*.h", "include/libpng*/*.h"], allow_empty = True),
+    includes = ["include"],
+    linkopts = [
+        "-L/usr/lib/x86_64-linux-gnu",
+        "-L/usr/lib",
+        "-Wl,-rpath,/usr/lib/x86_64-linux-gnu",
+        "-lpng",
+        "-lz",
+    ],
+    visibility = ["//visibility:public"],
+)
+""",
+)
+
+new_local_repository(
+    name = "lcms2",
+    path = "/usr",
+    build_file_content = """
+load("@rules_cc//cc:defs.bzl", "cc_library")
+
+package(features = ["system_include_paths"])
+
+cc_library(
+    name = "lcms2",
+    hdrs = glob(["include/lcms2*.h", "include/x86_64-linux-gnu/lcms2*.h"], allow_empty = True),
+    includes = ["include", "include/x86_64-linux-gnu"],
+    linkopts = [
+        "-L/usr/lib/x86_64-linux-gnu",
+        "-L/usr/lib",
+        "-Wl,-rpath,/usr/lib/x86_64-linux-gnu",
+        "-llcms2",
+    ],
+    visibility = ["//visibility:public"],
+)
+""",
+)
+
+new_local_repository(
+    name = "boost",
+    path = "/usr",
+    build_file_content = """
+load("@rules_cc//cc:defs.bzl", "cc_library")
+
+package(features = ["system_include_paths"])
+
+cc_library(
+    name = "filesystem",
+    hdrs = glob(["include/boost/**/*.hpp"], allow_empty = True),
+    includes = ["include"],
+    linkopts = [
+        "-L/usr/lib/x86_64-linux-gnu",
+        "-L/usr/lib",
+        "-Wl,-rpath,/usr/lib/x86_64-linux-gnu",
+        "-lboost_filesystem",
+        "-lboost_system",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "system",
+    hdrs = glob(["include/boost/**/*.hpp"], allow_empty = True),
+    includes = ["include"],
+    linkopts = [
+        "-L/usr/lib/x86_64-linux-gnu",
+        "-L/usr/lib",
+        "-Wl,-rpath,/usr/lib/x86_64-linux-gnu",
+        "-lboost_system",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "algorithm",
+    hdrs = glob(["include/boost/**/*.hpp"], allow_empty = True),
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+)
+
+cc_library(
+    name = "math",
+    hdrs = glob(["include/boost/**/*.hpp"], allow_empty = True),
+    includes = ["include"],
+    visibility = ["//visibility:public"],
+)
+""",
+)
+
+new_local_repository(
+    name = "gsl",
+    path = "/usr",
+    build_file_content = """
+load("@rules_cc//cc:defs.bzl", "cc_library")
+
+package(features = ["system_include_paths"])
+
+cc_library(
+    name = "gsl",
+    hdrs = glob(["include/gsl/*.h"], allow_empty = True),
+    includes = ["include"],
+    linkopts = [
+        "-L/usr/lib/x86_64-linux-gnu",
+        "-L/usr/lib",
+        "-Wl,-rpath,/usr/lib/x86_64-linux-gnu",
+        "-lgsl",
+        "-lgslcblas",
+    ],
+    visibility = ["//visibility:public"],
+)
+""",
+)
+
+new_local_repository(
+    name = "vigra",
+    path = "/usr",
+    build_file_content = """
+load("@rules_cc//cc:defs.bzl", "cc_library")
+
+package(features = ["system_include_paths"])
+
+cc_library(
+    name = "vigra",
+    hdrs = glob(["include/vigra/**/*.hxx", "include/vigra/**/*.h"], allow_empty = True),
+    includes = ["include"],
+    linkopts = [
+        "-L/usr/lib/x86_64-linux-gnu",
+        "-L/usr/lib",
+        "-Wl,-rpath,/usr/lib/x86_64-linux-gnu",
+        "-lvigraimpex",
+    ],
+    visibility = ["//visibility:public"],
+)
+""",
+)

@@ -28,14 +28,14 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 def prefer_bazel_tool(name: str) -> List[str]:
     if name == "multiblend":
         if shutil.which("bazelisk"):
-            return ["bazelisk", "run", "--noenable_bzlmod", "@multiblend//:multiblend", "--"]
+            return ["bazelisk", "run", "@multiblend//:multiblend", "--"]
         if shutil.which("bazel"):
-            return ["bazel", "run", "--noenable_bzlmod", "@multiblend//:multiblend", "--"]
+            return ["bazel", "run", "@multiblend//:multiblend", "--"]
     if name == "enblend":
         if shutil.which("bazelisk"):
-            return ["bazelisk", "run", "--noenable_bzlmod", "@enblend//:enblend", "--"]
+            return ["bazelisk", "run", "@enblend//:enblend", "--"]
         if shutil.which("bazel"):
-            return ["bazel", "run", "--noenable_bzlmod", "@enblend//:enblend", "--"]
+            return ["bazel", "run", "@enblend//:enblend", "--"]
     if shutil.which(name):
         return [name]
     return [name]

@@ -1,0 +1,11 @@
+diff --git a/BUILD.bazel b/BUILD.bazel
+index 0d5faa0..7782673 100644
+--- a/BUILD.bazel
++++ b/BUILD.bazel
+@@ -1,4 +1,6 @@
+ load("//:install_tree_rules.bzl", "staged_install_tree")
++load("@rules_cc//cc:defs.bzl", "cc_binary", "cc_library")
++load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+ 
+ package(default_visibility = ["//visibility:public"])
+ 
