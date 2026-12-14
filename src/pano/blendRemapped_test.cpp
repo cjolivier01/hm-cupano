@@ -303,6 +303,11 @@ struct Pano3 : cuda::CudaStitchPano3<P, C> {
   cv::Point blend_origin() const {
     return this->minimizes_blend() ? this->blend_roi_canvas().tl() : cv::Point(0, 0);
   }
+  // The levels of the blend's pyramid, which are fewer than it was asked for where the canvas
+  // has no room for them.
+  int pyramid_levels() const {
+    return this->stitch_context_->laplacian_blend_context->numLevels;
+  }
   // A blend context belongs to one route, so a stitcher sent down the other needs another.
   void swap_blend_context(Pano3& other) {
     std::swap(this->stitch_context_->laplacian_blend_context, other.stitch_context_->laplacian_blend_context);
@@ -384,6 +389,18 @@ struct PanoN : cuda::CudaStitchPanoN<P, C> {
   }
   cv::Point blend_origin() const {
     return this->minimizes_blend() ? this->blend_roi_canvas().tl() : cv::Point(0, 0);
+  }
+  // The levels of the blend's pyramid, which are fewer than it was asked for where the canvas
+  // has no room for them.
+  int pyramid_levels() const {
+    return std::visit(
+        [](const auto& context) {
+          if constexpr (std::is_same_v<std::decay_t<decltype(context)>, std::monostate>)
+            return 0;
+          else
+            return context.numLevels;
+        },
+        this->stitch_context_->laplacian_blend_context);
   }
   // The N-camera blend context takes either route's calls.
   void swap_blend_context(PanoN&) {}
@@ -865,6 +882,11 @@ const std::vector<std::pair<const char*, BlendSettings>>& soft_blends() {
 #define EXPECT_THE_BLEND_REMAPS(T_input, C) static_assert(true, "")
 #endif
 
+// The three-camera stitcher is not compiled for 8-bit frames over float3: its fused remap has no
+// such kernel. A test that runs the three stitchers side by side leaves it out for that pair.
+template <typename P, typename C>
+constexpr bool kThreeCamerasLink = !(std::is_same_v<P, uchar4> && std::is_same_v<C, float3>);
+
 template <typename P, typename C, typename T_input>
 void check_two_cameras() {
   EXPECT_THE_BLEND_REMAPS(T_input, C);
@@ -945,6 +967,43 @@ TEST(BlendRemappedTest, NCamerasGetTheRemapFirstBytes) {
   check_n_cameras<uchar4, float3, uchar4>({2, 3, 5, 8});
   check_n_cameras<half4, half4, half4>({2, 3, 5, 8});
   check_n_cameras<float4, float4, float4>({2, 3, 5, 8});
+}
+
+// A pyramid deeper than its canvas has room for. The three- and N-camera blend contexts build the
+// levels that fit and no more (levelsThatFit()), and the two-camera one has no such limit. The
+// rig's canvas is 48 rows, which is seven levels, and these stitchers are asked for nine.
+template <typename P, typename C, typename T_input>
+void check_a_pyramid_its_canvas_lowers() {
+  EXPECT_THE_BLEND_REMAPS(T_input, C);
+  const BlendSettings blend(9);
+  for (bool compact : {false, true}) {
+    for (bool fused : {false, true}) {
+      SCOPED_TRACE(
+          ::testing::Message() << "three cameras" << (fused ? ", fused remap" : ", reference remap")
+                               << (compact ? ", compact" : ", standard"));
+      const Rig rig = warped_rig(3);
+      const ControlMasks3 m = three_camera_masks(rig.masks);
+      Pano3<P, C> a(kBatch, blend, m, true, 0, /*minimize_blend=*/false, compact),
+          b(kBatch, blend, m, true, 0, /*minimize_blend=*/false, compact);
+      expect_the_same_bytes_without<T_input>(&Pano3<P, C>::blend_taps, a, b, rig.cameras, run_three(fused));
+      EXPECT_EQ(7, a.pyramid_levels());
+      EXPECT_EQ(7, b.pyramid_levels());
+    }
+    for (int n : {4, 7}) {
+      SCOPED_TRACE(::testing::Message() << n << " cameras" << (compact ? ", compact" : ", standard"));
+      const Rig rig = warped_rig(n);
+      PanoN<P, C> a(kBatch, blend, rig.masks, /*minimize_blend=*/false, true, 0, compact),
+          b(kBatch, blend, rig.masks, /*minimize_blend=*/false, true, 0, compact);
+      expect_the_same_bytes_without<T_input>(&PanoN<P, C>::blend_taps, a, b, rig.cameras, run_n);
+      EXPECT_EQ(7, a.pyramid_levels());
+      EXPECT_EQ(7, b.pyramid_levels());
+    }
+  }
+}
+TEST(BlendRemappedTest, APyramidItsCanvasLowersGetsTheRemapFirstBytes) {
+  check_a_pyramid_its_canvas_lowers<uchar4, float4, uchar4>();
+  check_a_pyramid_its_canvas_lowers<uchar4, half3, uchar4>();
+  check_a_pyramid_its_canvas_lowers<half4, half4, Rgb10A2>();
 }
 
 // max_output_width scales the maps, the seam and the positions before anything is built from
@@ -1031,13 +1090,15 @@ void check_the_blends_read_their_tables() {
             b(kBatch, blend, m, true, /*minimize_blend=*/false, 0, compact);
         expect_other_bytes_from_another_table<T_input>(a, b, rig.cameras, run_two);
       }
-      for (bool fused : {false, true}) {
-        SCOPED_TRACE(fused ? "three cameras, fused remap" : "three cameras, reference remap");
-        const Rig rig = warped_rig(3);
-        const ControlMasks3 m = three_camera_masks(rig.masks);
-        Pano3<P, C> a(kBatch, blend, m, true, 0, /*minimize_blend=*/false, compact),
-            b(kBatch, blend, m, true, 0, /*minimize_blend=*/false, compact);
-        expect_other_bytes_from_another_table<T_input>(a, b, rig.cameras, run_three(fused));
+      if constexpr (kThreeCamerasLink<P, C>) {
+        for (bool fused : {false, true}) {
+          SCOPED_TRACE(fused ? "three cameras, fused remap" : "three cameras, reference remap");
+          const Rig rig = warped_rig(3);
+          const ControlMasks3 m = three_camera_masks(rig.masks);
+          Pano3<P, C> a(kBatch, blend, m, true, 0, /*minimize_blend=*/false, compact),
+              b(kBatch, blend, m, true, 0, /*minimize_blend=*/false, compact);
+          expect_other_bytes_from_another_table<T_input>(a, b, rig.cameras, run_three(fused));
+        }
       }
       {
         SCOPED_TRACE("four cameras");
@@ -1051,6 +1112,7 @@ void check_the_blends_read_their_tables() {
 TEST(BlendRemappedTest, TheStitchersReadTheirTables) {
   check_the_blends_read_their_tables<uchar4, float4, uchar4>();
   check_the_blends_read_their_tables<uchar4, half3, uchar4>();
+  check_the_blends_read_their_tables<uchar4, float3, uchar4>();
   check_the_blends_read_their_tables<half4, half4, half4>();
   check_the_blends_read_their_tables<half4, half4, Rgb10A2>();
   check_the_blends_read_their_tables<float4, float4, float4>();
@@ -1121,14 +1183,16 @@ void check_staged_blends_are_cleared_away() {
             c(kBatch, blend, m, true, /*minimize_blend=*/false, 0, compact);
         expect_a_staged_blend_is_cleared_away<T_input>(a, b, c, rig.cameras, run_two);
       }
-      for (bool fused : {false, true}) {
-        SCOPED_TRACE(fused ? "three cameras, fused remap" : "three cameras, reference remap");
-        const Rig rig = warped_rig(3);
-        const ControlMasks3 m = three_camera_masks(rig.masks);
-        Pano3<P, C> a(kBatch, blend, m, true, 0, /*minimize_blend=*/false, compact),
-            b(kBatch, blend, m, true, 0, /*minimize_blend=*/false, compact),
-            c(kBatch, blend, m, true, 0, /*minimize_blend=*/false, compact);
-        expect_a_staged_blend_is_cleared_away<T_input>(a, b, c, rig.cameras, run_three(fused));
+      if constexpr (kThreeCamerasLink<P, C>) {
+        for (bool fused : {false, true}) {
+          SCOPED_TRACE(fused ? "three cameras, fused remap" : "three cameras, reference remap");
+          const Rig rig = warped_rig(3);
+          const ControlMasks3 m = three_camera_masks(rig.masks);
+          Pano3<P, C> a(kBatch, blend, m, true, 0, /*minimize_blend=*/false, compact),
+              b(kBatch, blend, m, true, 0, /*minimize_blend=*/false, compact),
+              c(kBatch, blend, m, true, 0, /*minimize_blend=*/false, compact);
+          expect_a_staged_blend_is_cleared_away<T_input>(a, b, c, rig.cameras, run_three(fused));
+        }
       }
       {
         SCOPED_TRACE("four cameras");
@@ -1142,6 +1206,8 @@ void check_staged_blends_are_cleared_away() {
 }
 TEST(BlendRemappedTest, AStagedBlendIsClearedAwayBeforeARemap) {
   check_staged_blends_are_cleared_away<uchar4, float4, uchar4>();
+  check_staged_blends_are_cleared_away<uchar4, half3, uchar4>();
+  check_staged_blends_are_cleared_away<uchar4, float3, uchar4>();
   check_staged_blends_are_cleared_away<half4, half4, half4>();
   check_staged_blends_are_cleared_away<half4, half4, Rgb10A2>();
   check_staged_blends_are_cleared_away<float4, float4, float4>();
@@ -1288,14 +1354,16 @@ void check_the_result_goes_where_the_canvas_can_take_it() {
         expect_the_result_goes_where_the_canvas_can_take_it<T_input>(
             a, b, rig.cameras, compact, in_place, run_two, borrow_two);
       }
-      for (bool fused : {false, true}) {
-        SCOPED_TRACE(fused ? "three cameras, fused remap" : "three cameras, reference remap");
-        const Rig rig = warped_rig(3);
-        const ControlMasks3 m = three_camera_masks(rig.masks);
-        Pano3<P, C> a(kBatch, blend, m, true, 0, /*minimize_blend=*/false, compact),
-            b(kBatch, blend, m, true, 0, /*minimize_blend=*/false, compact);
-        expect_the_result_goes_where_the_canvas_can_take_it<T_input>(
-            a, b, rig.cameras, compact, in_place, run_three(fused), borrow_three(fused));
+      if constexpr (kThreeCamerasLink<P, C>) {
+        for (bool fused : {false, true}) {
+          SCOPED_TRACE(fused ? "three cameras, fused remap" : "three cameras, reference remap");
+          const Rig rig = warped_rig(3);
+          const ControlMasks3 m = three_camera_masks(rig.masks);
+          Pano3<P, C> a(kBatch, blend, m, true, 0, /*minimize_blend=*/false, compact),
+              b(kBatch, blend, m, true, 0, /*minimize_blend=*/false, compact);
+          expect_the_result_goes_where_the_canvas_can_take_it<T_input>(
+              a, b, rig.cameras, compact, in_place, run_three(fused), borrow_three(fused));
+        }
       }
       {
         SCOPED_TRACE("four cameras");
@@ -1310,6 +1378,7 @@ void check_the_result_goes_where_the_canvas_can_take_it() {
 TEST(BlendRemappedTest, TheResultGoesWhereTheCanvasCanTakeIt) {
   check_the_result_goes_where_the_canvas_can_take_it<uchar4, float4, uchar4>();
   check_the_result_goes_where_the_canvas_can_take_it<uchar4, half3, uchar4>();
+  check_the_result_goes_where_the_canvas_can_take_it<uchar4, float3, uchar4>();
   check_the_result_goes_where_the_canvas_can_take_it<half4, half4, half4>();
   check_the_result_goes_where_the_canvas_can_take_it<half4, half4, Rgb10A2>();
   check_the_result_goes_where_the_canvas_can_take_it<float4, float4, float4>();
