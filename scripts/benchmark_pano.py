@@ -183,11 +183,13 @@ def run_capture(cmd: list[str], cwd: Path | None = None) -> str:
 # outside the checkout, in its order, and Triton, which cupano imports. A point's process runs
 # the script again whatever the server holds, and with these in place that costs it a fork and
 # the import of cupano. A name the server cannot import is left to the process. cupano always
-# is: a server that keeps its own module path, as Python 3.12.3's does, would import the
-# cupano of the directory the sweep was started from, another checkout's root say, and the
-# point would run that one. Each process imports the checkout's, through this script's path.
-# Such a server would look there for the other names as well, so run_apart() tells it to
-# leave that directory off its path, which Python 3.11 and later do.
+# is: a server that keeps its own module path, as Python 3.12.3's does, would import whatever
+# cupano that path names, and the point would run that one: another checkout's on PYTHONPATH,
+# an installed copy, or before Python 3.11 the one in the directory the sweep was started
+# from. Each process imports the checkout's, through this script's path.
+#
+# Such a server would look for the other names in the directory it was started from as well.
+# run_apart() has it leave that directory off its path.
 PRELOADED = ("cv2", "numpy", "torch", "tifffile", "PIL.Image", "triton")
 
 
