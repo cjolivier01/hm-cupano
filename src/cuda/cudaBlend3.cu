@@ -1416,8 +1416,15 @@ __device__ __forceinline__ Pixel<T, CHANNELS> blend_laplacian_pixel3_remapped(
 // FusedBatchedLaplacianBlendKernel3 for level 0 of three cameras that are remapped as they are
 // read. A compact workspace runs it: `blended` is the one full-resolution buffer that route still
 // has, and it is none of the cameras' frames.
+//
+// CUPANO_ORIN_LAUNCH_BOUNDS: left alone this kernel takes 52 registers at float4, 45 at half4
+// from half4 and 46 from Rgb10A2, which gives an Orin SM nine or ten resident blocks of the
+// twelve it has room for. Held to 40 it spills - frames of 24 to 48 bytes - and a compact frame of
+// three levels still goes from 2.618 to 2.509 ms at float4 from uchar4, from 2.044 to 1.966 ms at
+// half4 and from 1.825 to 1.775 ms at half4 from Rgb10A2, on an Orin at 4096x1024. The
+// three-channel instantiations fit already, and half3 does not move: 1.655 to 1.654 ms.
 template <typename T, typename F_T, int CHANNELS, typename T_in>
-__global__ void FusedBatchedLaplacianBlendRemappedKernel3(
+__global__ CUPANO_ORIN_LAUNCH_BOUNDS void FusedBatchedLaplacianBlendRemappedKernel3(
     const RemapSource<T_in> image1,
     const T* __restrict__ gaussLow1,
     const RemapSource<T_in> image2,
