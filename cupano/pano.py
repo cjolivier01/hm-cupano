@@ -299,6 +299,11 @@ class CudaStitchPano:
         """Widest crossfade any seam pixel got, in canvas pixels. Zero unless alpha mode."""
         return self._feather_radius_px
 
+    @property
+    def cuda_graph_captured(self) -> bool:
+        """Whether process() replays a CUDA graph. False until a frame has captured one."""
+        return self._graph_state is not None
+
     def canvas_width(self) -> int:
         return self._canvas_manager.canvas_width()
 
@@ -862,6 +867,11 @@ class CudaStitchPanoN:
     def feather_radius_px(self) -> float:
         """Widest crossfade any seam pixel got, in canvas pixels. Zero unless alpha mode."""
         return self._feather_radius_px
+
+    @property
+    def cuda_graph_captured(self) -> bool:
+        """Whether process() replays a CUDA graph. False until a frame has captured one."""
+        return self._graph_state is not None
 
     def canvas_width(self) -> int:
         return self._canvas_manager.canvas_width()

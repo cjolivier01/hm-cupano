@@ -3,22 +3,33 @@ from __future__ import annotations
 
 import argparse
 import gc
+import io
 import json
+import multiprocessing
 import os
 import re
+import secrets
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
-import cv2
-import numpy as np
-import torch
-import tifffile
-from PIL import Image
+# The library search path this script was started with. OpenCV's Python package puts its own
+# library directory at the front of LD_LIBRARY_PATH when it is imported, and a benchmark binary
+# started with that loads the package's OpenCV where the soname matches, in place of the one it
+# was built against. The binaries get this path instead (binary_environment()).
+STARTUP_LD_LIBRARY_PATH = os.environ.get("LD_LIBRARY_PATH")
+
+import cv2  # noqa: E402
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+import tifffile  # noqa: E402
+from PIL import Image  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -57,6 +68,8 @@ class BenchmarkResult:
     blend_mode: str = "auto"
     # The C++ stitcher was asked to lend its workspace as the canvas and this configuration can.
     borrow_output: bool = False
+    # Why a failed point has no number, in a line (failure_reason()). `note` has the whole text.
+    reason: str = ""
 
 
 # Input/canvas/compute pixel types the C++ binaries can be asked for. The last three are what
@@ -72,6 +85,14 @@ LENDING_PIXEL_TYPES = ("f16-f16", "rgb10-f16")
 # The Triton stitchers take their canvas type from the input tensor and always accumulate in
 # float32, so only this one has a Python counterpart to compare against.
 PYTHON_PIXEL_TYPES = "u8-f32"
+
+# The input sizes of a sweep that is not given any: three small ones, then 4K and 8K frames.
+DEFAULT_SIZES = ((512, 256), (1024, 512), (2048, 1024), (3840, 2160), (7680, 4320))
+
+# The note of a Python point that was asked for a CUDA graph and ran without one. The stitcher
+# takes a capture that fails, or a device that has none, as a reason to run every frame eagerly,
+# so the point has a frame rate, and it is the eager path's.
+NO_CUDA_GRAPH = "cuda_graphs=off (asked for, none captured)"
 
 # What --blend-mode asks both engines for. "auto" is their reading of a bare level count: 0 is a
 # hard seam and anything else a Laplacian pyramid of that depth.
@@ -89,6 +110,53 @@ def two_image_config() -> BenchmarkConfig:
     return BenchmarkConfig("2x", 2, "2x", "two", False)
 
 
+def binary_environment() -> dict[str, str]:
+    """This process's environment, with the library search path it was started with."""
+    environment = dict(os.environ)
+    if STARTUP_LD_LIBRARY_PATH is None:
+        environment.pop("LD_LIBRARY_PATH", None)
+    else:
+        environment["LD_LIBRARY_PATH"] = STARTUP_LD_LIBRARY_PATH
+    return environment
+
+
+class RunFailed(RuntimeError):
+    """A run that left no result.
+
+    `reason` says how it ended and gives the last line it left: of what it wrote to stderr, or of
+    its output if it wrote nothing there. The message is the whole text. A Python point's
+    process that ended without an answer left `no result`.
+    """
+
+    def __init__(self, ending: str, output: str, message: str) -> None:
+        super().__init__(message)
+        lines = [line.strip() for line in output.splitlines() if line.strip()]
+        self.reason = f"{ending}: {lines[-1] if lines else 'no output'}"
+        self.given = (ending, output, message)
+
+    def __reduce__(self) -> tuple:
+        # For the way back from a process of run_apart(): an exception is rebuilt from its
+        # message alone unless it says otherwise, and this one is made from three things.
+        return (type(self), self.given)
+
+
+def failure_reason(exc: BaseException) -> str:
+    """Why a point has no number, in a line.
+
+    A run says how it ended (RunFailed). Anything else is an exception: its class, and the first
+    line of its message, which is where torch puts the cause, ahead of its advice. Triton's
+    compile errors open with a place in the source, `at 44:12:`, and put the cause last, so a
+    first line that ends in a colon is followed by the last one.
+    """
+    if isinstance(exc, RunFailed):
+        return exc.reason
+    lines = [line.strip() for line in str(exc).splitlines() if line.strip()]
+    if not lines:
+        return type(exc).__name__
+    cause = f"{lines[0]} {lines[-1]}" if lines[0].endswith(":") and len(lines) > 1 else lines[0]
+    return f"{type(exc).__name__}: {cause}"
+
+
 def run_capture(cmd: list[str], cwd: Path | None = None) -> str:
     print("EXEC:", " ".join(str(part) for part in cmd))
     proc = subprocess.run(
@@ -97,13 +165,98 @@ def run_capture(cmd: list[str], cwd: Path | None = None) -> str:
         check=False,
         text=True,
         capture_output=True,
+        env=binary_environment(),
     )
     output = proc.stdout + proc.stderr
     if proc.returncode != 0:
-        raise RuntimeError(
-            f"Command failed ({proc.returncode}): {' '.join(cmd)}\n{output}"
+        # A negative status is the signal that ended the run: -9 is a kill.
+        status = proc.returncode
+        raise RunFailed(
+            f"signal {-status}" if status < 0 else f"exit {status}",
+            output,
+            f"Command failed ({status}): {' '.join(cmd)}\n{output}",
         )
     return output
+
+
+# What the server a Python point is forked from imports first: what this script imports from
+# outside the checkout, in its order, and Triton, which cupano imports. A point's process runs
+# the script again whatever the server holds, and with these in place that costs it a fork and
+# the import of cupano. A name the server cannot import is left to the process. cupano always
+# is: a server that keeps its own module path, as Python 3.12.3's does, would import the
+# cupano of the directory the sweep was started from, another checkout's root say, and the
+# point would run that one. Each process imports the checkout's, through this script's path.
+# Such a server would look there for the other names as well, so run_apart() tells it to
+# leave that directory off its path, which Python 3.11 and later do.
+PRELOADED = ("cv2", "numpy", "torch", "tifffile", "PIL.Image", "triton")
+
+
+def leave_with_parent() -> None:
+    """Ends this process once the one that started it has ended."""
+    multiprocessing.parent_process().join()
+    os._exit(1)
+
+
+def answer_apart(sender, function: Callable[..., object], args: tuple, kwargs: dict) -> None:
+    """What run_apart() starts: sends what function(*args, **kwargs) returns or raises."""
+    # An interrupt is the script's to act on. The keyboard's reaches this process as well, and
+    # the script kills it on its way out.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    # A script that is killed runs nothing on its way out, and without this the process it
+    # left behind would hold the device until its frames were done, or for as long as it hung.
+    threading.Thread(target=leave_with_parent, daemon=True).start()
+    try:
+        answer = (function(*args, **kwargs), None)
+    except Exception as exc:
+        answer = (None, exc)
+    sender.send(answer)
+
+
+def run_apart(function: Callable[..., object], *args: object, **kwargs: object) -> object:
+    """What function(*args, **kwargs) returns or raises, from a process of its own.
+
+    The process is forked from a server that has imported PRELOADED. The server starts with
+    the library path binary_environment() gives: started with the one cv2 leaves behind, it
+    loaded that directory's libgomp on one machine where this process has the system's. It
+    also starts with PYTHONSAFEPATH set, which from Python 3.11 keeps the directory the
+    sweep was started from off its module path: it is a `python -c`, and this script,
+    started by its path, never looks there.
+
+    The process does not outlive the call: it is killed on every way out of here, an
+    interrupt included, and after its answer too if it has not left by then. When this
+    process is killed it ends by itself, as soon as Python runs in it again: one that is
+    inside a call that holds the interpreter stays until the call returns. Raises RunFailed
+    if it ended without a whole answer, with how it ended.
+    """
+    context = multiprocessing.get_context("forkserver")
+    context.set_forkserver_preload(list(PRELOADED))
+    if STARTUP_LD_LIBRARY_PATH is None:
+        os.environ.pop("LD_LIBRARY_PATH", None)
+    else:
+        os.environ["LD_LIBRARY_PATH"] = STARTUP_LD_LIBRARY_PATH
+    os.environ["PYTHONSAFEPATH"] = "1"
+    receiver, sender = context.Pipe(duplex=False)
+    process = context.Process(target=answer_apart, args=(sender, function, args, kwargs))
+    process.start()
+    try:
+        sender.close()
+        try:
+            result, raised = receiver.recv()
+        except (EOFError, OSError):  # no answer, or one that was cut short
+            process.join()
+            status = process.exitcode
+            ending = f"signal {-status}" if status < 0 else f"exit {status}"
+            name = getattr(function, "__name__", "work")
+            message = f"The process running {name}() ended without a result ({ending})"
+            raise RunFailed(ending, "no result", message) from None
+    finally:
+        if process.is_alive():
+            process.kill()
+        process.join()
+        receiver.close()
+    if raised is not None:
+        raise raised
+    return result
 
 
 def ensure_binary(binary: Path, target: str, build_if_needed: bool) -> Path:
@@ -180,11 +333,49 @@ def patterned_bgr(width: int, height: int, seed: int) -> np.ndarray:
     return image
 
 
+def write_whole(path: Path, write: Callable[[Path], object]) -> None:
+    """Has `write` fill a file beside `path`, then gives it the name.
+
+    An input is written only where it is missing, so one that an interrupted run left half
+    written would be kept by every run after it. The 8K ones are 17 and 33 MB. The file beside
+    it has a name no other write has, so two sweeps that share a directory each rename a whole
+    file, whatever host, container or process each is in. A writer that returns False could
+    not write, and neither could one that left an empty file.
+    """
+    partial = path.with_name(f"partial.{secrets.token_hex(8)}.{path.name}")
+    try:
+        if write(partial) is False or partial.stat().st_size == 0:
+            raise OSError(f"Could not write {path}")
+        partial.replace(path)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+
+
+def write_encoded(path: Path, image: np.ndarray) -> None:
+    """Writes the file cv2.imwrite() would, and raises where the write fails.
+
+    imwrite() says True over a PNG whose last block did not fit the disk, a short file that
+    is not empty and that no reader takes. Python's own write raises there.
+    """
+    encoded, data = cv2.imencode(path.suffix, image)
+    if not encoded:
+        raise OSError(f"Could not encode {path}")
+    path.write_bytes(data)
+
+
 def write_position_tiff(
     path: Path, width: int, height: int, xpos: int, ypos: int
 ) -> None:
+    """Writes a camera's position, and raises where the write fails.
+
+    Handed a file, tifffile has numpy write the pixels through a C stream of its own, and
+    what that stream still holds when it is closed can fail to reach the disk without a
+    word. Handed memory it writes the same bytes, and Python's own write raises.
+    """
+    encoded = io.BytesIO()
     tifffile.imwrite(
-        path,
+        encoded,
         np.zeros((height, width), dtype=np.uint8),
         resolution=(1.0, 1.0),
         extratags=[
@@ -192,6 +383,7 @@ def write_position_tiff(
             (287, 5, 1, (ypos, 1), False),
         ],
     )
+    path.write_bytes(encoded.getbuffer())
 
 
 def shared_image_name(index: int) -> str:
@@ -203,13 +395,16 @@ def shared_image_name(index: int) -> str:
 
 
 def link_shared_input(source: Path, destination: Path) -> None:
-    if destination.exists() or destination.is_symlink():
-        return
-    destination.symlink_to(os.path.relpath(source, destination.parent))
+    try:
+        destination.symlink_to(os.path.relpath(source, destination.parent))
+    except FileExistsError:
+        pass  # from an earlier sweep, or from one that is preparing this directory now
 
 
 def write_indexed_seam(path: Path, seam: np.ndarray) -> None:
-    image = Image.fromarray(seam, mode="P")
+    # Not Image.fromarray(seam, mode="P"): Pillow 11.3 warns that mode is deprecated there, at
+    # every seam. frombytes() never had the argument and writes the same file.
+    image = Image.frombytes("P", (seam.shape[1], seam.shape[0]), seam.tobytes())
     image.putpalette(
         [channel for index in range(256) for channel in (index, index, index)]
     )
@@ -252,7 +447,8 @@ def prepare_benchmark_directory(
     for index in range(config.num_images):
         image_path = base_directory / shared_image_name(index)
         if not image_path.exists():
-            cv2.imwrite(str(image_path), patterned_bgr(width, height, index))
+            image = patterned_bgr(width, height, index)
+            write_whole(image_path, lambda path: write_encoded(path, image))
         map_x_path = base_directory / f"mapping_{index:04d}_x.tif"
         map_y_path = base_directory / f"mapping_{index:04d}_y.tif"
         if not map_x_path.exists() or not map_y_path.exists():
@@ -261,12 +457,13 @@ def prepare_benchmark_directory(
                 if warp
                 else (identity_map_x(width, height), identity_map_y(width, height))
             )
-            cv2.imwrite(str(map_x_path), map_x)
-            cv2.imwrite(str(map_y_path), map_y)
+            write_whole(map_x_path, lambda path: write_encoded(path, map_x))
+            write_whole(map_y_path, lambda path: write_encoded(path, map_y))
         position_path = base_directory / f"mapping_{index:04d}.tif"
         if not position_path.exists():
-            write_position_tiff(
-                position_path, width, height, index * stride, y_offsets[index]
+            position = (index * stride, y_offsets[index])
+            write_whole(
+                position_path, lambda path: write_position_tiff(path, width, height, *position)
             )
 
     canvas_width = width + (config.num_images - 1) * stride
@@ -278,7 +475,7 @@ def prepare_benchmark_directory(
         # not cover it, leaving two thirds of the panorama black and disabling minimize_blend.
         seam = np.zeros((canvas_height, canvas_width), dtype=np.uint8)
         seam[:, stride + overlap // 2 :] = 255
-        cv2.imwrite(str(base_directory / "seam_file.png"), seam)
+        write_whole(base_directory / "seam_file.png", lambda path: write_encoded(path, seam))
         return base_directory
 
     directory = base_directory / (
@@ -296,7 +493,7 @@ def prepare_benchmark_directory(
     seam = np.zeros((canvas_height, canvas_width), dtype=np.uint8)
     for index in range(1, config.num_images):
         seam[:, index * stride + overlap // 2 :] = index
-    write_indexed_seam(directory / "seam_file.png", seam)
+    write_whole(directory / "seam_file.png", lambda path: write_indexed_seam(path, seam))
     return directory
 
 
@@ -332,6 +529,7 @@ def load_python_inputs_n(
 
 def benchmark_python(
     directory: Path,
+    size: tuple[int, int],
     levels: int,
     device: torch.device,
     iterations: int,
@@ -341,12 +539,7 @@ def benchmark_python(
     blend_mode: str = "auto",
 ) -> BenchmarkResult:
     config = config or two_image_config()
-    image_path = directory / ("image0.png" if config.generic_python else "left.png")
-    image = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
-    if image is None:
-        raise FileNotFoundError(image_path)
-    width = image.shape[1]
-    height = image.shape[0]
+    width, height = size
     stitcher = None
     inputs = None
     masks = None
@@ -363,6 +556,7 @@ def benchmark_python(
                 False,
                 "Triton not installed",
                 blend_mode=blend_mode,
+                reason="Triton not installed",
             )
         if config.generic_python:
             inputs = load_python_inputs_n(directory, device, config.num_images)
@@ -413,13 +607,10 @@ def benchmark_python(
                 torch.cuda.synchronize(device)
         elapsed = time.perf_counter() - start
         fps = iterations / elapsed
-        note = (
-            "cuda_graphs=on"
-            if enable_cuda_graphs
-            and device.type == "cuda"
-            and torch.version.hip is None
-            else "cuda_graphs=off"
-        )
+        if not enable_cuda_graphs:
+            note = "cuda_graphs=off"
+        else:
+            note = "cuda_graphs=on" if stitcher.cuda_graph_captured else NO_CUDA_GRAPH
         return BenchmarkResult(
             width,
             height,
@@ -444,6 +635,7 @@ def benchmark_python(
             False,
             str(exc),
             blend_mode=blend_mode,
+            reason=failure_reason(exc),
         )
     finally:
         stitcher = None
@@ -452,6 +644,55 @@ def benchmark_python(
         gc.collect()
         if device.type == "cuda":
             torch.cuda.empty_cache()
+
+
+def python_point(
+    directory: Path,
+    size: tuple[int, int],
+    levels: int,
+    device: torch.device,
+    iterations: int,
+    warmup: int,
+    *,
+    enable_cuda_graphs: bool,
+    config: BenchmarkConfig,
+    blend_mode: str,
+) -> BenchmarkResult:
+    """benchmark_python() with these arguments, in a process of its own.
+
+    What a point takes from the device then goes back with its process, whatever torch keeps
+    cached: on one machine empty_cache() returned nothing and the points after a few 4K ones
+    ran out of memory. This process never puts a context on the device, so the binaries have
+    all of it. And a point the system kills, an 8K one on a board without the memory for it,
+    costs the sweep that point and not its table: it is a failed point, with how its process
+    ended for a reason.
+    """
+    try:
+        return run_apart(
+            benchmark_python,
+            directory,
+            size,
+            levels,
+            device,
+            iterations,
+            warmup,
+            enable_cuda_graphs=enable_cuda_graphs,
+            config=config,
+            blend_mode=blend_mode,
+        )
+    except Exception as exc:  # the process did not come back with a result
+        return BenchmarkResult(
+            *size,
+            levels,
+            config.label,
+            "python",
+            None,
+            None,
+            False,
+            str(exc),
+            blend_mode=blend_mode,
+            reason=failure_reason(exc),
+        )
 
 
 def lends_output(pixel_types: str, blend_mode: str, levels: int) -> bool:
@@ -469,6 +710,7 @@ def lends_output(pixel_types: str, blend_mode: str, levels: int) -> bool:
 def benchmark_cpp(
     binary: Path,
     directory: Path,
+    size: tuple[int, int],
     levels: int,
     config: BenchmarkConfig | None = None,
     pixel_types: str = "u8-f32",
@@ -476,12 +718,7 @@ def benchmark_cpp(
     borrow_output: bool = False,
 ) -> BenchmarkResult:
     config = config or two_image_config()
-    image_path = directory / ("left.png" if config.layout == "2x" else "image0.png")
-    image = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
-    if image is None:
-        raise FileNotFoundError(image_path)
-    width = image.shape[1]
-    height = image.shape[0]
+    width, height = size
     command = [
         str(binary),
         "--perf",
@@ -512,7 +749,9 @@ def benchmark_cpp(
         output = run_capture(command, cwd=REPO_ROOT)
         match = re.search(r"Blend speed:\s*([0-9.]+)fps", output)
         if not match:
-            raise RuntimeError(f"Unable to parse C++ benchmark output:\n{output}")
+            raise RunFailed(
+                "no Blend speed line", output, f"Unable to parse C++ benchmark output:\n{output}"
+            )
         fps = float(match.group(1))
         return BenchmarkResult(
             width,
@@ -541,6 +780,7 @@ def benchmark_cpp(
             pixel_types=pixel_types,
             blend_mode=blend_mode,
             borrow_output=lent,
+            reason=failure_reason(exc),
         )
 
 
@@ -642,6 +882,63 @@ def print_table(rows: list[dict[str, object]]) -> None:
         )
 
 
+def point_name(result: BenchmarkResult) -> str:
+    name = f"{result.width}x{result.height} {result.configuration} levels={result.levels}"
+    return f"{name} {result.pixel_types}" if result.engine == "cpp" else name
+
+
+def points_line(what: str, why: str, points: list[str]) -> str:
+    """A line under the table: what happened, at how many points, and the first three."""
+    count = f"{len(points)} point{'s' if len(points) > 1 else ''}"
+    named = ", ".join(points[:3]) + (f" and {len(points) - 3} more" if len(points) > 3 else "")
+    return f"{what} at {count}{why}: {named}"
+
+
+# The longest reason a line under the table shows. The rest is cut.
+REASON_COLUMNS = 110
+
+
+def failure_lines(results: Iterable[BenchmarkResult]) -> list[str]:
+    """Why each failed point has no number: its reason, and the points that share it.
+
+    The larger sizes are where this happens, when a device has no room for a canvas. Reasons
+    that differ only in the numbers of their message, a size's unit included, count as one, as
+    torch's out-of-memory messages do, and the first is the one shown. So do reasons that are
+    the same for as much of them as a line shows. A dash in the table can also be a cell that
+    was never run, and those have no line: the Python engine runs one point for a row's four
+    pixel types.
+    """
+    failed: dict[tuple[str, str], tuple[str, list[str]]] = {}
+    shown: dict[tuple[str, str], tuple[str, str]] = {}
+    for result in results:
+        if result.ok:
+            continue
+        reason = "".join(ch if ch.isprintable() else " " for ch in result.reason)
+        reason = reason or "no reason given"
+        # How the point ended stays as it is: exit 1 and exit 2 are not one reason.
+        ending, colon, message = reason.partition(": ")
+        numbers = r"\d+(\.\d+)?( (bytes|[KMGT]iB))?"
+        same = (ending + colon + re.sub(numbers, "N", message))[:REASON_COLUMNS]
+        if len(reason) > REASON_COLUMNS:
+            reason = reason[: REASON_COLUMNS - 3] + "..."
+        key = (result.engine, same)
+        if key not in failed:
+            # Two reasons that part only past what a line shows would print one line twice.
+            key = shown.setdefault((result.engine, reason), key)
+        failed.setdefault(key, (reason, []))[1].append(point_name(result))
+    return [
+        points_line(f"{engine} failed", f" ({reason})", points)
+        for (engine, _), (reason, points) in failed.items()
+    ]
+
+
+def no_graph_lines(results: Iterable[BenchmarkResult]) -> list[str]:
+    """The Python points whose frame rate is not the CUDA-graph path's they were asked for."""
+    points = [point_name(result) for result in results if result.note == NO_CUDA_GRAPH]
+    why = " (none captured, so these are eager frame rates)"
+    return [points_line("python ran without a CUDA graph", why, points)] if points else []
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Benchmark 2x, 3x, and Nx C++ pano binaries against the Python Triton backends"
@@ -650,7 +947,7 @@ def parse_args() -> argparse.Namespace:
         "--sizes",
         nargs="+",
         type=parse_size,
-        default=[(512, 256), (1024, 512), (2048, 1024)],
+        default=list(DEFAULT_SIZES),
         help="Input image sizes as WIDTHxHEIGHT",
     )
     parser.add_argument(
@@ -813,43 +1110,51 @@ def main() -> int:
         )
 
     results: list[BenchmarkResult] = []
-    for width, height in args.sizes:
-        overlap = max(128, min(width - 1, int(round(width * args.overlap_fraction))))
-        for config in configurations:
-            directory = prepare_benchmark_directory(
-                work_dir, width, height, overlap, config, warp=args.warp
-            )
-            for levels in swept_levels(args.blend_mode, args.levels):
-                for pixel_types in args.pixel_types:
-                    results.append(
-                        benchmark_cpp(
-                            binaries[config.binary_kind],
-                            directory,
-                            levels,
-                            config,
-                            pixel_types,
-                            blend_mode=args.blend_mode,
-                            borrow_output=args.borrow_output,
+    try:
+        for width, height in args.sizes:
+            overlap = max(128, min(width - 1, int(round(width * args.overlap_fraction))))
+            for config in configurations:
+                directory = prepare_benchmark_directory(
+                    work_dir, width, height, overlap, config, warp=args.warp
+                )
+                for levels in swept_levels(args.blend_mode, args.levels):
+                    for pixel_types in args.pixel_types:
+                        results.append(
+                            benchmark_cpp(
+                                binaries[config.binary_kind],
+                                directory,
+                                (width, height),
+                                levels,
+                                config,
+                                pixel_types,
+                                blend_mode=args.blend_mode,
+                                borrow_output=args.borrow_output,
+                            )
                         )
-                    )
-                # Run once rather than once per pixel type: the Triton path has no equivalent
-                # knob, so the extra runs would be the same measurement relabelled.
-                if PYTHON_PIXEL_TYPES in args.pixel_types:
-                    results.append(
-                        benchmark_python(
-                            directory,
-                            levels,
-                            device,
-                            args.iterations,
-                            args.warmup,
-                            enable_cuda_graphs=not args.disable_cuda_graphs,
-                            config=config,
-                            blend_mode=args.blend_mode,
+                    # Run once rather than once per pixel type: the Triton path has no
+                    # equivalent knob, so the extra runs would be the same measurement relabelled.
+                    if PYTHON_PIXEL_TYPES in args.pixel_types:
+                        results.append(
+                            python_point(
+                                directory,
+                                (width, height),
+                                levels,
+                                device,
+                                args.iterations,
+                                args.warmup,
+                                enable_cuda_graphs=not args.disable_cuda_graphs,
+                                config=config,
+                                blend_mode=args.blend_mode,
+                            )
                         )
-                    )
-
-    rows = summarize_rows(results)
-    print_table(rows)
+    finally:
+        # Also on the way out of a sweep that was interrupted or that raised: the largest sizes
+        # come last, and what was measured before them is printed whatever happens there.
+        rows = summarize_rows(results)
+        if rows:
+            print_table(rows)
+        for line in failure_lines(results) + no_graph_lines(results):
+            print(line)
 
     if args.output_json:
         output_path = Path(args.output_json).resolve()

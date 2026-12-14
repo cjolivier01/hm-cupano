@@ -290,7 +290,7 @@ Synthetic performance benchmarks:
 make benchmark
 ```
 
-The standard input sizes are 512x256, 1024x512, and 2048x1024. The target builds the optimized two-, three-, and N-image C++ benchmark binaries when needed. Results are labelled `2x`, `3x`, `n2`, `n3`, and `n4`, with C++ and Python FPS reported for each configuration.
+The standard input sizes are 512x256, 1024x512, 2048x1024, 3840x2160 (4K), and 7680x4320 (8K). The target builds the optimized two-, three-, and N-image C++ benchmark binaries when needed. Results are labelled `2x`, `3x`, `n2`, `n3`, and `n4`, with C++ and Python FPS reported for each configuration.
 
 Override `BENCHMARK_SIZES`, `BENCHMARK_LEVELS`, `BENCHMARK_CONFIGS`, `BENCHMARK_N_IMAGES`, `BENCHMARK_ITERATIONS`, or `BENCHMARK_WARMUP` to customize a sweep, and set `BENCHMARK_OUTPUT_JSON` to save its results:
 
@@ -298,8 +298,7 @@ Override `BENCHMARK_SIZES`, `BENCHMARK_LEVELS`, `BENCHMARK_CONFIGS`, `BENCHMARK_
 make benchmark BENCHMARK_CONFIGS=2x
 make benchmark BENCHMARK_CONFIGS=3x
 make benchmark BENCHMARK_CONFIGS=nx BENCHMARK_N_IMAGES="2 3 4"
-make benchmark BENCHMARK_SIZES=3840x2160
-make benchmark BENCHMARK_SIZES=7680x4320
+make benchmark BENCHMARK_SIZES="512x256 1024x512 2048x1024"
 
 make benchmark \
   BENCHMARK_SIZES="768x384 1024x512 1536x768" \
@@ -309,7 +308,11 @@ make benchmark \
   BENCHMARK_OUTPUT_JSON=/tmp/cupano_bench.json
 ```
 
-The script generates synthetic images, identity mappings, and the appropriate grayscale or indexed seam masks, sharing common input files between configurations. Pass `BENCHMARK_ARGS=--disable-cuda-graphs` to benchmark the eager Python path instead of the CUDA-graph replay path.
+The 4K and 8K sizes are most of a sweep's time and nearly all of its memory. With the inputs already written, the default sweep takes about 9 minutes on an RTX 4090 and about 24 on a Jetson AGX Orin. Four 8K cameras stitch onto a 19200x4320 canvas. With a six-level Laplacian over `float4` the C++ stitcher takes about 12 GB of device memory for that point and the Python stitcher about 34 GB, more than a 24 GB card has, and the Python stitcher runs it at about a frame a second on a Jetson AGX Orin with 64 GB. Set `BENCHMARK_SIZES` as above to leave the two sizes out. Each Python point runs in a process of its own, so the memory it took is back before the next point starts. The process ends with the sweep, a sweep that is killed included. The exception is a process stuck inside a call that does not let Python run, a driver call that hangs say: after a killed sweep that one is still there and has to be killed by hand.
+
+A point that fails, on a device without the room for it say, shows a dash in the table and is listed under it with how its run ended and the last line it wrote to stderr, or to stdout if it wrote none there, such as `exit 2: out of memory` or `signal 9: Canvas size: 19200 x 4320`. A Python point is listed with what it raised, or with how its process ended if it was killed: `signal 9: no result`. The line of a run is its last message and can be a consequence of the cause rather than the cause. The sweep carries on. One that is interrupted drops the point it was at, still prints the table of what it measured, and writes no JSON. One that is ended by SIGTERM or a hangup, a dropped ssh session say, prints no table and writes no JSON, so run a long sweep under `nohup` or in `tmux`. The Python loader refuses a seam wider than 32768 pixels or of more than 134 million pixels, so `BENCHMARK_N_IMAGES=8` at 8K, a 34560x4320 canvas, has C++ numbers only.
+
+The script generates synthetic images, identity mappings, and the appropriate grayscale or indexed seam masks, sharing common input files between configurations. It writes them to `.benchmarks/pano` under the checkout, the images, maps and positions once and the seams on every sweep: about 280 MB of files with the default sizes, 209 MB of them the 8K inputs. Each file is written under a name of its own and renamed, so sweeps can share the directory; one that is killed can leave a `partial.*` file there. `BENCHMARK_ARGS="--work-dir <dir>"` puts them elsewhere. Pass `BENCHMARK_ARGS=--disable-cuda-graphs` to benchmark the eager Python path instead of the CUDA-graph replay path. A Python point that could not capture its graph also runs eagerly, and is listed under the table.
 
 `BENCHMARK_ARGS=--borrow-output` has the C++ stitchers lend their workspace as the canvas, the way hstream's high-bit stage runs the `f16-f16` and `rgb10-f16` stitchers; without it those rows include a copy of the whole canvas every frame. `BENCHMARK_ARGS="--blend-mode alpha"` benchmarks the feathered crossfade in both engines instead of the hard seam or Laplacian pyramid that `BENCHMARK_LEVELS` selects. `BENCHMARK_ARGS=--warp` lays the cameras out like a real rig, with warped maps and unmapped borders.
 

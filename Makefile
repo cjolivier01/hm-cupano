@@ -11,7 +11,7 @@ BAZEL_TARGETS ?= //...
 BAZEL_ARGS ?=
 
 PYTHON ?= python3
-BENCHMARK_SIZES ?= 512x256 1024x512 2048x1024
+BENCHMARK_SIZES ?= 512x256 1024x512 2048x1024 3840x2160 7680x4320
 BENCHMARK_LEVELS ?= 0 1 6
 BENCHMARK_CONFIGS ?= 2x 3x nx
 BENCHMARK_N_IMAGES ?= 2 3 4
@@ -156,7 +156,7 @@ print_targets:
 		'BAZEL_ARGS    Extra flags passed through to bazelisk (e.g. BAZEL_ARGS=--test_output=errors).' \
 		'CUDA_BAZEL_ARCHS Override detected rules_cuda arch list (e.g. sm_70;sm_80).' \
 		'PYTHON        Python interpreter for benchmark targets (default: python3).' \
-		'BENCHMARK_SIZES Override benchmark input sizes (default: 512x256 1024x512 2048x1024).' \
+		'BENCHMARK_SIZES Override benchmark input sizes (default: 512x256 1024x512 2048x1024 3840x2160 7680x4320).' \
 		'BENCHMARK_LEVELS Override blend levels (default: 0 1 6).' \
 		'BENCHMARK_CONFIGS Override camera configurations (default: 2x 3x nx).' \
 		'BENCHMARK_N_IMAGES Override N-camera counts (default: 2 3 4).' \
