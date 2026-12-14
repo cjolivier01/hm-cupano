@@ -207,10 +207,12 @@ is first copied, all of it, into every thread's stack frame.
   prints the line that says so unless it was built quiet, and that line is held whole too: the
   size of the seam map the stitcher kept at four bytes a pixel, the device or the maps as the
   reason, the slower route, and no word of a seam map's size or of how frames read one. Under a
-  minimized blend, which is of three cameras and of four here, that size is not the blend
-  region's, and over a seam map short of the canvas, which the two- and N-camera stitchers
-  stretch, it is the stretched map's and not that of the map handed in. A stitcher that has its
-  table, and an N-camera one of one camera or of nine, print nothing about a table.
+  minimized blend that size is not the blend region's, and over a seam map short of the canvas,
+  which the two- and N-camera stitchers stretch, it is the stretched map's and not that of the
+  map handed in. A blend minimizes over such maps where the camera that has them owns nothing
+  outside what the blend writes: a camera between the seams of three or of four, and the second
+  of two on the rig with its seam by the right edge. A stitcher that has its table, and an
+  N-camera one of one camera or of nine, print nothing about a table.
 - In `cudaPano_test`, `cudaPano3_test` and `cudaPanoN_test`, the tests that hold unmapped samples
   to black on a canvas nobody cleared run each stitcher twice, with its table and with the table
   taken away, so the tapped kernel and the kernels that go by the seam map are both held to it.
