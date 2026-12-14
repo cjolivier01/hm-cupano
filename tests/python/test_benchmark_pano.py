@@ -760,17 +760,25 @@ def test_an_interrupt_ends_the_work_in_flight(fork_server_environment) -> None:
     assert not running(child)
 
 
+def test_the_server_is_never_asked_for_cupano() -> None:
+    # PRELOADED says why. The script test below shows what a point makes of a cupano the
+    # server found; this holds whatever a server can find.
+    assert not [name for name in benchmark.PRELOADED if name.split(".")[0] == "cupano"]
+
+
 def test_a_script_has_its_work_done_by_a_loaded_server_and_takes_it_along(tmp_path: Path) -> None:
-    # A script started by its path from the root of another checkout: a directory with a
-    # cupano of its own, and here with a module named like one the server imports first. Its
-    # work and what the work returns are named after the main module, which is another module
-    # in the process that does the work.
+    # A script started by its path from a directory that holds a module named like one the
+    # server imports first, while PYTHONPATH names the root of another checkout: a directory
+    # with a cupano of its own. The script's work and what the work returns are named after
+    # the main module, which is another module in the process that does the work.
     elsewhere = tmp_path / "elsewhere"
-    (elsewhere / "cupano").mkdir(parents=True)
-    names = "ControlMasks = ControlMasksN = CudaStitchPano = CudaStitchPanoN = None\n"
-    (elsewhere / "cupano" / "__init__.py").write_text(names)
-    (elsewhere / "cupano" / "triton_ops.py").write_text("triton_available = None\n")
+    elsewhere.mkdir()
     (elsewhere / "tifffile.py").write_text("")
+    another = tmp_path / "another"
+    (another / "cupano").mkdir(parents=True)
+    names = "ControlMasks = ControlMasksN = CudaStitchPano = CudaStitchPanoN = None\n"
+    (another / "cupano" / "__init__.py").write_text(names)
+    (another / "cupano" / "triton_ops.py").write_text("triton_available = None\n")
     script = tmp_path / "sweep.py"
     script.write_text(
         textwrap.dedent(
@@ -841,6 +849,10 @@ def test_a_script_has_its_work_done_by_a_loaded_server_and_takes_it_along(tmp_pa
     startup = benchmark.STARTUP_LD_LIBRARY_PATH
     started_with = "/started/with" + (f":{startup}" if startup else "")
     environment = {**benchmark.binary_environment(), "LD_LIBRARY_PATH": started_with}
+    # The other checkout comes before whatever this process was started with. The script puts
+    # its own checkout before both, and so has that one's cupano all the same.
+    named = [str(another), environment.get("PYTHONPATH", "")]
+    environment["PYTHONPATH"] = os.pathsep.join(filter(None, named))
     # What keeps a start directory off a module path is the script's to set.
     environment.pop("PYTHONSAFEPATH", None)
     sweep = subprocess.Popen(
@@ -860,15 +872,18 @@ def test_a_script_has_its_work_done_by_a_loaded_server_and_takes_it_along(tmp_pa
         said = json.loads(line)
         # The work has the checkout's cupano, as the script has, and the script's copy of
         # every module the server imports first. A server that keeps its own module path
-        # looks in the directory it is started from before anywhere else. It would have found
-        # this directory's cupano, had it been asked for one, and it would have found this
-        # directory's tifffile, had the script not kept the directory off its path.
+        # looks where PYTHONPATH says and, left to itself, in the directory it is started from
+        # before anywhere else. Asked for a cupano it would have found the other checkout's,
+        # and the work would have run that one. It would have found the start directory's
+        # tifffile, had the script not kept that directory off its path.
         in_script, in_work = said.pop("origins")
         assert Path(in_script["cupano"]).parents[1] == benchmark.REPO_ROOT
         assert in_work == in_script
         # The result is of the script's own class. The process that made it was forked from a
         # server that was started with the library path the script was started with, and that
-        # had what the script imports from outside the checkout already, and no cupano.
+        # had what the script imports from outside the checkout already, and no cupano. A
+        # server that takes the script's module path, asked for one, would have had the
+        # checkout's, and the work would have been born with it.
         triton = ["triton"] if importlib.util.find_spec("triton") else []
         assert said == dict(
             own_class=True,
