@@ -40,10 +40,11 @@ On Jetson Orin (SM 8.7) the trade has been measured. An Orin SM also has room
 for twelve 128-thread blocks, and holds twelve of them up to 40 registers a
 thread, ten up to 48, nine up to 56 and eight up to 64.
 `CUPANO_ORIN_LAUNCH_BOUNDS` in `cudaUtils.cuh` asks for the 40 and is compiled
-for SM 8.7 only. It is on the three- and N-camera fused reconstruction kernels
-and on the N-camera compact blend kernel, whose four-channel instantiations
-take 42 to 56 registers without it. Frame times on an Orin, 2048x1024 inputs,
-three levels:
+for SM 8.7 only. Of the flat kernels, which read remapped buffers and not the
+camera frames (those are under "Building the pyramid from the camera frames"),
+it is on the three- and N-camera fused reconstruction kernels and on the
+N-camera compact blend kernel, whose four-channel instantiations take 42 to 56
+registers without it. Frame times on an Orin, 2048x1024 inputs, three levels:
 
 | Layout, compute type, workspace | Unbounded | Bounded |
 | --- | ---: | ---: |
@@ -54,14 +55,15 @@ three levels:
 | Four cameras, float4, compact | 9.32 ms | 9.20 ms |
 | Four cameras, half4, compact | 5.60 ms | 5.32 ms |
 
-The three-channel instantiations fit in 40 already and do not move. The
+The three-channel instantiations fit in 40 already and do not move. The flat
 two-camera reconstruction kernel is left unbounded: with the bound a frame went
 from 2.95 to 2.90 ms at float4 and from 1.57 to 1.61 ms at half3, where the
-kernel already fits and the bound only changes how it is compiled. The two- and
-three-camera compact blend kernels did not move either way, and the N-camera
-downsample got up to 7% slower. An RTX 4090 (SM 8.9) has the same register
-limits and measured between no change and 2% slower with the bounds, which is
-why they are not compiled there.
+kernel already fits and the bound only changes how it is compiled. The flat
+two- and three-camera compact blend kernels
+(`FusedBatchedLaplacianBlendKernel{,3}`) did not move either way, and the
+N-camera downsample got up to 7% slower. An RTX 4090 (SM 8.9) has the same
+register limits and measured between no change and 2% slower with the bounds,
+which is why they are not compiled there.
 
 In hstream's `gse-16a` Program path, the 14,468-by-4,190 panorama already supplies
 ample blocks without temporal batching. Matching native Blackwell builds gave:
@@ -217,28 +219,39 @@ was and stores the new one compressed. `cuobjdump -xelf` shows what it unpacks
 to.
 
 On SM 8.7 the level-0 kernels need about as many registers as their flat twins,
-and the count depends on where the result goes. The two-camera ones are
-unbounded, as the flat ones are. In a standard workspace the one that writes a
-uchar4 canvas, which is what a `uchar4` stitcher over `float4` runs into a
-canvas of the panorama's size, takes 47 registers where the flat kernel takes
-49. The one that stages the result in a float4 buffer takes 53 from uchar4
-frames and 51 from float4 frames, where the flat takes 48. In a compact
-workspace it is 48 against 45, from uchar4 frames. The three-camera standard
-kernel and both N-camera kernels keep `CUPANO_ORIN_LAUNCH_BOUNDS` and compile to
-40 registers, at the price of deeper spill frames: up to 56 bytes for three
-cameras, where the flat kernel has 40, and up to 64 for N, where the flat ones
-have 24. Without the bound those kernels take up to 58 and 54 registers and have
-no frame beyond the 8 bytes of the alpha diagnostic, so the frames are spills
-and not copies of the camera table. The uchar4 rows of the table below run
-instantiations that take fewer: 57 with three cameras and up to 51 with N where
-the kernel writes a uchar4 canvas, and up to 50 in a compact N workspace. The
-gathered downsample needs no more registers than the flat one (30 at most
-against 39). On SM 8.9, where nothing is bounded, no N-camera kernel has a stack
-frame.
+and the count depends on where the result goes. All six carry
+`CUPANO_ORIN_LAUNCH_BOUNDS`. Left alone, the two-camera standard kernel that
+writes a uchar4 canvas, which is what a `uchar4` stitcher over `float4` runs
+into a canvas of the panorama's size, takes 47 registers where the flat kernel
+takes 49. The one that stages the result in a float4 buffer takes 53 from
+uchar4 frames and 51 from float4 frames, where the flat takes 48. In a compact
+workspace it is 48 against 45, from uchar4 frames, and the three-camera compact
+kernel takes 52 where its flat twin takes 54. Those flat twins stay unbounded,
+as the timings above left them. Bounded, the three compile to 40 registers or
+fewer. At four channels the two-camera standard kernel keeps the 8-byte frame
+it had, except at float4 from float4, where it spills 8 more (16 bytes). The
+two-camera compact one spills 8 bytes at float4 from uchar4 and nothing
+elsewhere, and the three-camera compact one gets frames of 24 to 48 bytes. The
+three-camera standard kernel and both
+N-camera kernels compile to 40 registers too, at the price of deeper spill
+frames: up to 56 bytes for three cameras, where the flat kernel has 40, and up
+to 64 for N, where the flat ones have 24. Without the bound those kernels take
+up to 58 and 54 registers and have no frame beyond the 8 bytes of the alpha
+diagnostic, so the frames are spills and not copies of the camera table. The
+uchar4 rows of the first table below run instantiations that take fewer: 57
+with three cameras and up to 51 with N where the kernel writes a uchar4 canvas,
+and up to 50 in a compact N workspace. The downsample and the single-pass
+blend kernels (`BatchedBlendKernel{,3,N}` reading the frames through the maps:
+alpha, and a Laplacian of one level) are the gathered kernels without the
+bound. The downsample needs no more registers than the flat one (30 at most
+against 39) and the single-pass kernels take 20 to 36, so an Orin SM holds
+twelve blocks of each as it is. On SM 8.9, where nothing is bounded, no
+N-camera kernel has a stack frame.
 
-The bound on those three was timed on its own: the same build with and without
-it on the three kernels, on an Orin with 2048x1024 inputs and three levels,
-medians of five runs of 100 frames.
+The bound on the three-camera standard kernel and the two N-camera kernels was
+timed on its own: the same build with and without it on the three kernels, on
+an Orin with 2048x1024 inputs and three levels, medians of five runs of 100
+frames.
 
 | Layout, input and compute type, workspace | Unbounded | Bounded |
 | --- | ---: | ---: |
@@ -277,6 +290,41 @@ cameras in a standard workspace and 3.6 to 14.2% with eight, and 0.6 to 2.7%
 and 2.3 to 6.1% in a compact one. Eight cameras have the deepest spill frames,
 and there they still cost less than the extra resident blocks give. Three, five
 and seven cameras through the N-camera kernels were not timed.
+
+The bound on the two-camera kernels and the three-camera compact kernel was
+timed the same way, a build with it on those three against the same build
+without, on the same inputs.
+
+| Layout, input and compute type, workspace | Unbounded | Bounded |
+| --- | ---: | ---: |
+| Two cameras, uchar4 to float4, standard | 1.345 ms | 1.285 ms |
+| Two cameras, half4, standard | 1.258 ms | 1.195 ms |
+| Two cameras, Rgb10A2 to half4, standard | 1.103 ms | 1.065 ms |
+| Two cameras, uchar4 to float4, compact | 1.831 ms | 1.798 ms |
+| Two cameras, half4, compact | 1.470 ms | 1.425 ms |
+| Two cameras, Rgb10A2 to half4, compact | 1.284 ms | 1.288 ms |
+| Three cameras, uchar4 to float4, compact | 2.618 ms | 2.509 ms |
+| Three cameras, half4, compact | 2.044 ms | 1.966 ms |
+| Three cameras, Rgb10A2 to half4, compact | 1.825 ms | 1.775 ms |
+
+Two cameras were also timed at eleven levels, with two 7680x4190 inputs on a
+14468x4190 canvas at three and eleven, and with 3840x2160 and 7680x4320 inputs
+at eleven. Over all of those a standard or borrowed frame at four channels
+gains 3.2 to 9.4%, and a compact one 1.5 to 6.4% at float4 from uchar4 and at
+half4. A compact three-camera frame, timed at eleven levels too, gains 2.6 to
+4.2% at four channels. Three instantiations of the two-camera compact kernel
+fit in 40 registers already. The two of them that were timed, half4 from
+Rgb10A2 and half3, are compiled differently under the bound all the same and
+come out 0.2 to 0.6% and up to 0.5% slower, where two builds with the same
+N-camera code, timed at N = 2 in a standard workspace, were up to 0.34% apart
+in the same session. The half3 rows of the other two kernels stay within 0.4%.
+float4 from float4, float3 and the instantiations that stage a uchar4
+pipeline's result in a float or half buffer were not timed, and three cameras
+were timed at the table's layout only.
+
+With the bound a standard two-camera frame at four channels is 0.7 to 3.6%
+slower than two cameras through the N-camera stitcher, on the table's inputs
+and on 7680x4320 ones. Without it, it was 5.5 to 12.2% slower.
 
 The two- and three-camera kernels share their pixel functions with the flat
 kernels. The N-camera ones do not. `blend_laplacian_pixel_n_remapped()` repeats
