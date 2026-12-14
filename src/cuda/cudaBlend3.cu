@@ -1874,14 +1874,17 @@ static cudaError_t laplacian_blend_with_context3(
   if (context.allocatedChannels && context.allocatedChannels != channels)
     return cudaErrorInvalidValue;
   // The buffer a compact workspace blends level 0 into, when the cameras bring none. One level is
-  // a single pass that blends into the output: it reads no scratch, and latches none.
-  T* const level0Scratch = kGathers && context.reuseInputs && context.numLevels > 1 ? d_scratch : nullptr;
+  // a single pass that blends into the output: it reads no scratch, and latches none. The count is
+  // the one the image has room for, which a first call that was not asked for its levels ahead
+  // has yet to lower numLevels to.
+  const bool compactPyramid = context.reuseInputs && context.levelsThatFit() > 1;
+  T* const level0Scratch = kGathers && compactPyramid ? d_scratch : nullptr;
   if constexpr (kGathers) {
     if (channels != GATHER_CHANNELS || !d_loneTaps)
       return cudaErrorInvalidValue;
     if (!remap_source_is_valid(image1) || !remap_source_is_valid(image2) || !remap_source_is_valid(image3))
       return cudaErrorInvalidValue;
-    if (context.reuseInputs && context.numLevels > 1 && !d_scratch)
+    if (compactPyramid && !d_scratch)
       return cudaErrorInvalidValue;
   }
   // A context belongs to the way its images came on the first call: level 0 of its second

@@ -2914,6 +2914,92 @@ TEST(CudaBlendRemappedTest, GatheredPyramidIsBuiltInsideTheExtentsOnly) {
     check_gathered_extents_bound_the_pyramid<Rgb10A2, half4, 6, Family::Many>(compact);
   }
 }
+
+namespace {
+// A level count the image has no room for. The three- and N-camera contexts lower theirs to what
+// fits when the levels are sized, which is in the first blend unless the caller asked ahead. A
+// compact context over an image one pixel high has room for one level whatever it was built
+// with, and one level is a single pass that reads no scratch: the first call has to take a null
+// scratch like any after it, and must not latch the one it is handed, which the next call need
+// not bring. A build with assertions aborts on a latch that has changed. The two-camera context
+// keeps the count it was built with: its levels halve down to a single pixel.
+template <int N, Family family>
+void check_a_lowered_level_count_reads_no_scratch() {
+  using Context = typename ExtentBlend<float, N, family>::Context;
+  constexpr int w = 64, h = 1, batch = 1, frame_w = 8, frame_h = 4;
+  constexpr size_t pixels = static_cast<size_t>(w) * h, values = pixels * batch * 4;
+  SCOPED_TRACE("cameras=" + std::to_string(N));
+  // Opaque frames, grids that cover the canvas, an even weight and no taps: none of this is about
+  // what is blended.
+  std::vector<std::unique_ptr<OnDevice<unsigned char>>> frames;
+  for (int c = 0; c < N; ++c) {
+    std::vector<unsigned char> frame(static_cast<size_t>(frame_w) * frame_h * sizeof(uchar4));
+    for (size_t i = 0; i < frame.size(); ++i)
+      frame[i] = i % 4 == 3 ? 255 : static_cast<unsigned char>(i * 7 + c * 37 + 1);
+    frames.push_back(std::make_unique<OnDevice<unsigned char>>(frame));
+  }
+  std::vector<unsigned short> map_x(pixels), map_y(pixels);
+  for (size_t i = 0; i < pixels; ++i) {
+    map_x[i] = static_cast<unsigned short>(i % frame_w);
+    map_y[i] = static_cast<unsigned short>(i / frame_w % frame_h);
+  }
+  const OnDevice<unsigned short> d_map_x(map_x), d_map_y(map_y);
+  const OnDevice<float> d_mask(std::vector<float>(pixels * N, 1.0f / N));
+  const OnDevice<int> d_taps(std::vector<int>(pixels, kNoLoneTap));
+  const auto camera = [&](int c) {
+    const CudaSurface<uchar4> surface{
+        reinterpret_cast<uchar4*>(frames[c]->get()),
+        static_cast<std::uint32_t>(frame_w),
+        static_cast<std::uint32_t>(frame_h),
+        static_cast<std::uint32_t>(frame_w * sizeof(uchar4))};
+    return RemapSource<uchar4>{surface, d_map_x.get(), d_map_y.get(), 0, 0, w, h, 255};
+  };
+  const auto blend = [&](Context& context, float* scratch, const OnDevice<float>& output) {
+    if constexpr (family == Family::Three) {
+      return cudaBatchedLaplacianBlendRemapped3<uchar4, float4>(
+          camera(0), camera(1), camera(2), d_mask.get(), d_taps.get(), scratch, output.get(), context, 0);
+    } else {
+      RemapSources<uchar4, N> sources{};
+      for (int c = 0; c < N; ++c)
+        sources.image[c] = camera(c);
+      return cudaBatchedLaplacianBlendRemappedN<uchar4, float4, N>(
+          sources, d_mask.get(), d_taps.get(), scratch, output.get(), context, 0, /*cacheMaskPyramid=*/true);
+    }
+  };
+  const OnDevice<float> d_expected(values), d_scratch(values);
+  {
+    Context one(w, h, 1, batch, /*reuseInputs=*/true);
+    ASSERT_EQ(blend(one, nullptr, d_expected), cudaSuccess);
+    CUDA_CHECK(cudaDeviceSynchronize());
+  }
+  const std::vector<float> expected = d_expected.download();
+  ASSERT_EQ(expected.size(), values);
+  ASSERT_FALSE(std::all_of(expected.begin(), expected.end(), [](float v) { return v == 0.0f; }));
+  // With no scratch on the first call and one on the second, and the other way round.
+  for (bool scratch_first : {false, true}) {
+    SCOPED_TRACE(scratch_first ? "a scratch on the first call" : "no scratch on the first call");
+    Context lowered(w, h, 3, batch, /*reuseInputs=*/true);
+    EXPECT_EQ(lowered.levelsThatFit(), 1);
+    const OnDevice<float> d_first(values), d_second(values), d_third(values);
+    ASSERT_EQ(blend(lowered, scratch_first ? d_scratch.get() : nullptr, d_first), cudaSuccess)
+        << "a single pass was refused for want of a scratch";
+    EXPECT_EQ(lowered.numLevels, 1);
+    ASSERT_EQ(blend(lowered, scratch_first ? nullptr : d_scratch.get(), d_second), cudaSuccess);
+    ASSERT_EQ(blend(lowered, scratch_first ? d_scratch.get() : nullptr, d_third), cudaSuccess);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    EXPECT_TRUE(same_bytes(expected, d_first));
+    EXPECT_TRUE(same_bytes(expected, d_second));
+    EXPECT_TRUE(same_bytes(expected, d_third));
+  }
+}
+} // namespace
+
+TEST(CudaBlendRemappedTest, ALevelCountTheImageLowersToOneReadsNoScratch) {
+  check_a_lowered_level_count_reads_no_scratch<3, Family::Three>();
+  check_a_lowered_level_count_reads_no_scratch<2, Family::Many>();
+  check_a_lowered_level_count_reads_no_scratch<5, Family::Many>();
+}
+
 TEST(CudaBlendRemappedTest, PyramidsRejectWhatTheyCannotBlend) {
   check_remapped_pyramids_reject_what_they_cannot_blend<2, Family::Two>();
   check_remapped_pyramids_reject_what_they_cannot_blend<3, Family::Three>();

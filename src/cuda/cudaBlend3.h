@@ -131,6 +131,27 @@ struct CudaBatchLaplacianBlendContext3 {
   }
 
   /**
+   * @brief numLevels as allocateLevels() leaves it: lowered to what the image has room for. A
+   *        level is halved only while both its sides are at least two pixels.
+   *
+   * A first blend that was not asked for its levels ahead reads this before it allocates them. A
+   * count the image lowers to one is a single pass, which reads no scratch buffer and latches
+   * none.
+   */
+  int levelsThatFit() const {
+    // We can only go down so small
+    constexpr int kSmallestAllowableSide = 2; // maybe useful for unit tests only
+    int width = imageWidth, height = imageHeight;
+    for (int level = 1; level < numLevels; level++) {
+      if (width < kSmallestAllowableSide || height < kSmallestAllowableSide)
+        return level;
+      width = (width + 1) / 2;
+      height = (height + 1) / 2;
+    }
+    return numLevels;
+  }
+
+  /**
    * @brief Sets the level sizes and asks the device for every buffer the reference blends keep
    *        that is not there yet, for images of `channels` channels. Everything said of
    *        CudaBatchLaplacianBlendContext::allocateLevels() holds here.
@@ -149,16 +170,14 @@ struct CudaBatchLaplacianBlendContext3 {
       return status;
     hm::gpu::CudaStreamFence::RecordOnExit record_completion(completion, stream);
     allocatedChannels = channels;
+    const int fit = levelsThatFit();
+    if (fit < numLevels) {
+      std::fprintf(stderr, "Adjusting max levels from %d to %d\n", numLevels, fit);
+      numLevels = fit;
+    }
     widths[0] = imageWidth;
     heights[0] = imageHeight;
     for (int level = 1; level < numLevels; level++) {
-      // We can only go down so small
-      constexpr int kSmallestAllowableSide = 2; // maybe useful for unit tests only
-      if (widths[level - 1] < kSmallestAllowableSide || heights[level - 1] < kSmallestAllowableSide) {
-        std::fprintf(stderr, "Adjusting max levels from %d to %d\n", numLevels, level);
-        numLevels = level;
-        break;
-      }
       widths[level] = (widths[level - 1] + 1) / 2;
       heights[level] = (heights[level - 1] + 1) / 2;
     }

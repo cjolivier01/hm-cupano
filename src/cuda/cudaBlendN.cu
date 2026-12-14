@@ -1835,11 +1835,17 @@ static cudaError_t laplacian_blend_with_context_n(
   CUDA_CHECK(context.completion.initialize());
   hm::gpu::CudaStreamFence::RecordOnExit record_completion(context.completion, stream);
 
+  // A compact workspace of more than one level blends level 0 into a buffer, which the cameras do
+  // not bring. One level is a single pass that reads no scratch. The count is the one the image
+  // has room for, which a first call that was not asked for its levels ahead has yet to lower
+  // numLevels to.
+  [[maybe_unused]] const bool compactPyramid = context.reuseInputs && context.levelsThatFit() > 1;
+
   // 1) Validate
   if constexpr (kGathers) {
     if (!remap_sources_are_valid(images) || !d_loneTaps)
       return cudaErrorInvalidValue;
-    if (context.reuseInputs && context.numLevels > 1 && !d_scratch)
+    if (compactPyramid && !d_scratch)
       return cudaErrorInvalidValue;
   } else {
     if ((int)images.size() != N_IMAGES)
@@ -1872,7 +1878,7 @@ static cudaError_t laplacian_blend_with_context_n(
     if constexpr (kGathers) {
       // No level-0 images. A compact workspace of more than one level blends level 0 into the
       // first one's place all the same. One level is a single pass that reads no scratch.
-      context.d_gauss[i][0] = i == 0 && context.reuseInputs && context.numLevels > 1 ? d_scratch : nullptr;
+      context.d_gauss[i][0] = i == 0 && compactPyramid ? d_scratch : nullptr;
     } else {
       context.d_gauss[i][0] = const_cast<T*>(images[i]);
     }
