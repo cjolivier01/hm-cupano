@@ -231,10 +231,15 @@ def run_apart(function: Callable[..., object], *args: object, **kwargs: object) 
     the script's own directory, or with -m, the script does look there; with -E the server
     is handed the flag and ignores the variable. A server that keeps its own module path
     can then have a module of one name from another place than the script. For a module in
-    the checkout's root or in the script's own directory that is so in every start by the
-    script's path: the script has both on its path wherever it is started, the root first
-    before it imports cupano, and such a server has them only where PYTHONPATH names them.
-    Neither holds a module of a name the server imports.
+    the checkout's root or in the script's own directory it does not take one of those
+    starts. The script puts the root first on its path before it imports cupano, after its
+    other imports, and started by its path without -P, -I or PYTHONSAFEPATH set it has its
+    own directory first from the beginning. A server that takes the script's path looks in
+    the root for every name, so for a module there it can differ from the script for the
+    five imported before cupano. A server that keeps its own path can differ there for
+    Triton, which cupano imports, and for a module in the script's own directory for all
+    six: it has either directory only where PYTHONPATH names it. Neither holds a module of
+    a name the server imports.
 
     The process does not outlive the call: it is killed on every way out of here, an
     interrupt included, and after its answer too if it has not left by then. When this
