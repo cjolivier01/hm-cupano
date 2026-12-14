@@ -258,7 +258,7 @@ inline cudaError_t cudaEventElapsedTime(float* ms, cudaEvent_t start, cudaEvent_
   return cudaSuccess;
 }
 
-inline cudaError_t cudaMalloc(void** ptr, std::size_t size) {
+inline cudaError_t vulkan_allocate(void** ptr, std::size_t size) {
   if (!ptr || size == 0) {
     cuda_set_last_error(cudaErrorInvalidValue);
     return cudaErrorInvalidValue;
@@ -273,24 +273,26 @@ inline cudaError_t cudaMalloc(void** ptr, std::size_t size) {
 }
 
 template <typename T>
-inline cudaError_t cudaMalloc(T** ptr, std::size_t size) {
-  return cudaMalloc(reinterpret_cast<void**>(ptr), size);
+inline cudaError_t vulkan_allocate(T** ptr, std::size_t size) {
+  return vulkan_allocate(reinterpret_cast<void**>(ptr), size);
 }
 
-inline cudaError_t cudaFree(void* ptr) {
+inline cudaError_t vulkan_release(void* ptr) {
   std::free(ptr);
   cuda_set_last_error(cudaSuccess);
   return cudaSuccess;
 }
 
 template <typename T>
-inline cudaError_t cudaFree(T* ptr) {
-  return cudaFree(reinterpret_cast<void*>(ptr));
+inline cudaError_t vulkan_release(T* ptr) {
+  return vulkan_release(reinterpret_cast<void*>(ptr));
 }
 
 // CPU compatibility operations complete immediately; the stream is accepted for API parity.
+#define cudaStreamLegacy nullptr
+
 inline cudaError_t cudaMallocAsync(void** ptr, std::size_t size, cudaStream_t) {
-  return cudaMalloc(ptr, size);
+  return vulkan_allocate(ptr, size);
 }
 
 template <typename T>
@@ -299,7 +301,7 @@ inline cudaError_t cudaMallocAsync(T** ptr, std::size_t size, cudaStream_t strea
 }
 
 inline cudaError_t cudaFreeAsync(void* ptr, cudaStream_t) {
-  return cudaFree(ptr);
+  return vulkan_release(ptr);
 }
 
 inline cudaError_t cudaStreamWaitEvent(cudaStream_t, cudaEvent_t event, unsigned int) {

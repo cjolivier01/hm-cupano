@@ -523,7 +523,7 @@ class CudaMat {
 
  private:
   cudaError_t allocate(size_t bytes) {
-    return stream_ ? cudaMallocAsync(&d_data_, bytes, *stream_) : cudaMalloc(&d_data_, bytes);
+    return stream_ ? cudaMallocAsync(&d_data_, bytes, *stream_) : hm::gpu::allocate_device_ready(&d_data_, bytes);
   }
 
   std::optional<cudaStream_t> stream_;
@@ -638,7 +638,8 @@ inline std::unique_ptr<CudaMat<int>> upload_tap_table(const int* taps, int width
   const cv::Mat host(height, width, CV_32S, const_cast<int*>(taps));
   auto table = std::make_unique<CudaMat<int>>(host, /*copy=*/false);
   if (table->is_valid() &&
-      cudaMemcpy(table->data(), taps, host.total() * sizeof(int), cudaMemcpyHostToDevice) == cudaSuccess)
+      cudaMemcpy(table->data(), taps, host.total() * sizeof(int), cudaMemcpyHostToDevice) == cudaSuccess &&
+      cudaStreamSynchronize(cudaStream_t{}) == cudaSuccess)
     return table;
   if (clean)
     (void)cudaGetLastError();

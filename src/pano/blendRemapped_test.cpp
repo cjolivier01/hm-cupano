@@ -1,3 +1,4 @@
+#include <cupano/gpu/gpu_runtime.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -33,7 +34,7 @@
 #include <unordered_map>
 
 // The requests for device memory that are made while a stitcher is built, in order, and a device
-// that has only so much to give them. cudaMalloc(), cudaMallocAsync() and the two frees are
+// that has only so much to give them. cudaMallocAsync() and cudaFreeAsync() are
 // defined in this executable, where every lookup finds them ahead of the runtime's, and hand each
 // call on to the runtime. Nothing is recorded and nothing refused but while a test has a Watch,
 // so the other tests get the runtime's calls as they are.
@@ -42,7 +43,7 @@ struct Request {
   void* pointer; // What the device gave, or null where it was refused.
   size_t bytes;
   size_t held; // What the requests watched held before this one.
-  bool ordered; // Ordered on a stream: a level of a blend context, where a stitcher's own buffers are not.
+  bool ordered; // Pyramid requests; immediately-ready storage uses the explicit legacy stream.
 };
 struct State {
   std::mutex mutex;
@@ -136,19 +137,13 @@ class Watch {
 } // namespace device_requests
 
 extern "C" {
-__attribute__((visibility("default"))) cudaError_t cudaMalloc(void** devPtr, size_t size) {
-  static const auto real = device_requests::runtimes<cudaError_t (*)(void**, size_t)>("cudaMalloc");
-  return device_requests::request(devPtr, size, false, [&](size_t bytes) { return real(devPtr, bytes); });
-}
+
 __attribute__((visibility("default"))) cudaError_t cudaMallocAsync(void** devPtr, size_t size, cudaStream_t hStream) {
   static const auto real = device_requests::runtimes<cudaError_t (*)(void**, size_t, cudaStream_t)>("cudaMallocAsync");
-  return device_requests::request(devPtr, size, true, [&](size_t bytes) { return real(devPtr, bytes, hStream); });
+  return device_requests::request(
+      devPtr, size, hStream != cudaStreamLegacy, [&](size_t bytes) { return real(devPtr, bytes, hStream); });
 }
-__attribute__((visibility("default"))) cudaError_t cudaFree(void* devPtr) {
-  static const auto real = device_requests::runtimes<cudaError_t (*)(void*)>("cudaFree");
-  device_requests::released(devPtr);
-  return real(devPtr);
-}
+
 __attribute__((visibility("default"))) cudaError_t cudaFreeAsync(void* devPtr, cudaStream_t hStream) {
   static const auto real = device_requests::runtimes<cudaError_t (*)(void*, cudaStream_t)>("cudaFreeAsync");
   device_requests::released(devPtr);
@@ -706,6 +701,9 @@ struct Frames {
               SurfaceInfo{c.frame_w, c.frame_h, static_cast<int>(row * sizeof(T)), storage.back()->data()}, kBatch));
       ptrs.push_back(views.back().get());
     }
+    // Pageable H2D may only be staged on return. Nonblocking consumers cannot
+    // rely on a later allocation to finish these default-stream uploads.
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(cudaStream_t{}));
   }
 };
 
@@ -1619,7 +1617,7 @@ TEST(BlendRemappedTest, NoTableFromMapsThatAreNotAsUploaded) {
   // their scratch and their maps before the table and read none of the results. One stays
   // pending, with the code of whichever call failed last.
   void* refused = nullptr;
-  EXPECT_NE(cudaMalloc(&refused, size_t{1} << 42), cudaSuccess);
+  EXPECT_NE(hm::gpu::allocate_device_ready(&refused, size_t{1} << 42), cudaSuccess);
   EXPECT_TRUE(hm::detail::upload_tap_table(&no_tap, 1 << 20, 1 << 20) == nullptr);
   EXPECT_NE(cudaGetLastError(), cudaSuccess);
 
@@ -1844,7 +1842,7 @@ TEST(BlendRemappedTest, APyramidsLevelsAreAskedForAtConstruction) {
 TEST(BlendRemappedTest, ARefusedLevelIsLeftToTheFirstFrame) {
   constexpr int kSide = 1 << 20, kChannels = 4;
   float* d_small = nullptr;
-  ASSERT_EQ(cudaSuccess, cudaMalloc(&d_small, 64 * sizeof(float)));
+  ASSERT_EQ(cudaSuccess, hm::gpu::allocate_device_ready(&d_small, 64 * sizeof(float)));
   const auto check = [&](auto& context, auto& pending, const auto& blend) {
     (void)cudaGetLastError();
     allocate_levels_ahead(context, kChannels);
@@ -1867,7 +1865,7 @@ TEST(BlendRemappedTest, ARefusedLevelIsLeftToTheFirstFrame) {
     (void)cudaGetLastError();
 
     void* refused = nullptr;
-    EXPECT_NE(cudaMalloc(&refused, size_t{1} << 42), cudaSuccess);
+    EXPECT_NE(hm::gpu::allocate_device_ready(&refused, size_t{1} << 42), cudaSuccess);
     allocate_levels_ahead(pending, kChannels);
     EXPECT_NE(cudaGetLastError(), cudaSuccess);
   };
@@ -1894,15 +1892,15 @@ TEST(BlendRemappedTest, ARefusedLevelIsLeftToTheFirstFrame) {
       return cudaBatchedLaplacianBlendWithContextN<float, float, 2, 4>(images, d_small, d_small, c, 0);
     });
   }
-  EXPECT_EQ(cudaSuccess, cudaFree(d_small));
+  EXPECT_EQ(cudaSuccess, hm::gpu::free_device_ready(d_small));
 }
 #endif
 
 #if GPU_BACKEND_CUDA
 // The order a constructor asks the device in, and what the order is for. With a device that gives
 // everything, the tap table is the last request and every level of the pyramid comes before it:
-// a blend context orders its requests on a stream and a stitcher's own buffers are not, which
-// tells the two apart. Then the same stitcher is built on a device half a table short of all
+// a blend context uses the caller stream; ready allocations use the explicit legacy stream,
+// which tells the two apart. Then the same stitcher is built on a device half a table short of all
 // that. It is refused the table and nothing else, says so, has its whole pyramid and stitches
 // the bytes of the first, by the route that needs no table. Asked for the other way round, the
 // table would be given and a level refused. `make` is (quiet) -> a stitcher, `table_of` its
@@ -2395,7 +2393,7 @@ using OnDevice = std::unique_ptr<T, cuda::CudaFreeDeleter<T>>;
 template <typename T>
 OnDevice<T> on_device(const std::vector<T>& host) {
   T* device = nullptr;
-  EXPECT_EQ(cudaSuccess, cudaMalloc(reinterpret_cast<void**>(&device), host.size() * sizeof(T)));
+  EXPECT_EQ(cudaSuccess, hm::gpu::allocate_device_ready(reinterpret_cast<void**>(&device), host.size() * sizeof(T)));
   EXPECT_EQ(cudaSuccess, cudaMemcpy(device, host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice));
   return OnDevice<T>(device);
 }

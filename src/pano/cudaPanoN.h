@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cupano/gpu/gpu_runtime.h>
 #include <memory>
 #include <optional>
 #include <variant>
@@ -22,7 +23,7 @@ template <typename T>
 struct CudaFreeDeleter {
   void operator()(T* ptr) const noexcept {
     if (ptr)
-      cudaFree(ptr);
+      hm::gpu::free_device_ready(ptr);
   }
 };
 

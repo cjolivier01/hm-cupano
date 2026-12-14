@@ -59,6 +59,7 @@ using gpu_bfloat16 = hip_bfloat16;
 #define cudaMemcpyDefault hipMemcpyDefault
 
 #define cudaGetDeviceCount hipGetDeviceCount
+#define cudaGetDevice hipGetDevice
 #define cudaGetDeviceProperties hipGetDeviceProperties
 #define cudaSetDevice hipSetDevice
 #define cudaGetLastError hipGetLastError
@@ -68,6 +69,10 @@ using gpu_bfloat16 = hip_bfloat16;
 #define cudaStreamCreate hipStreamCreate
 #define cudaStreamCreateWithFlags hipStreamCreateWithFlags
 #define cudaStreamNonBlocking hipStreamNonBlocking
+#ifndef hipStreamLegacy
+#define hipStreamLegacy ((hipStream_t)1)
+#endif
+#define cudaStreamLegacy hipStreamLegacy
 #define cudaStreamDestroy hipStreamDestroy
 #define cudaStreamSynchronize hipStreamSynchronize
 #define cudaEventCreate hipEventCreate
@@ -77,8 +82,8 @@ using gpu_bfloat16 = hip_bfloat16;
 #define cudaEventSynchronize hipEventSynchronize
 #define cudaEventElapsedTime hipEventElapsedTime
 
-#define cudaMalloc hipMalloc
-#define cudaFree hipFree
+#define cudaPointerAttributes hipPointerAttribute_t
+#define cudaPointerGetAttributes hipPointerGetAttributes
 #define cudaMallocAsync hipMallocAsync
 #define cudaFreeAsync hipFreeAsync
 #define cudaStreamWaitEvent hipStreamWaitEvent
@@ -126,3 +131,60 @@ using gpu_bfloat16 = __nv_bfloat16;
   func<<<(grid), (block), (shared), (stream)>>>(__VA_ARGS__)
 
 #endif // backend select
+
+// Legacy APIs without a caller stream promise immediately usable storage and
+// complete retirement on return. Keep those boundaries explicit while using
+// the stream-ordered allocator. Stream-owned paths should call the async APIs
+// directly on their owning stream instead.
+namespace hm {
+namespace gpu {
+template <typename T>
+inline cudaError_t allocate_device_ready(T** pointer, size_t bytes) {
+  if (!pointer)
+    return cudaErrorInvalidValue;
+  *pointer = nullptr;
+  auto status = cudaMallocAsync(reinterpret_cast<void**>(pointer), bytes, cudaStreamLegacy);
+  if (status != cudaSuccess)
+    return status;
+  status = cudaStreamSynchronize(cudaStreamLegacy);
+  if (status != cudaSuccess) {
+    cudaFreeAsync(*pointer, cudaStreamLegacy);
+    cudaStreamSynchronize(cudaStreamLegacy);
+    *pointer = nullptr;
+  }
+  return status;
+}
+inline cudaError_t free_device_ready(void* pointer) {
+  if (!pointer)
+    return cudaSuccess;
+#if !GPU_BACKEND_VULKAN
+  // A streamless owner may be destroyed while another GPU is current.
+  cudaPointerAttributes attributes{};
+  auto status = cudaPointerGetAttributes(&attributes, pointer);
+  if (status != cudaSuccess)
+    return status;
+  int previous = -1;
+  status = cudaGetDevice(&previous);
+  if (status != cudaSuccess)
+    return status;
+  const int device = attributes.device;
+  if (device != previous && (status = cudaSetDevice(device)) != cudaSuccess)
+    return status;
+#else
+  auto status = cudaSuccess;
+#endif
+  // No stream is supplied by this API, so consumers may be on any stream.
+  status = cudaDeviceSynchronize();
+  // A reported execution error must not skip the retirement attempt.
+  const auto released = cudaFreeAsync(pointer, cudaStreamLegacy);
+  const auto completed = released == cudaSuccess ? cudaStreamSynchronize(cudaStreamLegacy) : released;
+  if (status == cudaSuccess)
+    status = completed;
+#if !GPU_BACKEND_VULKAN
+  if (previous != device)
+    cudaSetDevice(previous);
+#endif
+  return status;
+}
+} // namespace gpu
+} // namespace hm

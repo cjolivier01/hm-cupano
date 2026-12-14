@@ -25,7 +25,7 @@ TEST(CudaMatBasic, UploadDownloadUchar3) {
 
 TEST(CudaMatBasic, ExplicitStreamsAndHostCopies) {
   cudaStream_t stream;
-  ASSERT_EQ(cudaSuccess, cudaStreamCreate(&stream));
+  ASSERT_EQ(cudaSuccess, cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
   for (cudaStream_t selected : {cudaStream_t{}, stream}) {
     cv::Mat cpu(8, 16, CV_32FC1, cv::Scalar(17));
     CudaMat<float> uploaded(cpu, true, selected);

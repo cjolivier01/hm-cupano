@@ -34,7 +34,7 @@ local_cuda_sdk_repository = use_repo_rule("@jetson-utils//bazel:dependencies.bzl
 
 git_repository(
     name = "jetson-utils",
-    commit = "c0754dd37535a50f423a3cb4aa601e36ddf77242",
+    commit = "ee8b2fb976ec60c79e5c9e33dd01e19359587769",
     remote = "ssh://git@github.com/cjolivier01/jetson-utils",
 )
 
