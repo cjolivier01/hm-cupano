@@ -261,6 +261,10 @@ def test_two_sweeps_can_link_one_input_at_once(monkeypatch, tmp_path: Path) -> N
     # A link from an earlier sweep is left as it is.
     benchmark.link_shared_input(tmp_path / "another.tif", destination)
     assert destination.read_bytes() == b"a map"
+    # Anything else that keeps a link from being made is an error: here its directory is not
+    # there. Passed over, it would be a binary that fails later for an input it cannot find.
+    with pytest.raises(FileNotFoundError):
+        benchmark.link_shared_input(source, tmp_path / "n4" / "mapping_0002.tif")
 
 
 def test_warped_inputs_have_offset_cameras_and_unmapped_borders(tmp_path: Path) -> None:
