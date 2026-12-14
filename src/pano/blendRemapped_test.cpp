@@ -224,6 +224,27 @@ Rig holed_rig(int n) {
   return minimized_rig(n, cv::Range(0, INT_MAX));
 }
 
+// A rig a minimized blend takes whose seams are near the right edge: eight columns apart from
+// column 440 of a canvas 520 wide, so the 128 columns such a blend writes either side of them
+// run to that edge. The first camera's grid covers everything left of what the blend writes, and
+// unmapped entries stay inside it.
+Rig edge_seam_rig(int n) {
+  std::vector<Camera> cameras;
+  for (int i = 0; i < n; ++i) {
+    Camera c = camera(i);
+    if (i == 0 || i == n - 1) {
+      c.grid_w = i == 0 ? 450 : 100;
+      c.grid_h = 48;
+      c.x = i == 0 ? 0 : 420;
+      c.y = 0;
+    } else {
+      c.x = 425 + 4 * i;
+    }
+    cameras.push_back(c);
+  }
+  return rig_of(std::move(cameras), 440, 8, cv::Range(320, 500));
+}
+
 // One camera's frame is past what a tap can address: the first camera's a column too wide, or
 // the last camera's a row too high. The maps are the warped rig's, made for frames a tap can
 // address, but for one column of that camera's grid, among the pixels it owns, which maps to the
@@ -1983,8 +2004,24 @@ TEST(HardSeamTapsTest, ASeamMapShortOfTheCanvasIsStretchedFirst) {
 }
 
 // What the line a stitcher without its table prints gives as the reason, where the reason is that
-// its seam map is not the canvas's size.
+// its seam map is not the canvas's size, and what it says of the frames then.
 constexpr char kSeamMapOfAnotherSize[] = "the seam map is that size and the canvas is not";
+constexpr char kReadByTheCanvas[] =
+    "frames take the older route, which reads the seam map by the canvas's width and height";
+
+// That line, in what the constructor of `pano` printed. `line` is how it starts. The size and the
+// bytes it gives are those of the seam map the stitcher kept, four bytes a pixel: the table that
+// was not asked for, and not the canvas or the region of a blend that minimizes.
+template <class Pano>
+void expect_the_line_gives_the_seam_map(const Pano& pano, const char* line, const std::string& out) {
+  const int w = pano.hard_seam_map()->width(), h = pano.hard_seam_map()->height();
+  const std::string expected =
+      (::testing::Message() << line << " (" << w << "x" << h << ", " << 4 * static_cast<size_t>(w) * h
+                            << " bytes): " << kSeamMapOfAnotherSize)
+          .GetString();
+  EXPECT_NE(out.find(expected), std::string::npos) << "\"" << expected << "\" in what was printed: \"" << out << "\"";
+  EXPECT_NE(out.find(kReadByTheCanvas), std::string::npos) << "printed: \"" << out << "\"";
+}
 
 // A seam map that is not the canvas's size gets no table. A table is the size of its seam map,
 // and one of another size fits no canvas the stitcher allocates (hard_seam_taps_fit()): every
@@ -2003,15 +2040,24 @@ constexpr char kSeamMapOfAnotherSize[] = "the seam map is that size and the canv
 // larger one that far.
 //
 // The baseline under a blend that minimizes is rendered from the same seam map and gets its table
-// at the same place. A larger seam map keeps a blend from minimizing and the two- and N-camera
-// stitchers stretch a smaller one, so the stitcher that gets there is the three-camera one over
-// a smaller map: it minimizes, keeps the map and builds no table. It is handed no frame. Over a
-// seam map short of the canvas the kernels that go by the map read labels past its end.
+// at the same place. Two such cases are built here, and neither is handed a frame. One is the
+// three-camera stitcher over a seam map two rows short of the canvas, which it keeps as it is:
+// the kernels that go by the map would read labels past its end. The other is a seam map a
+// column wider than the canvas. With the seams in the middle of the canvas no blend minimizes
+// over such a map: the column beyond the canvas is outside what the blend writes, and no
+// camera's grid has it. With the seams within 128 columns of the right edge, which is how far
+// either side of them a blend writes, that column is inside what the blend writes, nothing asks
+// a grid for it, and the blend minimizes: in the three-camera stitcher in any build, and in the
+// other two where a larger map gets that far. The region that blend writes then ends a column
+// past the canvas, where the copy into the canvas stops, and the baseline under it reads the map
+// sheared, as above, while the blend's mask is cut from the map as it is.
 TEST(HardSeamTapsTest, ASeamMapThatIsNotTheCanvasSizeGetsNoTable) {
-  // The guard: a table would fit only over a seam map of the canvas's width and height.
+  // The guard: a table would fit only over a seam map of the canvas's width and height. The last
+  // two canvases have the seam map's area in another shape.
   const cv::Mat sized(30, 40, CV_8U);
   EXPECT_TRUE(hard_seam_taps_would_fit(sized, 40, 30));
-  for (const cv::Size canvas : {cv::Size(39, 30), cv::Size(41, 30), cv::Size(40, 29), cv::Size(40, 31)})
+  for (const cv::Size canvas :
+       {cv::Size(39, 30), cv::Size(41, 30), cv::Size(40, 29), cv::Size(40, 31), cv::Size(30, 40), cv::Size(60, 20)})
     EXPECT_FALSE(hard_seam_taps_would_fit(sized, canvas.width, canvas.height)) << canvas;
 
   const BlendSettings hard_seam(0);
@@ -2033,8 +2079,6 @@ TEST(HardSeamTapsTest, ASeamMapThatIsNotTheCanvasSizeGetsNoTable) {
           testing::internal::CaptureStdout();
           auto over_the_larger_map = build(/*larger=*/true, /*quiet=*/false);
           const std::string out = testing::internal::GetCapturedStdout();
-          EXPECT_NE(out.find(line), std::string::npos) << "\"" << line << "\" in what was printed: \"" << out << "\"";
-          EXPECT_NE(out.find(kSeamMapOfAnotherSize), std::string::npos) << "printed: \"" << out << "\"";
           testing::internal::CaptureStdout();
           auto built_quiet = build(/*larger=*/true, /*quiet=*/true);
           const std::string quiet_out = testing::internal::GetCapturedStdout();
@@ -2045,6 +2089,7 @@ TEST(HardSeamTapsTest, ASeamMapThatIsNotTheCanvasSizeGetsNoTable) {
           ASSERT_TRUE(over_the_larger_map->hard_seam_map() != nullptr);
           EXPECT_EQ(over_the_larger_map->canvas_width() + by.columns, over_the_larger_map->hard_seam_map()->width());
           EXPECT_EQ(over_the_larger_map->canvas_height() + by.rows, over_the_larger_map->hard_seam_map()->height());
+          expect_the_line_gives_the_seam_map(*over_the_larger_map, line, out);
           EXPECT_TRUE(over_the_larger_map->hard_seam_taps() == nullptr);
           EXPECT_TRUE(built_quiet->hard_seam_taps() == nullptr);
           // With a table of another size in the stitcher over the canvas-sized map both would go by
@@ -2090,40 +2135,82 @@ TEST(HardSeamTapsTest, ASeamMapThatIsNotTheCanvasSizeGetsNoTable) {
 #endif
   }
 
-  {
-    SCOPED_TRACE("three cameras, a minimized blend over a seam map two rows short");
-    const Rig rig = minimized_rig(3);
-    const auto build = [&](bool shorter, bool quiet) {
-      ControlMasks3 m = three_camera_masks(rig.masks);
-      if (shorter)
-        m.whole_seam_mask_image = m.whole_seam_mask_image.rowRange(0, m.whole_seam_mask_image.rows - 2).clone();
-      return std::make_unique<Pano3<uchar4, float4>>(kBatch, BlendSettings(3), m, quiet, 0, /*minimize_blend=*/true);
-    };
-    const char* line = "CudaStitchPano3: no hard-seam tap table";
+  // Under a blend that minimizes. `build(resized, quiet)` is a stitcher over a seam map `columns`
+  // wider and `rows` higher than the canvas, or over the canvas-sized one.
+  const BlendSettings three_levels(3);
+  const auto expect_no_table_under_a_blend = [](const auto& build, const char* line, int columns, int rows) {
     testing::internal::CaptureStdout();
-    const auto over_the_shorter_map = build(/*shorter=*/true, /*quiet=*/false);
+    const auto over_the_resized_map = build(/*resized=*/true, /*quiet=*/false);
     const std::string out = testing::internal::GetCapturedStdout();
-    EXPECT_NE(out.find(line), std::string::npos) << "\"" << line << "\" in what was printed: \"" << out << "\"";
-    EXPECT_NE(out.find(kSeamMapOfAnotherSize), std::string::npos) << "printed: \"" << out << "\"";
     testing::internal::CaptureStdout();
-    const auto built_quiet = build(/*shorter=*/true, /*quiet=*/true);
+    const auto built_quiet = build(/*resized=*/true, /*quiet=*/true);
     const std::string quiet_out = testing::internal::GetCapturedStdout();
     EXPECT_EQ(quiet_out.find("tap table"), std::string::npos) << "printed: \"" << quiet_out << "\"";
-    const auto over_the_canvas = build(/*shorter=*/false, /*quiet=*/true);
-    for (auto* pano : {over_the_shorter_map.get(), built_quiet.get(), over_the_canvas.get()}) {
+    const auto over_the_canvas = build(/*resized=*/false, /*quiet=*/true);
+    for (auto* pano : {over_the_resized_map.get(), built_quiet.get(), over_the_canvas.get()}) {
       ASSERT_TRUE(pano->status().ok()) << pano->status().message();
       ASSERT_TRUE(pano->minimizes_blend()) << "this rig was meant to be one a blend minimizes over";
       ASSERT_TRUE(pano->hard_seam_map() != nullptr);
     }
-    EXPECT_EQ(over_the_shorter_map->canvas_width(), over_the_shorter_map->hard_seam_map()->width());
-    EXPECT_EQ(over_the_shorter_map->canvas_height() - 2, over_the_shorter_map->hard_seam_map()->height());
-    EXPECT_TRUE(over_the_shorter_map->hard_seam_taps() == nullptr);
+    EXPECT_EQ(over_the_resized_map->canvas_width() + columns, over_the_resized_map->hard_seam_map()->width());
+    EXPECT_EQ(over_the_resized_map->canvas_height() + rows, over_the_resized_map->hard_seam_map()->height());
+    expect_the_line_gives_the_seam_map(*over_the_resized_map, line, out);
+    EXPECT_TRUE(over_the_resized_map->hard_seam_taps() == nullptr);
     EXPECT_TRUE(built_quiet->hard_seam_taps() == nullptr);
     // Over the canvas-sized map the same stitcher has its table, so the size is what kept it away.
     ASSERT_TRUE(over_the_canvas->hard_seam_taps() != nullptr);
     EXPECT_EQ(over_the_canvas->canvas_width(), over_the_canvas->hard_seam_taps()->width());
     EXPECT_EQ(over_the_canvas->canvas_height(), over_the_canvas->hard_seam_taps()->height());
+  };
+  {
+    SCOPED_TRACE("three cameras, a minimized blend over a seam map two rows short");
+    const Rig rig = minimized_rig(3);
+    const auto three = [&](bool shorter, bool quiet) {
+      ControlMasks3 m = three_camera_masks(rig.masks);
+      if (shorter)
+        m.whole_seam_mask_image = m.whole_seam_mask_image.rowRange(0, m.whole_seam_mask_image.rows - 2).clone();
+      return std::make_unique<Pano3<uchar4, float4>>(kBatch, three_levels, m, quiet, 0, /*minimize_blend=*/true);
+    };
+    expect_no_table_under_a_blend(three, "CudaStitchPano3: no hard-seam tap table", 0, -2);
   }
+  // The seam map with its last column once more, where it is to be a column wider.
+  const auto wider = [](const cv::Mat& labels, bool by_a_column) {
+    cv::Mat out;
+    cv::copyMakeBorder(labels, out, 0, 0, 0, by_a_column ? 1 : 0, cv::BORDER_REPLICATE);
+    return out;
+  };
+  {
+    SCOPED_TRACE("three cameras, a minimized blend over a seam map a column wider");
+    const Rig rig = edge_seam_rig(3);
+    const auto three = [&](bool by_a_column, bool quiet) {
+      ControlMasks3 m = three_camera_masks(rig.masks);
+      m.whole_seam_mask_image = wider(m.whole_seam_mask_image, by_a_column);
+      return std::make_unique<Pano3<uchar4, float4>>(kBatch, three_levels, m, quiet, 0, /*minimize_blend=*/true);
+    };
+    expect_no_table_under_a_blend(three, "CudaStitchPano3: no hard-seam tap table", 1, 0);
+  }
+#ifdef NDEBUG
+  {
+    SCOPED_TRACE("two cameras, a minimized blend over a seam map a column wider");
+    const Rig rig = edge_seam_rig(2);
+    const auto two = [&](bool by_a_column, bool quiet) {
+      ControlMasks m = two_camera_masks(rig.masks);
+      m.whole_seam_mask_image = wider(m.whole_seam_mask_image, by_a_column);
+      return std::make_unique<Pano2<uchar4, float4>>(kBatch, three_levels, m, quiet, /*minimize_blend=*/true);
+    };
+    expect_no_table_under_a_blend(two, "CudaStitchPano: no hard-seam tap table", 1, 0);
+  }
+  {
+    SCOPED_TRACE("N cameras, a minimized blend over a seam map a column wider");
+    const Rig rig = edge_seam_rig(4);
+    const auto four = [&](bool by_a_column, bool quiet) {
+      ControlMasksN m = rig.masks;
+      m.whole_seam_mask_indexed = wider(m.whole_seam_mask_indexed, by_a_column);
+      return std::make_unique<PanoN<uchar4, float4>>(kBatch, three_levels, m, /*minimize_blend=*/true, quiet);
+    };
+    expect_no_table_under_a_blend(four, "CudaStitchPanoN: no hard-seam tap table", 1, 0);
+  }
+#endif
 }
 
 // The comparisons above are of one route with another. This one is with the canvas worked out
