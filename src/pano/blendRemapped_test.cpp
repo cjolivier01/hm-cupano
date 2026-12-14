@@ -51,6 +51,11 @@ struct Pano2 : cuda::CudaStitchPano<P, C> {
   const CudaMat<unsigned char>* hard_seam_map() const {
     return this->stitch_context_->cudaBlendHardSeam.get();
   }
+  // The size of the soft-seam mask, which is the size of the blend's lone-tap table.
+  cv::Size soft_seam_size() const {
+    const auto& mask = this->stitch_context_->cudaBlendSoftSeam;
+    return mask ? cv::Size(mask->width(), mask->height()) : cv::Size();
+  }
   std::vector<CudaMat<C>*> workspace() {
     return {this->stitch_context_->cudaFull1.get(), this->stitch_context_->cudaFull2.get()};
   }
@@ -77,6 +82,11 @@ struct Pano3 : cuda::CudaStitchPano3<P, C> {
   }
   const CudaMat<unsigned char>* hard_seam_map() const {
     return this->stitch_context_->cudaBlendHardSeam.get();
+  }
+  // The size of the soft-seam mask, which is the size of the blend's lone-tap table.
+  cv::Size soft_seam_size() const {
+    const auto& mask = this->stitch_context_->cudaBlendSoftSeam;
+    return mask ? cv::Size(mask->width(), mask->height()) : cv::Size();
   }
   std::vector<CudaMat<C>*> workspace() {
     return {
@@ -107,6 +117,12 @@ struct PanoN : cuda::CudaStitchPanoN<P, C> {
   }
   const CudaMat<unsigned char>* hard_seam_map() const {
     return this->stitch_context_->cudaBlendHardSeam.get();
+  }
+  // The size of the soft-seam mask, which is the size of the blend's lone-tap table. The mask is
+  // a bare device array here, and the constructor holds it to the size of the blend's buffers.
+  cv::Size soft_seam_size() const {
+    const auto& out = this->stitch_context_->cudaBlendOut;
+    return out ? cv::Size(out->width(), out->height()) : cv::Size();
   }
   // cudaBlendOut is the first camera's remap buffer in a compact workspace, and a buffer of its
   // own otherwise.
@@ -1089,6 +1105,43 @@ TEST(BlendRemappedTest, ABorrowedCanvasOfAnotherShapeIsReturnedAsItIs) {
   }
 }
 
+// The line a stitcher that goes without a tap table prints unless it is built quiet
+// (note_missing_tap_table()), whole. `line` is how it starts, which names the stitcher and the
+// table. `table` is the size of the table it goes without, at four bytes a pixel: the size of
+// the mask or the seam map the table would have been built over.
+//
+// A stitcher that asked for its table and did not get one puts that down to the device or its
+// maps, and its frames take a slower route to the same bytes. One whose seam map is not the
+// canvas's size did not ask: it gives that as the reason and says how its frames read the map,
+// which is more than slower.
+constexpr char kNotGiven[] =
+    "the device did not give it, or this stitcher's maps cannot give one; frames take the "
+    "slower route that needs none";
+constexpr char kSeamMapOfAnotherSize[] = "the seam map is that size and the canvas is not";
+constexpr char kReadByTheCanvas[] =
+    "frames take the older route, which reads the seam map by the canvas's width and height";
+std::string no_table_line(const char* line, cv::Size table, bool asked) {
+  ::testing::Message whole;
+  whole << line << " (" << table.width << "x" << table.height << ", "
+        << 4 * static_cast<size_t>(table.width) * table.height << " bytes): ";
+  if (asked)
+    whole << kNotGiven;
+  else
+    whole << kSeamMapOfAnotherSize << ", so no canvas of this stitcher's would read it; " << kReadByTheCanvas;
+  return (whole << "\n").GetString();
+}
+
+// That line in `out`, which is what a constructor printed. The line of a stitcher that asked for
+// its table has nothing to say of a seam map's size, or of how frames read one.
+void expect_the_line(const std::string& out, const char* line, cv::Size table, bool asked) {
+  const std::string whole = no_table_line(line, table, asked);
+  EXPECT_NE(out.find(whole), std::string::npos) << "\"" << whole << "\" in what was printed: \"" << out << "\"";
+  if (asked)
+    for (const char* of_a_seam_map : {kSeamMapOfAnotherSize, kReadByTheCanvas})
+      EXPECT_EQ(out.find(of_a_seam_map), std::string::npos)
+          << "\"" << of_a_seam_map << "\" in what was printed: \"" << out << "\"";
+}
+
 // The table is built from the maps as a stitcher uploads them: CV_16U, a camera's two the same
 // size, each one run of rows. Any others get no table, and nothing is thrown: a stitcher without
 // a table remaps first, which is what it did with such maps before there were tables.
@@ -1170,29 +1223,31 @@ TEST(BlendRemappedTest, NoTableFromMapsThatAreNotAsUploaded) {
 
   // A stitcher over such maps is built as it was before, without a table and without an exception.
   // Unless it is built quiet it says that it goes without: its status is ok and its frames come
-  // out the same, so nothing else tells them from frames that take half as long.
+  // out the same, so nothing else tells them from frames that take half as long. Each of these
+  // gives back the size of its stitcher's mask, which is the size of the table it went without.
   const BlendSettings one_level(1);
   const auto expect_no_table = [](auto& pano) {
     EXPECT_TRUE(pano.status().ok()) << pano.status().message();
     EXPECT_TRUE(pano.blend_taps() == nullptr);
+    return pano.soft_seam_size();
   };
   const auto two = [&](bool quiet) {
     ControlMasks m = two_camera_masks(warped_rig(2).masks);
     m.img2_row = taller(m.img2_row);
     Pano2<uchar4, float4> pano(kBatch, one_level, m, quiet, /*minimize_blend=*/false);
-    expect_no_table(pano);
+    return expect_no_table(pano);
   };
   const auto three = [&](bool quiet) {
     ControlMasks3 m = three_camera_masks(rig.masks);
     m.img1_row = taller(m.img1_row);
     Pano3<uchar4, float4> pano(kBatch, one_level, m, quiet, 0, /*minimize_blend=*/false);
-    expect_no_table(pano);
+    return expect_no_table(pano);
   };
   const auto four = [&](bool quiet) {
     ControlMasksN m = warped_rig(4).masks;
     m.img_row[3] = taller(m.img_row[3]);
     PanoN<uchar4, float4> pano(kBatch, one_level, m, /*minimize_blend=*/false, quiet);
-    expect_no_table(pano);
+    return expect_no_table(pano);
   };
   // And ones that do get their tables, which have nothing to say about it.
   const auto two_with_a_table = [&](bool quiet) {
@@ -1227,9 +1282,15 @@ TEST(BlendRemappedTest, NoTableFromMapsThatAreNotAsUploaded) {
     EXPECT_EQ(out.find(what) != std::string::npos, expected)
         << "\"" << what << "\" in what was printed: \"" << out << "\"";
   };
-  expect_says(two, false, "CudaStitchPano: no lone-tap table", true);
-  expect_says(three, false, "CudaStitchPano3: no lone-tap table", true);
-  expect_says(four, false, "CudaStitchPanoN: no lone-tap table", true);
+  // The line whole, from a stitcher that was not built quiet, with the size of its own mask.
+  const auto expect_it_says_so = [&](const auto& build, const char* line) {
+    cv::Size mask;
+    const std::string out = printed([&](bool quiet) { mask = build(quiet); }, /*quiet=*/false);
+    expect_the_line(out, line, mask, /*asked=*/true);
+  };
+  expect_it_says_so(two, "CudaStitchPano: no lone-tap table");
+  expect_it_says_so(three, "CudaStitchPano3: no lone-tap table");
+  expect_it_says_so(four, "CudaStitchPanoN: no lone-tap table");
   expect_says(two, true, "lone-tap", false);
   expect_says(three, true, "lone-tap", false);
   expect_says(four, true, "lone-tap", false);
@@ -1972,16 +2033,18 @@ TEST(HardSeamTapsTest, FramesATapCannotAddressGoByTheMaps) {
   }
 }
 
+// A rig whose seam map stops five columns and three rows short of the canvas.
+Rig shorten(Rig rig) {
+  cv::Mat& labels = rig.masks.whole_seam_mask_indexed;
+  labels = labels(cv::Rect(0, 0, labels.cols - 5, labels.rows - 3)).clone();
+  return rig;
+}
+
 // The seam map stops short of the canvas's right and bottom edges. The two- and N-camera
 // stitchers stretch its last column and row over the rest before they upload it, and the table
 // has to come from the stretched map: one built from the short map has other rows.
 TEST(HardSeamTapsTest, ASeamMapShortOfTheCanvasIsStretchedFirst) {
   const BlendSettings hard_seam(0);
-  const auto shorten = [](Rig rig) {
-    cv::Mat& labels = rig.masks.whole_seam_mask_indexed;
-    labels = labels(cv::Rect(0, 0, labels.cols - 5, labels.rows - 3)).clone();
-    return rig;
-  };
   {
     SCOPED_TRACE("two cameras");
     const Rig rig = shorten(warped_rig(2));
@@ -2003,24 +2066,14 @@ TEST(HardSeamTapsTest, ASeamMapShortOfTheCanvasIsStretchedFirst) {
   }
 }
 
-// What the line a stitcher without its table prints gives as the reason, where the reason is that
-// its seam map is not the canvas's size, and what it says of the frames then.
-constexpr char kSeamMapOfAnotherSize[] = "the seam map is that size and the canvas is not";
-constexpr char kReadByTheCanvas[] =
-    "frames take the older route, which reads the seam map by the canvas's width and height";
-
-// That line, in what the constructor of `pano` printed. `line` is how it starts. The size and the
-// bytes it gives are those of the seam map the stitcher kept, four bytes a pixel: the table that
-// was not asked for, and not the canvas or the region of a blend that minimizes.
+// The line of a stitcher that did not ask for its table, whole, in what the constructor of `pano`
+// printed. `line` is how it starts. The size and the bytes it gives are those of the seam map
+// the stitcher kept, four bytes a pixel: the table that was not asked for, and not the canvas or
+// the region of a blend that minimizes.
 template <class Pano>
 void expect_the_line_gives_the_seam_map(const Pano& pano, const char* line, const std::string& out) {
-  const int w = pano.hard_seam_map()->width(), h = pano.hard_seam_map()->height();
-  const std::string expected =
-      (::testing::Message() << line << " (" << w << "x" << h << ", " << 4 * static_cast<size_t>(w) * h
-                            << " bytes): " << kSeamMapOfAnotherSize)
-          .GetString();
-  EXPECT_NE(out.find(expected), std::string::npos) << "\"" << expected << "\" in what was printed: \"" << out << "\"";
-  EXPECT_NE(out.find(kReadByTheCanvas), std::string::npos) << "printed: \"" << out << "\"";
+  const cv::Size seam_map(pano.hard_seam_map()->width(), pano.hard_seam_map()->height());
+  expect_the_line(out, line, seam_map, /*asked=*/false);
 }
 
 // A seam map that is not the canvas's size gets no table. A table is the size of its seam map,
@@ -2335,6 +2388,13 @@ TEST(HardSeamTapsTest, AHardSeamAskedToMinimizeIsAHardSeam) {
 // (NoTableFromMapsThatAreNotAsUploaded): its status is ok and its frames come out the same, only
 // slower. One that has its table has nothing to say about it.
 //
+// The line is held whole (no_table_line()). Its reason is the device or the maps, with no word of
+// a seam map of another size. Its size is that of the seam map the stitcher kept, which is the
+// table's: under a blend that minimizes that is not the blend region's, and over a seam map that
+// stops short of the canvas, which the two- and N-camera stitchers stretch
+// (ASeamMapShortOfTheCanvasIsStretchedFirst), it is the stretched map's and not that of the map
+// handed in.
+//
 // The map that is not as uploaded is a row map a row too tall. Where the blend minimizes it is
 // the map of a camera between the seams: a blend does not minimize over a rig where a camera
 // that owns pixels outside the seam region has maps of two sizes. Both cameras of a two-camera
@@ -2347,9 +2407,10 @@ TEST(HardSeamTapsTest, AStitcherOverMapsThatAreNotAsUploadedHasNoTable) {
     map.copyTo(out.rowRange(0, map.rows));
     return out;
   };
-  // What a constructor prints. The stitcher is looked at once the capture is over: a failure
-  // reported during it would go where the constructor's output goes.
-  const auto printed = [](const auto& build, const SeamCase& seam, bool table, bool quiet) {
+  // What a constructor prints, and where it is asked for the size of the seam map the stitcher
+  // kept. The stitcher is looked at once the capture is over: a failure reported during it would
+  // go where the constructor's output goes.
+  const auto printed = [](const auto& build, const SeamCase& seam, bool table, bool quiet, cv::Size* kept = nullptr) {
     decltype(build(table, quiet)) pano;
     testing::internal::CaptureStdout();
     try {
@@ -2365,6 +2426,8 @@ TEST(HardSeamTapsTest, AStitcherOverMapsThatAreNotAsUploadedHasNoTable) {
     EXPECT_EQ(seam.minimize, pano->minimizes_blend());
     EXPECT_EQ(table, pano->hard_seam_taps() != nullptr);
     EXPECT_TRUE(pano->hard_seam_map() != nullptr);
+    if (kept && pano->hard_seam_map())
+      *kept = cv::Size(pano->hard_seam_map()->width(), pano->hard_seam_map()->height());
     return out;
   };
   // Whether what a constructor printed names `what`. The text goes with the check, so that the
@@ -2375,14 +2438,16 @@ TEST(HardSeamTapsTest, AStitcherOverMapsThatAreNotAsUploadedHasNoTable) {
         EXPECT_EQ(out.find(what) != std::string::npos, expected)
             << "\"" << what << "\" in what was printed: \"" << out << "\"";
       };
-  // The line, from a stitcher without its table that was not built quiet, which does not put it
-  // down to the size of a seam map that is the canvas's size, and nothing about a table from one
-  // that was built quiet or has its table.
+  // The line whole, from a stitcher without its table that was not built quiet, with the size of
+  // the seam map it kept, and nothing about a table from one that was built quiet or has its
+  // table. Gives back that size.
   const auto expect_it_says_so = [&](const auto& build, const SeamCase& seam, const char* line) {
-    expect_says(build, seam, /*table=*/false, /*quiet=*/false, line, true);
-    expect_says(build, seam, /*table=*/false, /*quiet=*/false, kSeamMapOfAnotherSize, false);
+    cv::Size kept;
+    const std::string out = printed(build, seam, /*table=*/false, /*quiet=*/false, &kept);
+    expect_the_line(out, line, kept, /*asked=*/true);
     expect_says(build, seam, /*table=*/false, /*quiet=*/true, "tap table", false);
     expect_says(build, seam, /*table=*/true, /*quiet=*/false, "tap table", false);
+    return kept;
   };
   const SeamCase hard_seam{"hard seam", BlendSettings(0), false};
   for (const SeamCase& seam : {hard_seam, SeamCase{"minimized, three levels", BlendSettings(3), true}}) {
@@ -2409,6 +2474,31 @@ TEST(HardSeamTapsTest, AStitcherOverMapsThatAreNotAsUploadedHasNoTable) {
       expect_it_says_so(two, seam, "CudaStitchPano: no hard-seam tap table");
     expect_it_says_so(three, seam, "CudaStitchPano3: no hard-seam tap table");
     expect_it_says_so(four, seam, "CudaStitchPanoN: no hard-seam tap table");
+  }
+  // Over a seam map that stops short of the canvas, where the map the two- and N-camera stitchers
+  // keep is not the size of the one they are handed.
+  {
+    SCOPED_TRACE("a seam map short of the canvas");
+    const Rig short_of_two = shorten(warped_rig(2)), short_of_four = shorten(warped_rig(4));
+    const auto two = [&](bool table, bool quiet) {
+      ControlMasks m = two_camera_masks(short_of_two.masks);
+      if (!table)
+        m.img2_row = taller(m.img2_row);
+      return std::make_unique<Pano2<uchar4, float4>>(kBatch, hard_seam.blend, m, quiet, hard_seam.minimize);
+    };
+    const auto four = [&](bool table, bool quiet) {
+      ControlMasksN m = short_of_four.masks;
+      if (!table)
+        m.img_row[1] = taller(m.img_row[1]);
+      return std::make_unique<PanoN<uchar4, float4>>(kBatch, hard_seam.blend, m, hard_seam.minimize, quiet);
+    };
+    const cv::Size stretched_by(5, 3);
+    EXPECT_EQ(
+        short_of_two.masks.whole_seam_mask_indexed.size() + stretched_by,
+        expect_it_says_so(two, hard_seam, "CudaStitchPano: no hard-seam tap table"));
+    EXPECT_EQ(
+        short_of_four.masks.whole_seam_mask_indexed.size() + stretched_by,
+        expect_it_says_so(four, hard_seam, "CudaStitchPanoN: no hard-seam tap table"));
   }
   // An N-camera stitcher of one camera or of nine never has a table (a tap numbers eight cameras
   // and the kernel takes two or more), so it has none to go without and says nothing.
