@@ -162,9 +162,9 @@ void harrisCornerDetection(
     float threshold,
     std::vector<Point>& corners) {
   float *d_gradX, *d_gradY, *d_response;
-  cudaMalloc(&d_gradX, width * height * sizeof(float));
-  cudaMalloc(&d_gradY, width * height * sizeof(float));
-  cudaMalloc(&d_response, width * height * sizeof(float));
+  hm::gpu::allocate_device_ready(&d_gradX, width * height * sizeof(float));
+  hm::gpu::allocate_device_ready(&d_gradY, width * height * sizeof(float));
+  hm::gpu::allocate_device_ready(&d_response, width * height * sizeof(float));
 
   dim3 block(BLOCK_SIZE, BLOCK_SIZE);
   dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y);
@@ -197,9 +197,9 @@ void harrisCornerDetection(
   }
 
   delete[] h_response;
-  cudaFree(d_gradX);
-  cudaFree(d_gradY);
-  cudaFree(d_response);
+  hm::gpu::free_device_ready(d_gradX);
+  hm::gpu::free_device_ready(d_gradY);
+  hm::gpu::free_device_ready(d_response);
 }
 
 // -----------------------------------------------------------------------------
@@ -218,8 +218,8 @@ void computeOpticalFlow(
   int num_features = features.size();
   Point* d_features;
   Point2f* d_flow;
-  cudaMalloc(&d_features, num_features * sizeof(Point));
-  cudaMalloc(&d_flow, num_features * sizeof(Point2f));
+  hm::gpu::allocate_device_ready(&d_features, num_features * sizeof(Point));
+  hm::gpu::allocate_device_ready(&d_flow, num_features * sizeof(Point2f));
   cudaMemcpy(d_features, features.data(), num_features * sizeof(Point), cudaMemcpyHostToDevice);
 
   int threadsPerBlock = 256;
@@ -231,8 +231,8 @@ void computeOpticalFlow(
   flow.resize(num_features);
   cudaMemcpy(flow.data(), d_flow, num_features * sizeof(Point2f), cudaMemcpyDeviceToHost);
 
-  cudaFree(d_features);
-  cudaFree(d_flow);
+  hm::gpu::free_device_ready(d_features);
+  hm::gpu::free_device_ready(d_flow);
 }
 
 // -----------------------------------------------------------------------------
@@ -252,7 +252,7 @@ void stabilizeFrame(float* d_frame, int width, int height, const std::vector<Poi
 
   // Allocate temporary output buffer and apply warp (translation).
   float* d_output;
-  cudaMalloc(&d_output, width * height * sizeof(float));
+  hm::gpu::allocate_device_ready(&d_output, width * height * sizeof(float));
 
   dim3 block(BLOCK_SIZE, BLOCK_SIZE);
   dim3 grid((width + block.x - 1) / block.x, (height + block.y - 1) / block.y);
@@ -261,7 +261,7 @@ void stabilizeFrame(float* d_frame, int width, int height, const std::vector<Poi
 
   // Copy stabilized frame back into the original device memory.
   cudaMemcpy(d_frame, d_output, width * height * sizeof(float), cudaMemcpyDeviceToDevice);
-  cudaFree(d_output);
+  hm::gpu::free_device_ready(d_output);
 }
 
 // -----------------------------------------------------------------------------
@@ -284,8 +284,8 @@ int main() {
 
   // Allocate device memory and copy frames.
   float *d_framePrev, *d_frameNext;
-  cudaMalloc(&d_framePrev, frameSize);
-  cudaMalloc(&d_frameNext, frameSize);
+  hm::gpu::allocate_device_ready(&d_framePrev, frameSize);
+  hm::gpu::allocate_device_ready(&d_frameNext, frameSize);
   cudaMemcpy(d_framePrev, h_framePrev, frameSize, cudaMemcpyHostToDevice);
   cudaMemcpy(d_frameNext, h_frameNext, frameSize, cudaMemcpyHostToDevice);
 
@@ -307,8 +307,8 @@ int main() {
   // [TODO] Pass the stabilized frame into your GStreamer pipeline or further processing.
 
   // Cleanup
-  cudaFree(d_framePrev);
-  cudaFree(d_frameNext);
+  hm::gpu::free_device_ready(d_framePrev);
+  hm::gpu::free_device_ready(d_frameNext);
   delete[] h_framePrev;
   delete[] h_frameNext;
 

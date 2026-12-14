@@ -96,6 +96,7 @@ CudaMat<T>::CudaMat(const cv::Mat& mat, bool copy, std::optional<cudaStream_t> s
       cudaStreamSynchronize(*stream_); // The caller may release the host image on return.
     } else {
       cudaMemcpy(d_data_, mat.data, total_size, cudaMemcpyHostToDevice);
+      cudaStreamSynchronize(cudaStream_t{}); // Pageable H2D can return before the upload finishes.
     }
   }
 }
@@ -149,8 +150,7 @@ CudaMat<T>::CudaMat(const std::vector<cv::Mat>& mat_batch, bool copy, std::optio
       // Move the pointer to the next image location.
       p += size_each;
     }
-    if (stream_)
-      cudaStreamSynchronize(*stream_);
+    cudaStreamSynchronize(stream_.value_or(cudaStream_t{}));
   }
 }
 
@@ -286,7 +286,7 @@ CudaMat<T>::~CudaMat() {
     if (stream_)
       cudaFreeAsync(d_data_, *stream_);
     else
-      cudaFree(d_data_);
+      hm::gpu::free_device_ready(d_data_);
   }
 }
 
@@ -360,7 +360,8 @@ cudaError_t CudaMat<T>::upload(const cv::Mat& cpu_mat, int batch_item, cudaStrea
   uint8_t* src_ptr = reinterpret_cast<uint8_t*>(d_data_) + batch_item * size_each;
   // Copy the data from device memory (GPU) to the host memory (CPU).
   if (!stream && !stream_) {
-    return cudaMemcpy(src_ptr, cpu_mat.data, size_each, cudaMemcpyHostToDevice);
+    const auto status = cudaMemcpy(src_ptr, cpu_mat.data, size_each, cudaMemcpyHostToDevice);
+    return status == cudaSuccess ? cudaStreamSynchronize(cudaStream_t{}) : status;
   } else {
     return cudaMemcpyAsync(src_ptr, cpu_mat.data, size_each, cudaMemcpyHostToDevice, stream);
   }

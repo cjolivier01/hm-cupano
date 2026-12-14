@@ -46,8 +46,8 @@ void warpFrameCUDA(const cv::Mat& frame, cv::Mat& warpedFrame, float offsetX, fl
   size_t imageSize = numPixels * channels * sizeof(unsigned char);
 
   unsigned char *d_input = nullptr, *d_output = nullptr;
-  cudaMalloc(&d_input, imageSize);
-  cudaMalloc(&d_output, imageSize);
+  hm::gpu::allocate_device_ready(&d_input, imageSize);
+  hm::gpu::allocate_device_ready(&d_output, imageSize);
   cudaMemcpy(d_input, frame.data, imageSize, cudaMemcpyHostToDevice);
 
   dim3 block(16, 16);
@@ -57,8 +57,8 @@ void warpFrameCUDA(const cv::Mat& frame, cv::Mat& warpedFrame, float offsetX, fl
   cudaDeviceSynchronize();
 
   cudaMemcpy(warpedFrame.data, d_output, imageSize, cudaMemcpyDeviceToHost);
-  cudaFree(d_input);
-  cudaFree(d_output);
+  hm::gpu::free_device_ready(d_input);
+  hm::gpu::free_device_ready(d_output);
 }
 
 int main(int argc, char** argv) {

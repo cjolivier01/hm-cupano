@@ -2,6 +2,7 @@
 // HIP names, otherwise the macros rename those wrappers to existing HIP APIs.
 #include "jetson-utils/display/glDisplay.h"
 
+#include "cupano/gpu/gpu_runtime.h"
 #include "cupano/utils/cudaGLWindow.h"
 #include "cupano/utils/imageUtils.h"
 #include "cupano/utils/showImage.h"
@@ -137,18 +138,18 @@ bool render_cpu_image(const std::string& label, cv::Mat image, bool wait, bool s
   cv::Mat render_image = prepare_cpu_preview_image(std::move(image), squish, &format);
   void* device_image = nullptr;
   const std::size_t bytes = render_image.total() * render_image.elemSize();
-  const cudaError_t alloc_status = cudaMalloc(&device_image, bytes);
+  const cudaError_t alloc_status = hm::gpu::allocate_device_ready(&device_image, bytes);
   if (alloc_status != cudaSuccess) {
     throw std::runtime_error(std::string("cudaMalloc failed for preview image: ") + cudaGetErrorString(alloc_status));
   }
   const cudaError_t copy_status = cudaMemcpy(device_image, render_image.data, bytes, cudaMemcpyHostToDevice);
   if (copy_status != cudaSuccess) {
-    cudaFree(device_image);
+    hm::gpu::free_device_ready(device_image);
     throw std::runtime_error(std::string("cudaMemcpy failed for preview image: ") + cudaGetErrorString(copy_status));
   }
   glDisplay* window = get_cpu_image_window(label, render_image.cols, render_image.rows);
   if (!window) {
-    cudaFree(device_image);
+    hm::gpu::free_device_ready(device_image);
     return false;
   }
   window->Render(device_image, render_image.cols, render_image.rows, format);
@@ -156,7 +157,7 @@ bool render_cpu_image(const std::string& label, cv::Mat image, bool wait, bool s
     wait_for_preview_key(window);
   }
   const bool window_open = window->IsOpen();
-  cudaFree(device_image);
+  hm::gpu::free_device_ready(device_image);
   return window_open;
 }
 

@@ -1,3 +1,4 @@
+#include <cupano/gpu/gpu_runtime.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -26,14 +27,49 @@
 #include "cupano/pano/cudaPano3.h"
 #include "cupano/pano/cudaPanoN.h"
 
-#if GPU_BACKEND_CUDA
+#if GPU_BACKEND_CUDA || GPU_BACKEND_HIP
 #include <dlfcn.h>
 
+namespace pointer_upload {
+std::atomic<void*> destination{nullptr};
+std::atomic<unsigned> attempts{0};
+std::atomic<bool> fail_once{false};
+struct Watch {
+  explicit Watch(void* pointer) {
+    attempts = 0;
+    fail_once = true;
+    destination = pointer;
+  }
+  ~Watch() {
+    destination = nullptr;
+  }
+};
+} // namespace pointer_upload
+
+extern "C" __attribute__((visibility("default"))) cudaError_t
+cudaMemcpyAsync(void* destination, const void* source, size_t bytes, cudaMemcpyKind kind, cudaStream_t stream) {
+#if GPU_BACKEND_HIP
+  const char* symbol = "hipMemcpyAsync";
+#else
+  const char* symbol = "cudaMemcpyAsync";
+#endif
+  static const auto real = reinterpret_cast<cudaError_t (*)(void*, const void*, size_t, cudaMemcpyKind, cudaStream_t)>(
+      dlsym(RTLD_NEXT, symbol));
+  if (destination && destination == pointer_upload::destination.load() && kind == cudaMemcpyHostToDevice) {
+    ++pointer_upload::attempts;
+    if (pointer_upload::fail_once.exchange(false))
+      return cudaErrorInvalidValue;
+  }
+  return real(destination, source, bytes, kind, stream);
+}
+#endif
+
+#if GPU_BACKEND_CUDA
 #include <limits>
 #include <unordered_map>
 
 // The requests for device memory that are made while a stitcher is built, in order, and a device
-// that has only so much to give them. cudaMalloc(), cudaMallocAsync() and the two frees are
+// that has only so much to give them. cudaMallocAsync() and cudaFreeAsync() are
 // defined in this executable, where every lookup finds them ahead of the runtime's, and hand each
 // call on to the runtime. Nothing is recorded and nothing refused but while a test has a Watch,
 // so the other tests get the runtime's calls as they are.
@@ -42,7 +78,7 @@ struct Request {
   void* pointer; // What the device gave, or null where it was refused.
   size_t bytes;
   size_t held; // What the requests watched held before this one.
-  bool ordered; // Ordered on a stream: a level of a blend context, where a stitcher's own buffers are not.
+  bool ordered; // Pyramid requests; immediately-ready storage uses the explicit legacy stream.
 };
 struct State {
   std::mutex mutex;
@@ -136,19 +172,13 @@ class Watch {
 } // namespace device_requests
 
 extern "C" {
-__attribute__((visibility("default"))) cudaError_t cudaMalloc(void** devPtr, size_t size) {
-  static const auto real = device_requests::runtimes<cudaError_t (*)(void**, size_t)>("cudaMalloc");
-  return device_requests::request(devPtr, size, false, [&](size_t bytes) { return real(devPtr, bytes); });
-}
+
 __attribute__((visibility("default"))) cudaError_t cudaMallocAsync(void** devPtr, size_t size, cudaStream_t hStream) {
   static const auto real = device_requests::runtimes<cudaError_t (*)(void**, size_t, cudaStream_t)>("cudaMallocAsync");
-  return device_requests::request(devPtr, size, true, [&](size_t bytes) { return real(devPtr, bytes, hStream); });
+  return device_requests::request(
+      devPtr, size, hStream != cudaStreamLegacy, [&](size_t bytes) { return real(devPtr, bytes, hStream); });
 }
-__attribute__((visibility("default"))) cudaError_t cudaFree(void* devPtr) {
-  static const auto real = device_requests::runtimes<cudaError_t (*)(void*)>("cudaFree");
-  device_requests::released(devPtr);
-  return real(devPtr);
-}
+
 __attribute__((visibility("default"))) cudaError_t cudaFreeAsync(void* devPtr, cudaStream_t hStream) {
   static const auto real = device_requests::runtimes<cudaError_t (*)(void*, cudaStream_t)>("cudaFreeAsync");
   device_requests::released(devPtr);
@@ -318,6 +348,9 @@ struct PanoN : cuda::CudaStitchPanoN<P, C> {
   using cuda::CudaStitchPanoN<P, C>::CudaStitchPanoN;
   using Pipeline = P;
   using Compute = C;
+  void* blend_inputs() {
+    return this->stitch_context_->d_blend_inputs.get();
+  }
   Taps& blend_taps() {
     return this->stitch_context_->cudaBlendLoneTaps;
   }
@@ -338,7 +371,7 @@ struct PanoN : cuda::CudaStitchPanoN<P, C> {
   std::vector<CudaMat<C>*> workspace() {
     std::vector<CudaMat<C>*> buffers = {this->stitch_context_->cudaBlendOut.get()};
     for (const auto& full : this->stitch_context_->cudaFull) {
-      if (full->data() != buffers[0]->data())
+      if (!full || full->data() != buffers[0]->data())
         buffers.push_back(full.get());
     }
     return buffers;
@@ -706,6 +739,9 @@ struct Frames {
               SurfaceInfo{c.frame_w, c.frame_h, static_cast<int>(row * sizeof(T)), storage.back()->data()}, kBatch));
       ptrs.push_back(views.back().get());
     }
+    // Pageable H2D may only be staged on return. Nonblocking consumers cannot
+    // rely on a later allocation to finish these default-stream uploads.
+    ASSERT_EQ(cudaSuccess, cudaStreamSynchronize(cudaStream_t{}));
   }
 };
 
@@ -754,11 +790,12 @@ void expect_the_same_bytes(
     Pano& second,
     const std::vector<Camera>& cameras,
     Run run,
-    bool hard_seam = false) {
+    bool hard_seam = false,
+    unsigned stream_flags = 0) {
   ASSERT_TRUE(first.status().ok()) << first.status().message();
   ASSERT_TRUE(second.status().ok()) << second.status().message();
   cudaStream_t stream;
-  ASSERT_EQ(cudaSuccess, cudaStreamCreate(&stream));
+  ASSERT_EQ(cudaSuccess, cudaStreamCreateWithFlags(&stream, stream_flags));
   for (int frame = 0; frame < 3; ++frame) {
     Frames<T_input> inputs;
     inputs.fill(cameras, frame, frames_for(first, hard_seam));
@@ -1048,6 +1085,76 @@ TEST(BlendRemappedTest, AScaledPanoramaGetsTheRemapFirstBytes) {
   }
 }
 
+// A gathered compact workspace retains one canvas-sized image, regardless of
+// camera count. Removing the optional table must still restore the full fallback
+// workspace and produce the same pixels, including repeated packed input frames.
+template <class Pano, class Run>
+void expect_compact_storage(Pano& gathered, Pano& fallback, const Rig& rig, Run run) {
+  ASSERT_TRUE(gathered.status().ok());
+  ASSERT_TRUE(fallback.status().ok());
+  ASSERT_TRUE(gathered.blend_taps());
+  const auto count = [](Pano& pano) {
+    const auto buffers = pano.workspace();
+    return std::count_if(buffers.begin(), buffers.end(), [](const auto* buffer) { return buffer != nullptr; });
+  };
+  EXPECT_EQ(count(gathered), 1);
+  EXPECT_EQ(count(fallback), 1);
+  fallback.blend_taps().reset();
+  // Restoration must order device pointer updates before a caller stream that
+  // has no implicit dependency on the default stream.
+  expect_the_same_bytes<Rgb10A2>(gathered, fallback, rig.cameras, run, false, cudaStreamNonBlocking);
+  EXPECT_EQ(count(gathered), 1);
+  EXPECT_EQ(count(fallback), rig.cameras.size());
+}
+TEST(BlendRemappedTest, CompactGatherRetainsOnlyOutputScratchAndRestoresFallback) {
+  using P = half4;
+  for (const auto& [name, blend] : soft_blends()) {
+    SCOPED_TRACE(name);
+    {
+      const Rig rig = warped_rig(2);
+      const auto masks = two_camera_masks(rig.masks);
+      Pano2<P, P> gathered(kBatch, blend, masks, true, false, 0, true),
+          fallback(kBatch, blend, masks, true, false, 0, true);
+      expect_compact_storage(gathered, fallback, rig, run_two);
+    }
+    for (bool fused : {false, true}) {
+      const Rig rig = warped_rig(3);
+      const auto masks = three_camera_masks(rig.masks);
+      Pano3<P, P> gathered(kBatch, blend, masks, true, 0, false, true),
+          fallback(kBatch, blend, masks, true, 0, false, true);
+      expect_compact_storage(gathered, fallback, rig, run_three(fused));
+    }
+    for (int cameras = 2; cameras <= 8; ++cameras) {
+      const Rig rig = warped_rig(cameras);
+      PanoN<P, P> gathered(kBatch, blend, rig.masks, false, true, 0, true),
+          fallback(kBatch, blend, rig.masks, false, true, 0, true);
+      expect_compact_storage(gathered, fallback, rig, run_n);
+    }
+  }
+}
+
+#if GPU_BACKEND_CUDA || GPU_BACKEND_HIP
+TEST(BlendRemappedTest, RestoredAlphaPointersRetryARefusedUpload) {
+  using P = half4;
+  const Rig rig = warped_rig(4);
+  PanoN<P, P> gathered(kBatch, BlendSettings::Alpha(0.2f), rig.masks, false, true, 0, true),
+      fallback(kBatch, BlendSettings::Alpha(0.2f), rig.masks, false, true, 0, true);
+  ASSERT_TRUE(fallback.status().ok());
+  ASSERT_TRUE(fallback.blend_taps());
+  ASSERT_NE(fallback.blend_inputs(), nullptr);
+  fallback.blend_taps().reset();
+  Frames<Rgb10A2> inputs;
+  inputs.fill(rig.cameras, 0);
+  ASSERT_FALSE(::testing::Test::HasFatalFailure());
+  pointer_upload::Watch watch(fallback.blend_inputs());
+  const auto refused = run_n(fallback, inputs.ptrs, nullptr, nullptr);
+  ASSERT_FALSE(refused.ok());
+  ASSERT_EQ(pointer_upload::attempts.load(), 1);
+  expect_the_same_bytes<Rgb10A2>(gathered, fallback, rig.cameras, run_n, false, cudaStreamNonBlocking);
+  EXPECT_EQ(pointer_upload::attempts.load(), 2) << "A failed pointer refresh must be retried exactly once";
+}
+#endif
+
 // None of the comparisons above says anything about a stitcher that never reads its table: one
 // that remaps first writes the same bytes. A table that sends every pixel of the canvas to one
 // pixel of the first camera has to change them.
@@ -1298,7 +1405,8 @@ void expect_the_result_goes_where_the_canvas_can_take_it(
     inputs.fill(cameras, frame++);
     ASSERT_FALSE(::testing::Test::HasFatalFailure());
     for (auto* buffer : remapped.workspace())
-      ASSERT_EQ(cudaSuccess, cudaMemset(buffer->data(), 0x5A, buffer->size()));
+      if (buffer)
+        ASSERT_EQ(cudaSuccess, cudaMemset(buffer->data(), 0x5A, buffer->size()));
     remapped.blend_wrote_scratch() = false;
     std::vector<std::unique_ptr<CudaMat<unsigned char>>> rows;
     const auto process = [&](Pano& pano) {
@@ -1330,6 +1438,10 @@ void expect_the_result_goes_where_the_canvas_can_take_it(
       EXPECT_EQ(!borrowed, a->owns_memory());
     const auto workspace = remapped.workspace();
     for (size_t i = 0; i < workspace.size(); ++i) {
+      if (!workspace[i]) {
+        EXPECT_TRUE(compact && i > 0);
+        continue;
+      }
       const std::vector<unsigned char> bytes = bytes_of(*workspace[i]);
       const bool untouched = std::all_of(bytes.begin(), bytes.end(), [](unsigned char v) { return v == 0x5A; });
       EXPECT_EQ(!(i == 0 && (borrowed || staged || in_place)), untouched) << "workspace buffer " << i;
@@ -1565,7 +1677,7 @@ TEST(BlendRemappedTest, NoTableFromMapsThatAreNotAsUploaded) {
   // their scratch and their maps before the table and read none of the results. One stays
   // pending, with the code of whichever call failed last.
   void* refused = nullptr;
-  EXPECT_NE(cudaMalloc(&refused, size_t{1} << 42), cudaSuccess);
+  EXPECT_NE(hm::gpu::allocate_device_ready(&refused, size_t{1} << 42), cudaSuccess);
   EXPECT_TRUE(hm::detail::upload_tap_table(&no_tap, 1 << 20, 1 << 20) == nullptr);
   EXPECT_NE(cudaGetLastError(), cudaSuccess);
 
@@ -1790,7 +1902,7 @@ TEST(BlendRemappedTest, APyramidsLevelsAreAskedForAtConstruction) {
 TEST(BlendRemappedTest, ARefusedLevelIsLeftToTheFirstFrame) {
   constexpr int kSide = 1 << 20, kChannels = 4;
   float* d_small = nullptr;
-  ASSERT_EQ(cudaSuccess, cudaMalloc(&d_small, 64 * sizeof(float)));
+  ASSERT_EQ(cudaSuccess, hm::gpu::allocate_device_ready(&d_small, 64 * sizeof(float)));
   const auto check = [&](auto& context, auto& pending, const auto& blend) {
     (void)cudaGetLastError();
     allocate_levels_ahead(context, kChannels);
@@ -1813,7 +1925,7 @@ TEST(BlendRemappedTest, ARefusedLevelIsLeftToTheFirstFrame) {
     (void)cudaGetLastError();
 
     void* refused = nullptr;
-    EXPECT_NE(cudaMalloc(&refused, size_t{1} << 42), cudaSuccess);
+    EXPECT_NE(hm::gpu::allocate_device_ready(&refused, size_t{1} << 42), cudaSuccess);
     allocate_levels_ahead(pending, kChannels);
     EXPECT_NE(cudaGetLastError(), cudaSuccess);
   };
@@ -1840,15 +1952,15 @@ TEST(BlendRemappedTest, ARefusedLevelIsLeftToTheFirstFrame) {
       return cudaBatchedLaplacianBlendWithContextN<float, float, 2, 4>(images, d_small, d_small, c, 0);
     });
   }
-  EXPECT_EQ(cudaSuccess, cudaFree(d_small));
+  EXPECT_EQ(cudaSuccess, hm::gpu::free_device_ready(d_small));
 }
 #endif
 
 #if GPU_BACKEND_CUDA
 // The order a constructor asks the device in, and what the order is for. With a device that gives
 // everything, the tap table is the last request and every level of the pyramid comes before it:
-// a blend context orders its requests on a stream and a stitcher's own buffers are not, which
-// tells the two apart. Then the same stitcher is built on a device half a table short of all
+// a blend context uses the caller stream; ready allocations use the explicit legacy stream,
+// which tells the two apart. Then the same stitcher is built on a device half a table short of all
 // that. It is refused the table and nothing else, says so, has its whole pyramid and stitches
 // the bytes of the first, by the route that needs no table. Asked for the other way round, the
 // table would be given and a level refused. `make` is (quiet) -> a stitcher, `table_of` its
@@ -1868,7 +1980,10 @@ void expect_a_device_short_of_the_table_keeps_the_pyramid(
     device_requests::Watch watch;
     whole = make(/*quiet=*/true);
     asked = watch.journal();
-    held = watch.held();
+    // The constructor can release unused remap scratch after the table succeeds.
+    // Refuse only the table at the construction peak, not an earlier required image.
+    for (const auto& request : asked)
+      held = std::max(held, request.held + request.bytes);
   }
   ASSERT_TRUE(whole->status().ok()) << whole->status().message();
   ASSERT_TRUE(table_of(*whole) != nullptr);
@@ -2338,7 +2453,7 @@ using OnDevice = std::unique_ptr<T, cuda::CudaFreeDeleter<T>>;
 template <typename T>
 OnDevice<T> on_device(const std::vector<T>& host) {
   T* device = nullptr;
-  EXPECT_EQ(cudaSuccess, cudaMalloc(reinterpret_cast<void**>(&device), host.size() * sizeof(T)));
+  EXPECT_EQ(cudaSuccess, hm::gpu::allocate_device_ready(reinterpret_cast<void**>(&device), host.size() * sizeof(T)));
   EXPECT_EQ(cudaSuccess, cudaMemcpy(device, host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice));
   return OnDevice<T>(device);
 }

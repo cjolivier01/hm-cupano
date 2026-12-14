@@ -221,7 +221,7 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
               std::to_string(seam_color_f.channels()) + " of " + std::to_string(seam_color_f.elemSize1()) + ")");
       return;
     }
-    auto cuerr = cudaMalloc(reinterpret_cast<void**>(&d_mask), mask_bytes);
+    auto cuerr = hm::gpu::allocate_device_ready(reinterpret_cast<void**>(&d_mask), mask_bytes);
     if (cuerr != cudaSuccess) {
       status_ = CudaStatus(cuerr);
       return;
@@ -261,7 +261,7 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
       // free of host-to-device traffic.
       const BaseScalar_t<T_compute>** d_inputs = nullptr;
       const size_t inputs_bytes = static_cast<size_t>(n) * sizeof(const BaseScalar_t<T_compute>*);
-      auto inputs_err = cudaMalloc(reinterpret_cast<void**>(&d_inputs), inputs_bytes);
+      auto inputs_err = hm::gpu::allocate_device_ready(reinterpret_cast<void**>(&d_inputs), inputs_bytes);
       if (inputs_err != cudaSuccess) {
         status_ = CudaStatus(inputs_err);
         return;
@@ -339,8 +339,8 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
     }
 
     CudaSurface<T_pipeline>* d_inputs = nullptr;
-    auto cuerr =
-        cudaMalloc(reinterpret_cast<void**>(&d_inputs), static_cast<size_t>(n) * sizeof(CudaSurface<T_pipeline>));
+    auto cuerr = hm::gpu::allocate_device_ready(
+        reinterpret_cast<void**>(&d_inputs), static_cast<size_t>(n) * sizeof(CudaSurface<T_pipeline>));
     if (cuerr != cudaSuccess) {
       status_ = CudaStatus(cuerr);
       return;
@@ -348,7 +348,8 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
     stitch_context_->d_input_surfaces.reset(d_inputs);
 
     const uint16_t** d_remap_x = nullptr;
-    cuerr = cudaMalloc(reinterpret_cast<void**>(&d_remap_x), static_cast<size_t>(n) * sizeof(uint16_t*));
+    cuerr = hm::gpu::allocate_device_ready(
+        reinterpret_cast<void**>(&d_remap_x), static_cast<size_t>(n) * sizeof(uint16_t*));
     if (cuerr != cudaSuccess) {
       status_ = CudaStatus(cuerr);
       return;
@@ -365,7 +366,8 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
     }
 
     const uint16_t** d_remap_y = nullptr;
-    cuerr = cudaMalloc(reinterpret_cast<void**>(&d_remap_y), static_cast<size_t>(n) * sizeof(uint16_t*));
+    cuerr = hm::gpu::allocate_device_ready(
+        reinterpret_cast<void**>(&d_remap_y), static_cast<size_t>(n) * sizeof(uint16_t*));
     if (cuerr != cudaSuccess) {
       status_ = CudaStatus(cuerr);
       return;
@@ -382,7 +384,7 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
     }
 
     int2* d_offsets = nullptr;
-    cuerr = cudaMalloc(reinterpret_cast<void**>(&d_offsets), static_cast<size_t>(n) * sizeof(int2));
+    cuerr = hm::gpu::allocate_device_ready(reinterpret_cast<void**>(&d_offsets), static_cast<size_t>(n) * sizeof(int2));
     if (cuerr != cudaSuccess) {
       status_ = CudaStatus(cuerr);
       return;
@@ -400,7 +402,7 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
 
     if (stitch_context_->is_hard_seam() || minimize_blend_) {
       int2* d_sizes = nullptr;
-      cuerr = cudaMalloc(reinterpret_cast<void**>(&d_sizes), static_cast<size_t>(n) * sizeof(int2));
+      cuerr = hm::gpu::allocate_device_ready(reinterpret_cast<void**>(&d_sizes), static_cast<size_t>(n) * sizeof(int2));
       if (cuerr != cudaSuccess) {
         status_ = CudaStatus(cuerr);
         return;
@@ -438,6 +440,12 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
         canvas_manager_->canvas_positions());
     if (!stitch_context_->cudaBlendLoneTaps)
       note_missing_tap_table("CudaStitchPanoN", "lone-tap", lone_tap_mask.size(), quiet);
+    if (compact_workspace && stitch_context_->cudaBlendLoneTaps) {
+      for (int i = 1; i < n; ++i) {
+        stitch_context_->cudaFull[i].reset();
+        stitch_context_->cudaFull_raw[i] = nullptr;
+      }
+    }
   }
 
   // The hard-seam tap table, where this stitcher has a hard-seam map to render from and the map
@@ -463,6 +471,8 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
         note_missing_tap_table("CudaStitchPanoN", "hard-seam tap", seam_index_padded.size(), quiet, fits);
     }
   }
+  // Metadata uploads must also be ready for a first frame on a nonblocking stream.
+  status_ = CudaStatus(cudaStreamSynchronize(cudaStream_t{}));
 }
 
 template <typename T_pipeline, typename T_compute>
@@ -931,6 +941,25 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPanoN<T_pipeline, T
         return s;
       return std::move(canvas);
     }
+  }
+
+  bool restored = false;
+  for (int i = 1; i < stitch_context_->n_images; ++i) {
+    CUDA_RETURN_IF_ERROR(ensure_remap_scratch(stitch_context_->cudaFull[i], *stitch_context_->cudaFull[0], restored));
+    stitch_context_->cudaFull_raw[i] = stitch_context_->cudaFull[i]->data_raw();
+  }
+  if (restored) {
+    stitch_context_->scratch_needs_clear = true;
+    stitch_context_->blend_inputs_need_upload = true;
+  }
+  if (stitch_context_->blend_inputs_need_upload && stitch_context_->d_blend_inputs) {
+    CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(
+        stitch_context_->d_blend_inputs.get(),
+        stitch_context_->cudaFull_raw.data(),
+        stitch_context_->cudaFull_raw.size() * sizeof(const BaseScalar_t<T_compute>*),
+        cudaMemcpyHostToDevice,
+        stream));
+    stitch_context_->blend_inputs_need_upload = false;
   }
 
   // Soft seam: remap each input into its own full canvas buffer, then N-way blend.

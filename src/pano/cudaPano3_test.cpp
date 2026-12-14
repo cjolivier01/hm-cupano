@@ -834,13 +834,13 @@ class Blend3x3Test : public ::testing::Test {
     // The rest of the pixels keep masks = 0, so output should be 0 (from image0).
 
     // Allocate device arrays
-    CUDA_CHECK(cudaMalloc((void**)&d_im0, imageSize * sizeof(T)));
-    CUDA_CHECK(cudaMalloc((void**)&d_im1, imageSize * sizeof(T)));
-    CUDA_CHECK(cudaMalloc((void**)&d_im2, imageSize * sizeof(T)));
-    CUDA_CHECK(cudaMalloc((void**)&d_mask0, maskSize * sizeof(float)));
-    CUDA_CHECK(cudaMalloc((void**)&d_mask1, maskSize * sizeof(float)));
-    CUDA_CHECK(cudaMalloc((void**)&d_mask2, maskSize * sizeof(float)));
-    CUDA_CHECK(cudaMalloc((void**)&d_out, imageSize * sizeof(T)));
+    CUDA_CHECK(hm::gpu::allocate_device_ready((void**)&d_im0, imageSize * sizeof(T)));
+    CUDA_CHECK(hm::gpu::allocate_device_ready((void**)&d_im1, imageSize * sizeof(T)));
+    CUDA_CHECK(hm::gpu::allocate_device_ready((void**)&d_im2, imageSize * sizeof(T)));
+    CUDA_CHECK(hm::gpu::allocate_device_ready((void**)&d_mask0, maskSize * sizeof(float)));
+    CUDA_CHECK(hm::gpu::allocate_device_ready((void**)&d_mask1, maskSize * sizeof(float)));
+    CUDA_CHECK(hm::gpu::allocate_device_ready((void**)&d_mask2, maskSize * sizeof(float)));
+    CUDA_CHECK(hm::gpu::allocate_device_ready((void**)&d_out, imageSize * sizeof(T)));
 
     // Copy host → device
     CUDA_CHECK(cudaMemcpy(d_im0, h_im0.data(), imageSize * sizeof(T), cudaMemcpyHostToDevice));
@@ -852,13 +852,13 @@ class Blend3x3Test : public ::testing::Test {
   }
 
   void TearDown() override {
-    cudaFree(d_im0);
-    cudaFree(d_im1);
-    cudaFree(d_im2);
-    cudaFree(d_mask0);
-    cudaFree(d_mask1);
-    cudaFree(d_mask2);
-    cudaFree(d_out);
+    hm::gpu::free_device_ready(d_im0);
+    hm::gpu::free_device_ready(d_im1);
+    hm::gpu::free_device_ready(d_im2);
+    hm::gpu::free_device_ready(d_mask0);
+    hm::gpu::free_device_ready(d_mask1);
+    hm::gpu::free_device_ready(d_mask2);
+    hm::gpu::free_device_ready(d_out);
   }
 
   int W, H, C, B, numLevels;

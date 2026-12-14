@@ -51,10 +51,10 @@ TEST(CudaBlendSmallTest, HalfRgbaAlphaZeroSkipsContribution) {
   __half* d_image2 = nullptr;
   __half* d_mask = nullptr;
   __half* d_output = nullptr;
-  CUDA_CHECK(cudaMalloc(&d_image1, h_image1.size() * sizeof(__half)));
-  CUDA_CHECK(cudaMalloc(&d_image2, h_image2.size() * sizeof(__half)));
-  CUDA_CHECK(cudaMalloc(&d_mask, h_mask.size() * sizeof(__half)));
-  CUDA_CHECK(cudaMalloc(&d_output, h_output.size() * sizeof(__half)));
+  CUDA_CHECK(hm::gpu::allocate_device_ready(&d_image1, h_image1.size() * sizeof(__half)));
+  CUDA_CHECK(hm::gpu::allocate_device_ready(&d_image2, h_image2.size() * sizeof(__half)));
+  CUDA_CHECK(hm::gpu::allocate_device_ready(&d_mask, h_mask.size() * sizeof(__half)));
+  CUDA_CHECK(hm::gpu::allocate_device_ready(&d_output, h_output.size() * sizeof(__half)));
   CUDA_CHECK(cudaMemcpy(d_image1, h_image1.data(), h_image1.size() * sizeof(__half), cudaMemcpyHostToDevice));
   CUDA_CHECK(cudaMemcpy(d_image2, h_image2.data(), h_image2.size() * sizeof(__half), cudaMemcpyHostToDevice));
   CUDA_CHECK(cudaMemcpy(d_mask, h_mask.data(), h_mask.size() * sizeof(__half), cudaMemcpyHostToDevice));
@@ -73,10 +73,10 @@ TEST(CudaBlendSmallTest, HalfRgbaAlphaZeroSkipsContribution) {
     EXPECT_NEAR(__half2float(h_output[c]), expected[c], 0.01f) << "Channel " << c << " mismatch.";
   }
 
-  cudaFree(d_image1);
-  cudaFree(d_image2);
-  cudaFree(d_mask);
-  cudaFree(d_output);
+  hm::gpu::free_device_ready(d_image1);
+  hm::gpu::free_device_ready(d_image2);
+  hm::gpu::free_device_ready(d_mask);
+  hm::gpu::free_device_ready(d_output);
 }
 
 TEST(CudaBlendSmallTest, DisabledMaskPyramidCacheTracksInPlaceUpdates) {
@@ -97,10 +97,10 @@ TEST(CudaBlendSmallTest, DisabledMaskPyramidCacheTracksInPlaceUpdates) {
   float* d_image2 = nullptr;
   float* d_mask = nullptr;
   float* d_output = nullptr;
-  CUDA_CHECK(cudaMalloc(&d_image1, h_image1.size() * sizeof(float)));
-  CUDA_CHECK(cudaMalloc(&d_image2, h_image2.size() * sizeof(float)));
-  CUDA_CHECK(cudaMalloc(&d_mask, h_mask.size() * sizeof(float)));
-  CUDA_CHECK(cudaMalloc(&d_output, h_output.size() * sizeof(float)));
+  CUDA_CHECK(hm::gpu::allocate_device_ready(&d_image1, h_image1.size() * sizeof(float)));
+  CUDA_CHECK(hm::gpu::allocate_device_ready(&d_image2, h_image2.size() * sizeof(float)));
+  CUDA_CHECK(hm::gpu::allocate_device_ready(&d_mask, h_mask.size() * sizeof(float)));
+  CUDA_CHECK(hm::gpu::allocate_device_ready(&d_output, h_output.size() * sizeof(float)));
   CUDA_CHECK(cudaMemcpy(d_image1, h_image1.data(), h_image1.size() * sizeof(float), cudaMemcpyHostToDevice));
   CUDA_CHECK(cudaMemcpy(d_image2, h_image2.data(), h_image2.size() * sizeof(float), cudaMemcpyHostToDevice));
   CUDA_CHECK(cudaMemcpy(d_mask, h_mask.data(), h_mask.size() * sizeof(float), cudaMemcpyHostToDevice));
@@ -137,10 +137,10 @@ TEST(CudaBlendSmallTest, DisabledMaskPyramidCacheTracksInPlaceUpdates) {
     }
   }
 
-  cudaFree(d_image1);
-  cudaFree(d_image2);
-  cudaFree(d_mask);
-  cudaFree(d_output);
+  hm::gpu::free_device_ready(d_image1);
+  hm::gpu::free_device_ready(d_image2);
+  hm::gpu::free_device_ready(d_mask);
+  hm::gpu::free_device_ready(d_output);
 }
 
 namespace {
@@ -169,12 +169,12 @@ void check_compact_workspace() {
         *d_alternate = nullptr;
       cudaStream_t stream;
       CUDA_CHECK(cudaStreamCreate(&stream));
-      CUDA_CHECK(cudaMalloc(&d_left, bytes));
-      CUDA_CHECK(cudaMalloc(&d_right, bytes));
-      CUDA_CHECK(cudaMalloc(&d_mask, mask.size() * sizeof(T)));
-      CUDA_CHECK(cudaMalloc(&d_reference, bytes));
-      CUDA_CHECK(cudaMalloc(&d_compact, bytes));
-      CUDA_CHECK(cudaMalloc(&d_alternate, bytes));
+      CUDA_CHECK(hm::gpu::allocate_device_ready(&d_left, bytes));
+      CUDA_CHECK(hm::gpu::allocate_device_ready(&d_right, bytes));
+      CUDA_CHECK(hm::gpu::allocate_device_ready(&d_mask, mask.size() * sizeof(T)));
+      CUDA_CHECK(hm::gpu::allocate_device_ready(&d_reference, bytes));
+      CUDA_CHECK(hm::gpu::allocate_device_ready(&d_compact, bytes));
+      CUDA_CHECK(hm::gpu::allocate_device_ready(&d_alternate, bytes));
       {
         CudaBatchLaplacianBlendContext<T> normal(w, h, levels, batch);
         CudaBatchLaplacianBlendContext<T> lean(w, h, levels, batch, true);
@@ -230,12 +230,12 @@ void check_compact_workspace() {
               reconstruction_pyramid_bytes(normal, channels, batch, sizeof(T)));
         }
       }
-      CUDA_CHECK(cudaFree(d_left));
-      CUDA_CHECK(cudaFree(d_right));
-      CUDA_CHECK(cudaFree(d_mask));
-      CUDA_CHECK(cudaFree(d_reference));
-      CUDA_CHECK(cudaFree(d_compact));
-      CUDA_CHECK(cudaFree(d_alternate));
+      CUDA_CHECK(hm::gpu::free_device_ready(d_left));
+      CUDA_CHECK(hm::gpu::free_device_ready(d_right));
+      CUDA_CHECK(hm::gpu::free_device_ready(d_mask));
+      CUDA_CHECK(hm::gpu::free_device_ready(d_reference));
+      CUDA_CHECK(hm::gpu::free_device_ready(d_compact));
+      CUDA_CHECK(hm::gpu::free_device_ready(d_alternate));
       CUDA_CHECK(cudaStreamDestroy(stream));
     }
   }
@@ -272,13 +272,13 @@ void check_multi_compact_workspace() {
       CUDA_CHECK(cudaStreamCreate(&stream));
       for (int i = 0; i < N; ++i) {
         host[i].resize(values);
-        CUDA_CHECK(cudaMalloc(&device[i], bytes));
+        CUDA_CHECK(hm::gpu::allocate_device_ready(&device[i], bytes));
         pointers[i] = device[i];
       }
-      CUDA_CHECK(cudaMalloc(&d_mask, mask.size() * sizeof(T)));
-      CUDA_CHECK(cudaMalloc(&d_reference, bytes));
-      CUDA_CHECK(cudaMalloc(&d_compact, bytes));
-      CUDA_CHECK(cudaMalloc(&d_alternate, bytes));
+      CUDA_CHECK(hm::gpu::allocate_device_ready(&d_mask, mask.size() * sizeof(T)));
+      CUDA_CHECK(hm::gpu::allocate_device_ready(&d_reference, bytes));
+      CUDA_CHECK(hm::gpu::allocate_device_ready(&d_compact, bytes));
+      CUDA_CHECK(hm::gpu::allocate_device_ready(&d_alternate, bytes));
       {
         using Context =
             std::conditional_t<three, CudaBatchLaplacianBlendContext3<T>, CudaBatchLaplacianBlendContextN<T, N>>;
@@ -332,11 +332,11 @@ void check_multi_compact_workspace() {
         }
       }
       for (T* p : device)
-        CUDA_CHECK(cudaFree(p));
-      CUDA_CHECK(cudaFree(d_mask));
-      CUDA_CHECK(cudaFree(d_reference));
-      CUDA_CHECK(cudaFree(d_compact));
-      CUDA_CHECK(cudaFree(d_alternate));
+        CUDA_CHECK(hm::gpu::free_device_ready(p));
+      CUDA_CHECK(hm::gpu::free_device_ready(d_mask));
+      CUDA_CHECK(hm::gpu::free_device_ready(d_reference));
+      CUDA_CHECK(hm::gpu::free_device_ready(d_compact));
+      CUDA_CHECK(hm::gpu::free_device_ready(d_alternate));
       CUDA_CHECK(cudaStreamDestroy(stream));
     }
   }
@@ -432,12 +432,12 @@ void check_image_extents_change_nothing(bool compact) {
       CUDA_CHECK(cudaStreamCreate(&stream));
       for (int i = 0; i < N; ++i) {
         host[i].resize(values);
-        CUDA_CHECK(cudaMalloc(&device[i], bytes));
+        CUDA_CHECK(hm::gpu::allocate_device_ready(&device[i], bytes));
         pointers[i] = device[i];
       }
-      CUDA_CHECK(cudaMalloc(&d_mask, mask.size() * sizeof(T)));
-      CUDA_CHECK(cudaMalloc(&d_reference, bytes));
-      CUDA_CHECK(cudaMalloc(&d_restricted, bytes));
+      CUDA_CHECK(hm::gpu::allocate_device_ready(&d_mask, mask.size() * sizeof(T)));
+      CUDA_CHECK(hm::gpu::allocate_device_ready(&d_reference, bytes));
+      CUDA_CHECK(hm::gpu::allocate_device_ready(&d_restricted, bytes));
       // Every image gets every shape at every depth and channel count. One level has no pyramid
       // for an extent to bound, so one arrangement does there.
       const int rotations = levels == 1 ? 1 : static_cast<int>(kExtentShapes.size());
@@ -500,10 +500,10 @@ void check_image_extents_change_nothing(bool compact) {
         }
       }
       for (T* p : device)
-        CUDA_CHECK(cudaFree(p));
-      CUDA_CHECK(cudaFree(d_mask));
-      CUDA_CHECK(cudaFree(d_reference));
-      CUDA_CHECK(cudaFree(d_restricted));
+        CUDA_CHECK(hm::gpu::free_device_ready(p));
+      CUDA_CHECK(hm::gpu::free_device_ready(d_mask));
+      CUDA_CHECK(hm::gpu::free_device_ready(d_reference));
+      CUDA_CHECK(hm::gpu::free_device_ready(d_restricted));
       CUDA_CHECK(cudaStreamDestroy(stream));
     }
   }
@@ -528,12 +528,12 @@ void check_image_extents_bound_the_pyramid(bool compact) {
   cudaStream_t stream;
   CUDA_CHECK(cudaStreamCreate(&stream));
   for (int i = 0; i < N; ++i) {
-    CUDA_CHECK(cudaMalloc(&device[i], bytes));
+    CUDA_CHECK(hm::gpu::allocate_device_ready(&device[i], bytes));
     CUDA_CHECK(cudaMemcpyAsync(device[i], image.data(), bytes, cudaMemcpyHostToDevice, stream));
     pointers[i] = device[i];
   }
-  CUDA_CHECK(cudaMalloc(&d_mask, mask.size() * sizeof(T)));
-  CUDA_CHECK(cudaMalloc(&d_output, bytes));
+  CUDA_CHECK(hm::gpu::allocate_device_ready(&d_mask, mask.size() * sizeof(T)));
+  CUDA_CHECK(hm::gpu::allocate_device_ready(&d_output, bytes));
   CUDA_CHECK(cudaMemcpyAsync(d_mask, mask.data(), mask.size() * sizeof(T), cudaMemcpyHostToDevice, stream));
   {
     typename Blend::Context context(w, h, levels, batch, compact);
@@ -575,9 +575,9 @@ void check_image_extents_bound_the_pyramid(bool compact) {
     }
   }
   for (T* p : device)
-    CUDA_CHECK(cudaFree(p));
-  CUDA_CHECK(cudaFree(d_mask));
-  CUDA_CHECK(cudaFree(d_output));
+    CUDA_CHECK(hm::gpu::free_device_ready(p));
+  CUDA_CHECK(hm::gpu::free_device_ready(d_mask));
+  CUDA_CHECK(hm::gpu::free_device_ready(d_output));
   CUDA_CHECK(cudaStreamDestroy(stream));
 }
 
@@ -606,16 +606,16 @@ void check_extents_cannot_grow(bool compact) {
   cudaStream_t stream;
   CUDA_CHECK(cudaStreamCreate(&stream));
   for (int i = 0; i < N; ++i) {
-    CUDA_CHECK(cudaMalloc(&device[i], bytes));
+    CUDA_CHECK(hm::gpu::allocate_device_ready(&device[i], bytes));
     CUDA_CHECK(cudaMemset(device[i], 0, bytes));
     pointers[i] = device[i];
   }
-  CUDA_CHECK(cudaMalloc(&d_mask, mask.size() * sizeof(T)));
+  CUDA_CHECK(hm::gpu::allocate_device_ready(&d_mask, mask.size() * sizeof(T)));
   CUDA_CHECK(cudaMemcpy(d_mask, mask.data(), mask.size() * sizeof(T), cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaMalloc(&d_other_mask, mask.size() * sizeof(T)));
+  CUDA_CHECK(hm::gpu::allocate_device_ready(&d_other_mask, mask.size() * sizeof(T)));
   CUDA_CHECK(cudaMemcpy(d_other_mask, other_mask.data(), mask.size() * sizeof(T), cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaMalloc(&d_output, bytes));
-  CUDA_CHECK(cudaMalloc(&d_expected, bytes));
+  CUDA_CHECK(hm::gpu::allocate_device_ready(&d_output, bytes));
+  CUDA_CHECK(hm::gpu::allocate_device_ready(&d_expected, bytes));
   {
     typename Blend::Context context(w, h, levels, batch, compact);
     const ImageExtent latched{8, 6, 40, 30};
@@ -720,11 +720,11 @@ void check_extents_cannot_grow(bool compact) {
     }
   }
   for (T* p : device)
-    CUDA_CHECK(cudaFree(p));
-  CUDA_CHECK(cudaFree(d_mask));
-  CUDA_CHECK(cudaFree(d_other_mask));
-  CUDA_CHECK(cudaFree(d_output));
-  CUDA_CHECK(cudaFree(d_expected));
+    CUDA_CHECK(hm::gpu::free_device_ready(p));
+  CUDA_CHECK(hm::gpu::free_device_ready(d_mask));
+  CUDA_CHECK(hm::gpu::free_device_ready(d_other_mask));
+  CUDA_CHECK(hm::gpu::free_device_ready(d_output));
+  CUDA_CHECK(hm::gpu::free_device_ready(d_expected));
   CUDA_CHECK(cudaStreamDestroy(stream));
 }
 
@@ -756,12 +756,12 @@ void check_levels_asked_for_ahead(bool compact) {
       CUDA_CHECK(cudaStreamCreate(&stream));
       for (int i = 0; i < N; ++i) {
         host[i].resize(values);
-        CUDA_CHECK(cudaMalloc(&device[i], bytes));
+        CUDA_CHECK(hm::gpu::allocate_device_ready(&device[i], bytes));
         pointers[i] = device[i];
       }
-      CUDA_CHECK(cudaMalloc(&d_mask, mask.size() * sizeof(T)));
-      CUDA_CHECK(cudaMalloc(&d_reference, bytes));
-      CUDA_CHECK(cudaMalloc(&d_asked_ahead, bytes));
+      CUDA_CHECK(hm::gpu::allocate_device_ready(&d_mask, mask.size() * sizeof(T)));
+      CUDA_CHECK(hm::gpu::allocate_device_ready(&d_reference, bytes));
+      CUDA_CHECK(hm::gpu::allocate_device_ready(&d_asked_ahead, bytes));
       {
         typename Blend::Context lazy(w, h, levels, batch, compact), ahead(w, h, levels, batch, compact);
         std::array<ImageExtent, N> extents;
@@ -835,10 +835,10 @@ void check_levels_asked_for_ahead(bool compact) {
         CUDA_CHECK(cudaStreamSynchronize(stream));
       }
       for (T* p : device)
-        CUDA_CHECK(cudaFree(p));
-      CUDA_CHECK(cudaFree(d_mask));
-      CUDA_CHECK(cudaFree(d_reference));
-      CUDA_CHECK(cudaFree(d_asked_ahead));
+        CUDA_CHECK(hm::gpu::free_device_ready(p));
+      CUDA_CHECK(hm::gpu::free_device_ready(d_mask));
+      CUDA_CHECK(hm::gpu::free_device_ready(d_reference));
+      CUDA_CHECK(hm::gpu::free_device_ready(d_asked_ahead));
       CUDA_CHECK(cudaStreamDestroy(stream));
     }
   }
@@ -865,9 +865,9 @@ TEST(CudaBlendSmallTest, OptimizedBlendRefusesLevelsAskedForAhead) {
   constexpr int w = 33, h = 17, batch = 1, channels = 4, levels = 3;
   const size_t bytes = static_cast<size_t>(w) * h * batch * channels * sizeof(float);
   float *d_image = nullptr, *d_mask = nullptr, *d_output = nullptr;
-  CUDA_CHECK(cudaMalloc(&d_image, bytes));
-  CUDA_CHECK(cudaMalloc(&d_mask, bytes));
-  CUDA_CHECK(cudaMalloc(&d_output, bytes));
+  CUDA_CHECK(hm::gpu::allocate_device_ready(&d_image, bytes));
+  CUDA_CHECK(hm::gpu::allocate_device_ready(&d_mask, bytes));
+  CUDA_CHECK(hm::gpu::allocate_device_ready(&d_output, bytes));
   CUDA_CHECK(cudaMemset(d_image, 0, bytes));
   CUDA_CHECK(cudaMemset(d_mask, 0, bytes));
   {
@@ -916,9 +916,9 @@ TEST(CudaBlendSmallTest, OptimizedBlendRefusesLevelsAskedForAhead) {
     EXPECT_EQ(optimized(3), cudaSuccess);
     CUDA_CHECK(cudaDeviceSynchronize());
   }
-  CUDA_CHECK(cudaFree(d_image));
-  CUDA_CHECK(cudaFree(d_mask));
-  CUDA_CHECK(cudaFree(d_output));
+  CUDA_CHECK(hm::gpu::free_device_ready(d_image));
+  CUDA_CHECK(hm::gpu::free_device_ready(d_mask));
+  CUDA_CHECK(hm::gpu::free_device_ready(d_output));
 }
 #endif
 
@@ -1004,10 +1004,10 @@ TEST(CudaBlendExtentTest, OptimizedBlendDropsTheExtents) {
   cudaStream_t stream;
   CUDA_CHECK(cudaStreamCreate(&stream));
   for (float*& p : device)
-    CUDA_CHECK(cudaMalloc(&p, bytes));
-  CUDA_CHECK(cudaMalloc(&d_mask, mask.size() * sizeof(float)));
-  CUDA_CHECK(cudaMalloc(&d_shared, bytes));
-  CUDA_CHECK(cudaMalloc(&d_fresh, bytes));
+    CUDA_CHECK(hm::gpu::allocate_device_ready(&p, bytes));
+  CUDA_CHECK(hm::gpu::allocate_device_ready(&d_mask, mask.size() * sizeof(float)));
+  CUDA_CHECK(hm::gpu::allocate_device_ready(&d_shared, bytes));
+  CUDA_CHECK(hm::gpu::allocate_device_ready(&d_fresh, bytes));
   CUDA_CHECK(cudaMemcpyAsync(d_mask, mask.data(), mask.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
   const auto upload = [&](const std::array<std::vector<float>, N>& images) {
     for (int i = 0; i < N; ++i)
@@ -1039,10 +1039,10 @@ TEST(CudaBlendExtentTest, OptimizedBlendDropsTheExtents) {
   }
   EXPECT_EQ(std::memcmp(shared_result.data(), fresh_result.data(), bytes), 0);
   for (float* p : device)
-    CUDA_CHECK(cudaFree(p));
-  CUDA_CHECK(cudaFree(d_mask));
-  CUDA_CHECK(cudaFree(d_shared));
-  CUDA_CHECK(cudaFree(d_fresh));
+    CUDA_CHECK(hm::gpu::free_device_ready(p));
+  CUDA_CHECK(hm::gpu::free_device_ready(d_mask));
+  CUDA_CHECK(hm::gpu::free_device_ready(d_shared));
+  CUDA_CHECK(hm::gpu::free_device_ready(d_fresh));
   CUDA_CHECK(cudaStreamDestroy(stream));
 }
 #endif
@@ -1221,15 +1221,15 @@ void check_canvas_blend_is_the_copied_blend(bool compact, bool cache_mask = fals
       CUDA_CHECK(cudaStreamCreate(&stream));
       for (int i = 0; i < N; ++i) {
         host[i].resize(values);
-        CUDA_CHECK(cudaMalloc(&device[i], bytes));
+        CUDA_CHECK(hm::gpu::allocate_device_ready(&device[i], bytes));
         pointers[i] = device[i];
       }
-      CUDA_CHECK(cudaMalloc(&d_mask, mask.size() * sizeof(T)));
-      CUDA_CHECK(cudaMalloc(&d_flat, bytes));
-      CUDA_CHECK(cudaMalloc(&d_pointers, N * sizeof(T*)));
-      CUDA_CHECK(cudaMalloc(&d_direct, canvas_bytes));
-      CUDA_CHECK(cudaMalloc(&d_copied, canvas_bytes));
-      CUDA_CHECK(cudaMalloc(&d_rebuilt, canvas_bytes));
+      CUDA_CHECK(hm::gpu::allocate_device_ready(&d_mask, mask.size() * sizeof(T)));
+      CUDA_CHECK(hm::gpu::allocate_device_ready(&d_flat, bytes));
+      CUDA_CHECK(hm::gpu::allocate_device_ready(&d_pointers, N * sizeof(T*)));
+      CUDA_CHECK(hm::gpu::allocate_device_ready(&d_direct, canvas_bytes));
+      CUDA_CHECK(hm::gpu::allocate_device_ready(&d_copied, canvas_bytes));
+      CUDA_CHECK(hm::gpu::allocate_device_ready(&d_rebuilt, canvas_bytes));
       CUDA_CHECK(cudaMemcpy(d_pointers, pointers.data(), N * sizeof(T*), cudaMemcpyHostToDevice));
       const CudaSurface<uchar4> direct_canvas{reinterpret_cast<uchar4*>(d_direct), w, h, pitch};
       const CudaSurface<uchar4> copied_canvas{reinterpret_cast<uchar4*>(d_copied), w, h, pitch};
@@ -1346,13 +1346,13 @@ void check_canvas_blend_is_the_copied_blend(bool compact, bool cache_mask = fals
         }
       }
       for (T* p : device)
-        CUDA_CHECK(cudaFree(p));
-      CUDA_CHECK(cudaFree(d_mask));
-      CUDA_CHECK(cudaFree(d_flat));
-      CUDA_CHECK(cudaFree(d_pointers));
-      CUDA_CHECK(cudaFree(d_direct));
-      CUDA_CHECK(cudaFree(d_copied));
-      CUDA_CHECK(cudaFree(d_rebuilt));
+        CUDA_CHECK(hm::gpu::free_device_ready(p));
+      CUDA_CHECK(hm::gpu::free_device_ready(d_mask));
+      CUDA_CHECK(hm::gpu::free_device_ready(d_flat));
+      CUDA_CHECK(hm::gpu::free_device_ready(d_pointers));
+      CUDA_CHECK(hm::gpu::free_device_ready(d_direct));
+      CUDA_CHECK(hm::gpu::free_device_ready(d_copied));
+      CUDA_CHECK(hm::gpu::free_device_ready(d_rebuilt));
       CUDA_CHECK(cudaStreamDestroy(stream));
     }
   }
@@ -1398,9 +1398,9 @@ TEST(CudaBlendCanvasTest, RejectsACanvasOfAnotherSize) {
   const size_t values = static_cast<size_t>(w) * h * batch * channels;
   float *d_image = nullptr, *d_mask = nullptr;
   uchar4* d_canvas = nullptr;
-  CUDA_CHECK(cudaMalloc(&d_image, values * sizeof(float)));
-  CUDA_CHECK(cudaMalloc(&d_mask, values * sizeof(float)));
-  CUDA_CHECK(cudaMalloc(&d_canvas, static_cast<size_t>(w + 1) * (h + 1) * sizeof(uchar4)));
+  CUDA_CHECK(hm::gpu::allocate_device_ready(&d_image, values * sizeof(float)));
+  CUDA_CHECK(hm::gpu::allocate_device_ready(&d_mask, values * sizeof(float)));
+  CUDA_CHECK(hm::gpu::allocate_device_ready(&d_canvas, static_cast<size_t>(w + 1) * (h + 1) * sizeof(uchar4)));
   CUDA_CHECK(cudaMemset(d_image, 0, values * sizeof(float)));
   CUDA_CHECK(cudaMemset(d_mask, 0, values * sizeof(float)));
   const std::uint32_t pitch = w * sizeof(uchar4);
@@ -1460,9 +1460,9 @@ TEST(CudaBlendCanvasTest, RejectsACanvasOfAnotherSize) {
           cudaErrorInvalidValue);
     }
   }
-  CUDA_CHECK(cudaFree(d_image));
-  CUDA_CHECK(cudaFree(d_mask));
-  CUDA_CHECK(cudaFree(d_canvas));
+  CUDA_CHECK(hm::gpu::free_device_ready(d_image));
+  CUDA_CHECK(hm::gpu::free_device_ready(d_mask));
+  CUDA_CHECK(hm::gpu::free_device_ready(d_canvas));
 }
 
 // The last kernel of a blend stores through the output pointer, at any depth, so a null one is
@@ -1471,9 +1471,9 @@ TEST(CudaBlendSmallTest, RejectsANullOutput) {
   constexpr int w = 16, h = 8, batch = 1, channels = 4;
   const size_t bytes = static_cast<size_t>(w) * h * batch * channels * sizeof(float);
   float *d_image = nullptr, *d_mask = nullptr, *d_output = nullptr;
-  CUDA_CHECK(cudaMalloc(&d_image, bytes));
-  CUDA_CHECK(cudaMalloc(&d_mask, bytes));
-  CUDA_CHECK(cudaMalloc(&d_output, bytes));
+  CUDA_CHECK(hm::gpu::allocate_device_ready(&d_image, bytes));
+  CUDA_CHECK(hm::gpu::allocate_device_ready(&d_mask, bytes));
+  CUDA_CHECK(hm::gpu::allocate_device_ready(&d_output, bytes));
   CUDA_CHECK(cudaMemset(d_image, 0, bytes));
   CUDA_CHECK(cudaMemset(d_mask, 0, bytes));
   const std::vector<const float*> images = {d_image, d_image};
@@ -1509,9 +1509,9 @@ TEST(CudaBlendSmallTest, RejectsANullOutput) {
     EXPECT_EQ(blend_many(d_output), cudaSuccess);
     CUDA_CHECK(cudaDeviceSynchronize());
   }
-  CUDA_CHECK(cudaFree(d_image));
-  CUDA_CHECK(cudaFree(d_mask));
-  CUDA_CHECK(cudaFree(d_output));
+  CUDA_CHECK(hm::gpu::free_device_ready(d_image));
+  CUDA_CHECK(hm::gpu::free_device_ready(d_mask));
+  CUDA_CHECK(hm::gpu::free_device_ready(d_output));
 }
 
 // -----------------------------------------------------------------------------
@@ -1540,10 +1540,10 @@ void check_one_level_materialize() {
     T *d_left = nullptr, *d_right = nullptr, *d_mask = nullptr, *d_output = nullptr;
     cudaStream_t stream;
     CUDA_CHECK(cudaStreamCreate(&stream));
-    CUDA_CHECK(cudaMalloc(&d_left, bytes));
-    CUDA_CHECK(cudaMalloc(&d_right, bytes));
-    CUDA_CHECK(cudaMalloc(&d_mask, mask.size() * sizeof(T)));
-    CUDA_CHECK(cudaMalloc(&d_output, bytes));
+    CUDA_CHECK(hm::gpu::allocate_device_ready(&d_left, bytes));
+    CUDA_CHECK(hm::gpu::allocate_device_ready(&d_right, bytes));
+    CUDA_CHECK(hm::gpu::allocate_device_ready(&d_mask, mask.size() * sizeof(T)));
+    CUDA_CHECK(hm::gpu::allocate_device_ready(&d_output, bytes));
     CUDA_CHECK(cudaMemcpy(d_left, left.data(), bytes, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_right, right.data(), bytes, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_mask, mask.data(), mask.size() * sizeof(T), cudaMemcpyHostToDevice));
@@ -1579,10 +1579,10 @@ void check_one_level_materialize() {
       EXPECT_EQ(context.allocation_size, 3 * bytes);
       CUDA_CHECK(cudaStreamSynchronize(stream));
     }
-    CUDA_CHECK(cudaFree(d_left));
-    CUDA_CHECK(cudaFree(d_right));
-    CUDA_CHECK(cudaFree(d_mask));
-    CUDA_CHECK(cudaFree(d_output));
+    CUDA_CHECK(hm::gpu::free_device_ready(d_left));
+    CUDA_CHECK(hm::gpu::free_device_ready(d_right));
+    CUDA_CHECK(hm::gpu::free_device_ready(d_mask));
+    CUDA_CHECK(hm::gpu::free_device_ready(d_output));
     CUDA_CHECK(cudaStreamDestroy(stream));
   }
 }
@@ -1607,7 +1607,7 @@ class OnDevice {
   }
   // Zeroed.
   explicit OnDevice(size_t count) : bytes_(count * sizeof(V)) {
-    if (cudaMalloc(&data_, bytes_) != cudaSuccess) {
+    if (hm::gpu::allocate_device_ready(&data_, bytes_) != cudaSuccess) {
       data_ = nullptr;
     } else if (cudaMemset(data_, 0, bytes_) != cudaSuccess) {
       release();
@@ -1630,7 +1630,7 @@ class OnDevice {
 
  private:
   void release() {
-    cudaFree(data_);
+    hm::gpu::free_device_ready(data_);
     data_ = nullptr;
   }
   void* data_ = nullptr;
@@ -3202,9 +3202,9 @@ void check_partial_tiles() {
       T *images[3], *mask, *result;
       const size_t bytes = input.size() * sizeof(T);
       for (auto& image : images)
-        CUDA_CHECK(cudaMalloc(&image, bytes));
-      CUDA_CHECK(cudaMalloc(&mask, mask_three.size() * sizeof(T)));
-      CUDA_CHECK(cudaMalloc(&result, bytes));
+        CUDA_CHECK(hm::gpu::allocate_device_ready(&image, bytes));
+      CUDA_CHECK(hm::gpu::allocate_device_ready(&mask, mask_three.size() * sizeof(T)));
+      CUDA_CHECK(hm::gpu::allocate_device_ready(&result, bytes));
       for (int variant : {2, 3, 4}) {
         for (bool compact : {false, true}) {
           for (int levels : {1, 3}) {
@@ -3245,9 +3245,9 @@ void check_partial_tiles() {
         }
       }
       for (auto image : images)
-        CUDA_CHECK(cudaFree(image));
-      CUDA_CHECK(cudaFree(mask));
-      CUDA_CHECK(cudaFree(result));
+        CUDA_CHECK(hm::gpu::free_device_ready(image));
+      CUDA_CHECK(hm::gpu::free_device_ready(mask));
+      CUDA_CHECK(hm::gpu::free_device_ready(result));
       CUDA_CHECK(cudaStreamDestroy(stream));
     }
   }
@@ -3268,9 +3268,9 @@ TEST(CudaBlendLifetime, ContextCleanupAfterCallerStreamDestruction) {
   const std::vector<float> input(W * H * 3, 7.0f);
   const std::vector<float> mask(W * H * 3, 1.0f / 3.0f);
   float *d_input, *d_mask, *d_output;
-  CUDA_CHECK(cudaMalloc(&d_input, input.size() * sizeof(float)));
-  CUDA_CHECK(cudaMalloc(&d_mask, mask.size() * sizeof(float)));
-  CUDA_CHECK(cudaMalloc(&d_output, input.size() * sizeof(float)));
+  CUDA_CHECK(hm::gpu::allocate_device_ready(&d_input, input.size() * sizeof(float)));
+  CUDA_CHECK(hm::gpu::allocate_device_ready(&d_mask, mask.size() * sizeof(float)));
+  CUDA_CHECK(hm::gpu::allocate_device_ready(&d_output, input.size() * sizeof(float)));
   CUDA_CHECK(cudaMemcpy(d_input, input.data(), input.size() * sizeof(float), cudaMemcpyHostToDevice));
   CUDA_CHECK(cudaMemcpy(d_mask, mask.data(), mask.size() * sizeof(float), cudaMemcpyHostToDevice));
 
@@ -3325,9 +3325,9 @@ TEST(CudaBlendLifetime, ContextCleanupAfterCallerStreamDestruction) {
       }
     }
   }
-  CUDA_CHECK(cudaFree(d_input));
-  CUDA_CHECK(cudaFree(d_mask));
-  CUDA_CHECK(cudaFree(d_output));
+  CUDA_CHECK(hm::gpu::free_device_ready(d_input));
+  CUDA_CHECK(hm::gpu::free_device_ready(d_mask));
+  CUDA_CHECK(hm::gpu::free_device_ready(d_output));
 }
 #endif
 
@@ -3565,10 +3565,10 @@ std::vector<float> run_blend_2(
   const std::vector<T> h1 = narrow<T>(img1), h2 = narrow<T>(img2), hm = narrow<T>(mask);
   const size_t pixels = static_cast<size_t>(w) * h * channels * batch;
   T *d1 = nullptr, *d2 = nullptr, *dm = nullptr, *dout = nullptr;
-  EXPECT_EQ(cudaMalloc(&d1, h1.size() * sizeof(T)), cudaSuccess);
-  EXPECT_EQ(cudaMalloc(&d2, h2.size() * sizeof(T)), cudaSuccess);
-  EXPECT_EQ(cudaMalloc(&dm, hm.size() * sizeof(T)), cudaSuccess);
-  EXPECT_EQ(cudaMalloc(&dout, pixels * sizeof(T)), cudaSuccess);
+  EXPECT_EQ(hm::gpu::allocate_device_ready(&d1, h1.size() * sizeof(T)), cudaSuccess);
+  EXPECT_EQ(hm::gpu::allocate_device_ready(&d2, h2.size() * sizeof(T)), cudaSuccess);
+  EXPECT_EQ(hm::gpu::allocate_device_ready(&dm, hm.size() * sizeof(T)), cudaSuccess);
+  EXPECT_EQ(hm::gpu::allocate_device_ready(&dout, pixels * sizeof(T)), cudaSuccess);
   EXPECT_EQ(cudaMemcpy(d1, h1.data(), h1.size() * sizeof(T), cudaMemcpyHostToDevice), cudaSuccess);
   EXPECT_EQ(cudaMemcpy(d2, h2.data(), h2.size() * sizeof(T), cudaMemcpyHostToDevice), cudaSuccess);
   EXPECT_EQ(cudaMemcpy(dm, hm.data(), hm.size() * sizeof(T), cudaMemcpyHostToDevice), cudaSuccess);
@@ -3583,10 +3583,10 @@ std::vector<float> run_blend_2(
 
   std::vector<T> raw(pixels);
   EXPECT_EQ(cudaMemcpy(raw.data(), dout, pixels * sizeof(T), cudaMemcpyDeviceToHost), cudaSuccess);
-  cudaFree(d1);
-  cudaFree(d2);
-  cudaFree(dm);
-  cudaFree(dout);
+  hm::gpu::free_device_ready(d1);
+  hm::gpu::free_device_ready(d2);
+  hm::gpu::free_device_ready(dm);
+  hm::gpu::free_device_ready(dout);
   std::vector<float> out(pixels);
   for (size_t i = 0; i < pixels; ++i)
     out[i] = to_float(raw[i]);
@@ -3679,10 +3679,10 @@ std::vector<T> alpha_blend_row_2(
   // An output that was never stored must not pass for an answer.
   const std::vector<T> stale(h1.size(), static_cast<T>(std::is_same<T, unsigned char>::value ? 77.0f : -77.0f));
   T *d1 = nullptr, *d2 = nullptr, *dm = nullptr, *dout = nullptr;
-  EXPECT_EQ(cudaMalloc(&d1, bytes), cudaSuccess);
-  EXPECT_EQ(cudaMalloc(&d2, bytes), cudaSuccess);
-  EXPECT_EQ(cudaMalloc(&dm, hm.size() * sizeof(T)), cudaSuccess);
-  EXPECT_EQ(cudaMalloc(&dout, bytes), cudaSuccess);
+  EXPECT_EQ(hm::gpu::allocate_device_ready(&d1, bytes), cudaSuccess);
+  EXPECT_EQ(hm::gpu::allocate_device_ready(&d2, bytes), cudaSuccess);
+  EXPECT_EQ(hm::gpu::allocate_device_ready(&dm, hm.size() * sizeof(T)), cudaSuccess);
+  EXPECT_EQ(hm::gpu::allocate_device_ready(&dout, bytes), cudaSuccess);
   EXPECT_EQ(cudaMemcpy(d1, h1.data(), bytes, cudaMemcpyHostToDevice), cudaSuccess);
   EXPECT_EQ(cudaMemcpy(d2, h2.data(), bytes, cudaMemcpyHostToDevice), cudaSuccess);
   EXPECT_EQ(cudaMemcpy(dm, hm.data(), hm.size() * sizeof(T), cudaMemcpyHostToDevice), cudaSuccess);
@@ -3696,10 +3696,10 @@ std::vector<T> alpha_blend_row_2(
 
   std::vector<T> out(h1.size());
   EXPECT_EQ(cudaMemcpy(out.data(), destination, bytes, cudaMemcpyDeviceToHost), cudaSuccess);
-  cudaFree(d1);
-  cudaFree(d2);
-  cudaFree(dm);
-  cudaFree(dout);
+  hm::gpu::free_device_ready(d1);
+  hm::gpu::free_device_ready(d2);
+  hm::gpu::free_device_ready(dm);
+  hm::gpu::free_device_ready(dout);
   return out;
 }
 
@@ -3978,9 +3978,9 @@ TEST(CudaBlendSmallTest, RejectsUnsupportedChannelCounts) {
   float *d_image = nullptr, *d_mask = nullptr, *d_out = nullptr;
   cudaStream_t stream;
   CUDA_CHECK(cudaStreamCreate(&stream));
-  CUDA_CHECK(cudaMalloc(&d_image, values * sizeof(float)));
-  CUDA_CHECK(cudaMalloc(&d_mask, host_mask.size() * sizeof(float)));
-  CUDA_CHECK(cudaMalloc(&d_out, values * sizeof(float)));
+  CUDA_CHECK(hm::gpu::allocate_device_ready(&d_image, values * sizeof(float)));
+  CUDA_CHECK(hm::gpu::allocate_device_ready(&d_mask, host_mask.size() * sizeof(float)));
+  CUDA_CHECK(hm::gpu::allocate_device_ready(&d_out, values * sizeof(float)));
   CUDA_CHECK(cudaMemcpy(d_image, host.data(), values * sizeof(float), cudaMemcpyHostToDevice));
   CUDA_CHECK(cudaMemcpy(d_mask, host_mask.data(), host_mask.size() * sizeof(float), cudaMemcpyHostToDevice));
 
@@ -4032,8 +4032,8 @@ TEST(CudaBlendSmallTest, RejectsUnsupportedChannelCounts) {
   }
   CUDA_CHECK(cudaDeviceSynchronize());
 
-  CUDA_CHECK(cudaFree(d_image));
-  CUDA_CHECK(cudaFree(d_mask));
-  CUDA_CHECK(cudaFree(d_out));
+  CUDA_CHECK(hm::gpu::free_device_ready(d_image));
+  CUDA_CHECK(hm::gpu::free_device_ready(d_mask));
+  CUDA_CHECK(hm::gpu::free_device_ready(d_out));
   CUDA_CHECK(cudaStreamDestroy(stream));
 }
