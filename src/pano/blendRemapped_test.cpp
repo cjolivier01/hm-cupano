@@ -169,6 +169,26 @@ using namespace hm::pano;
 
 constexpr int kBatch = 2;
 
+// What a blend context's first blend latched of the extents it had been told by then: where each
+// camera's level 0 is built from then on, which is what bounds the kernels, the size of the
+// blend's buffers, and whether the context blends in place over the first camera's levels (a
+// compact workspace), which are then built whole. No blend yet, no extents.
+struct Latched {
+  std::vector<ImageExtent> level0;
+  cv::Size size;
+  bool in_place = false;
+};
+template <class Context>
+Latched latched_by(const Context& context) {
+  Latched latched;
+  for (const auto& levels : context.levelExtents)
+    if (!levels.empty())
+      latched.level0.push_back(levels[0]);
+  latched.size = cv::Size(context.imageWidth, context.imageHeight);
+  latched.in_place = context.reuseInputs;
+  return latched;
+}
+
 using Taps = std::unique_ptr<CudaMat<int>>;
 
 // A stitcher whose table can be reached, and with it what a frame can leave in the workspace:
@@ -212,11 +232,15 @@ struct Pano2 : cuda::CudaStitchPano<P, C> {
     const auto& context = *this->stitch_context_->laplacian_blend_context;
     return {context.allocation_size, context.allocatedChannels != 0, context.initialized};
   }
-  // Where the blend context was told each camera can be non-zero, and where the blend's buffers
-  // sit on the canvas: its corner, or the corner of the region a minimized blend is over.
+  // Where the blend context was told each camera can be non-zero, what its first blend latched of
+  // that, and where the blend's buffers sit on the canvas: its corner, or the corner of the region
+  // a minimized blend is over.
   std::vector<ImageExtent> image_extents() const {
     const auto& extents = this->stitch_context_->laplacian_blend_context->imageExtents;
     return {extents.begin(), extents.end()};
+  }
+  Latched latched_extents() const {
+    return latched_by(*this->stitch_context_->laplacian_blend_context);
   }
   cv::Point blend_origin() const {
     return this->minimizes_blend() ? this->blend_roi_canvas().tl() : cv::Point(0, 0);
@@ -266,11 +290,15 @@ struct Pano3 : cuda::CudaStitchPano3<P, C> {
     const auto& context = *this->stitch_context_->laplacian_blend_context;
     return {context.allocation_size, context.allocatedChannels != 0, context.initialized};
   }
-  // Where the blend context was told each camera can be non-zero, and where the blend's buffers
-  // sit on the canvas: its corner, or the corner of the region a minimized blend is over.
+  // Where the blend context was told each camera can be non-zero, what its first blend latched of
+  // that, and where the blend's buffers sit on the canvas: its corner, or the corner of the region
+  // a minimized blend is over.
   std::vector<ImageExtent> image_extents() const {
     const auto& extents = this->stitch_context_->laplacian_blend_context->imageExtents;
     return {extents.begin(), extents.end()};
+  }
+  Latched latched_extents() const {
+    return latched_by(*this->stitch_context_->laplacian_blend_context);
   }
   cv::Point blend_origin() const {
     return this->minimizes_blend() ? this->blend_roi_canvas().tl() : cv::Point(0, 0);
@@ -331,8 +359,9 @@ struct PanoN : cuda::CudaStitchPanoN<P, C> {
         },
         this->stitch_context_->laplacian_blend_context);
   }
-  // Where the blend context was told each camera can be non-zero, and where the blend's buffers
-  // sit on the canvas: its corner, or the corner of the region a minimized blend is over.
+  // Where the blend context was told each camera can be non-zero, what its first blend latched of
+  // that, and where the blend's buffers sit on the canvas: its corner, or the corner of the region
+  // a minimized blend is over.
   std::vector<ImageExtent> image_extents() const {
     return std::visit(
         [](const auto& context) -> std::vector<ImageExtent> {
@@ -340,6 +369,16 @@ struct PanoN : cuda::CudaStitchPanoN<P, C> {
             return {};
           else
             return {context.imageExtents.begin(), context.imageExtents.end()};
+        },
+        this->stitch_context_->laplacian_blend_context);
+  }
+  Latched latched_extents() const {
+    return std::visit(
+        [](const auto& context) -> Latched {
+          if constexpr (std::is_same_v<std::decay_t<decltype(context)>, std::monostate>)
+            return {};
+          else
+            return latched_by(context);
         },
         this->stitch_context_->laplacian_blend_context);
   }
@@ -1560,7 +1599,40 @@ TEST(BlendRemappedTest, NoTableFromMapsThatAreNotAsUploaded) {
 //
 // Whichever route blends in the context first tells it where each camera can be non-zero: the
 // camera's grid, where the blend's buffers put it. A context told nothing builds every level
-// whole, which changes no byte and costs the time the extents are there to save.
+// whole, which changes no byte and costs the time the extents are there to save. It has to be
+// told before its first blend, which latches what it knows then (levelExtents) and builds within
+// that from then on: told later, the context takes the grids, since they lie inside the whole
+// image it latched, and goes on building every level whole. So what was latched is looked at as
+// well as what was told, and after the first frame as well as the second.
+template <class Pano>
+void expect_the_extents_are_the_grids(const Pano& pano, const std::vector<Camera>& cameras) {
+  const auto corners = [](const ImageExtent& e) { return std::make_tuple(e.x0, e.y0, e.x1, e.y1); };
+  const std::vector<ImageExtent> told = pano.image_extents();
+  const Latched latched = pano.latched_extents();
+  const cv::Point origin = pano.blend_origin();
+  EXPECT_EQ(pano.minimizes_blend(), origin != cv::Point(0, 0));
+  ASSERT_EQ(told.size(), cameras.size());
+  ASSERT_EQ(latched.level0.size(), cameras.size());
+  const ImageExtent whole{0, 0, latched.size.width, latched.size.height};
+  size_t cut = 0;
+  for (size_t i = 0; i < cameras.size(); ++i) {
+    const Camera& c = cameras[i];
+    const int x = c.x - origin.x, y = c.y - origin.y;
+    const ImageExtent grid{x, y, x + c.grid_w, y + c.grid_h};
+    EXPECT_EQ(corners(told[i]), corners(grid)) << "camera " << i;
+    // A compact workspace blends in place over the first camera's levels and builds them whole.
+    const bool built_whole = latched.in_place && i == 0;
+    const ImageExtent built = built_whole ? whole : clip_extent(grid, whole.x1, whole.y1);
+    EXPECT_EQ(corners(latched.level0[i]), corners(built)) << "camera " << i << ", as latched";
+    cut += !built_whole && corners(built) != corners(whole);
+  }
+  // Over the whole canvas some camera's levels are cut short, or what was latched would say
+  // nothing that a context told nothing would not. The region of a blend that minimizes can lie
+  // inside every grid.
+  if (!pano.minimizes_blend())
+    EXPECT_GT(cut, 0u);
+}
+
 template <class Pano, class Run>
 void expect_the_pyramid_is_there_before_the_first_frame(
     Pano& pano,
@@ -1585,20 +1657,10 @@ void expect_the_pyramid_is_there_before_the_first_frame(
     ASSERT_TRUE(result.ok()) << result.status().message();
     ASSERT_EQ(cudaSuccess, cudaDeviceSynchronize());
     EXPECT_EQ(pano.pyramid(), std::make_tuple(bytes, true, in_context)) << "frame=" << frame;
-  }
-  if (!in_context)
-    return;
-  const std::vector<ImageExtent> extents = pano.image_extents();
-  const cv::Point origin = pano.blend_origin();
-  EXPECT_EQ(pano.minimizes_blend(), origin != cv::Point(0, 0));
-  ASSERT_EQ(extents.size(), cameras.size());
-  for (size_t i = 0; i < cameras.size(); ++i) {
-    const Camera& c = cameras[i];
-    const int x = c.x - origin.x, y = c.y - origin.y;
-    EXPECT_EQ(
-        std::make_tuple(extents[i].x0, extents[i].y0, extents[i].x1, extents[i].y1),
-        std::make_tuple(x, y, x + c.grid_w, y + c.grid_h))
-        << "camera " << i;
+    if (in_context) {
+      SCOPED_TRACE(::testing::Message() << "after frame " << frame);
+      expect_the_extents_are_the_grids(pano, cameras);
+    }
   }
 }
 
