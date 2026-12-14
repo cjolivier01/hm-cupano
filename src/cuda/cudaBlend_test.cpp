@@ -733,6 +733,11 @@ void check_extents_cannot_grow(bool compact) {
 // a mask level, a Gaussian level for each image and, in a standard workspace, one level more to
 // blend or reconstruct into. It blends the same bytes, and neither asking again nor blending
 // asks the device for more.
+//
+// Both contexts are told where each image can be non-zero, as a stitcher's are, so their levels
+// are written inside the extents only and the rest of each has to be the zero the first blend
+// leaves there. That blend clears the levels it finds as it clears the ones it allocates: the
+// ones asked for ahead are filled with something else first.
 template <typename T, int N, Family family>
 void check_levels_asked_for_ahead(bool compact) {
   using Blend = ExtentBlend<T, N, family>;
@@ -759,6 +764,11 @@ void check_levels_asked_for_ahead(bool compact) {
       CUDA_CHECK(cudaMalloc(&d_asked_ahead, bytes));
       {
         typename Blend::Context lazy(w, h, levels, batch, compact), ahead(w, h, levels, batch, compact);
+        std::array<ImageExtent, N> extents;
+        for (int i = 0; i < N; ++i) {
+          extents[i] = kExtentShapes[i % kExtentShapes.size()];
+          lazy.imageExtents[i] = ahead.imageExtents[i] = extents[i];
+        }
         ASSERT_EQ(ahead.allocateLevels(channels), cudaSuccess);
         EXPECT_FALSE(ahead.initialized);
         size_t expected = 0;
@@ -766,6 +776,8 @@ void check_levels_asked_for_ahead(bool compact) {
           const size_t level_pixels = static_cast<size_t>(ahead.widths[level]) * ahead.heights[level];
           const size_t image = level_pixels * channels * batch * sizeof(T);
           expected += level_pixels * Blend::mask_channels * sizeof(T) + (compact ? N : N + 1) * image;
+          for (int i = 0; i < N; ++i)
+            CUDA_CHECK(cudaMemset(const_cast<T*>(Blend::gaussian(ahead, i, level)), 0x3C, image));
         }
         EXPECT_EQ(levels > 1, expected > 0);
         // Any other total is a context short of a buffer or with one of another size, and not one
@@ -786,10 +798,18 @@ void check_levels_asked_for_ahead(bool compact) {
         };
         for (int frame = 0; frame < 2; ++frame) {
           for (int camera = 0; camera < N; ++camera) {
-            for (size_t i = 0; i < values; ++i) {
-              host[camera][i] = static_cast<T>(float((i * 17 + camera * 131 + frame * 41) % 1023 + 1) / 4.0f);
-              if (channels == 4 && i % 4 == 3)
-                host[camera][i] = static_cast<T>(float((i / 4 + camera + frame) % 5 ? 255 : 0));
+            // Zero outside the image's extent, which is the promise an extent makes.
+            std::fill(host[camera].begin(), host[camera].end(), static_cast<T>(0.0f));
+            for (size_t pixel = 0; pixel < pixels * batch; ++pixel) {
+              const int x = static_cast<int>(pixel % pixels % w), y = static_cast<int>(pixel % pixels / w);
+              if (!extent_contains(extents[camera], x, y))
+                continue;
+              for (int c = 0; c < channels; ++c) {
+                const size_t i = pixel * channels + c;
+                host[camera][i] = static_cast<T>(float((i * 17 + camera * 131 + frame * 41) % 1023 + 1) / 4.0f);
+                if (c == 3)
+                  host[camera][i] = static_cast<T>(float((pixel + camera + frame) % 5 ? 255 : 0));
+              }
             }
           }
           for (size_t i = 0; i < mask.size(); ++i)
@@ -1735,6 +1755,9 @@ struct RemappedCamera {
   int frameW = 0, frameH = 0, remapW = 0, remapH = 0, offsetX = 0, offsetY = 0;
   std::uint32_t pitch = 0;
   std::unique_ptr<OnDevice<unsigned char>> frames;
+  // The same frames with the batch turned by one: other frames for the same maps, with no draw
+  // of their own.
+  std::unique_ptr<OnDevice<unsigned char>> otherFrames;
   // The frames on the host, for a scene that changes a pixel and uploads them again.
   std::vector<unsigned char> hostFrames;
   // The maps as given, and with every entry that leaves the frame made the unmapped marker.
@@ -1742,15 +1765,16 @@ struct RemappedCamera {
   // The maps as given, on the host: what a lone-tap table is built from.
   std::vector<unsigned short> hostMapX, hostMapY;
 
-  CudaSurface<T_in> surface() const {
+  CudaSurface<T_in> surface(bool other_frames = false) const {
     return CudaSurface<T_in>{
-        reinterpret_cast<T_in*>(frames->get()),
+        reinterpret_cast<T_in*>((other_frames ? otherFrames : frames)->get()),
         static_cast<std::uint32_t>(frameW),
         static_cast<std::uint32_t>(frameH),
         pitch};
   }
-  RemapSource<T_in> source(int outside_alpha) const {
-    return RemapSource<T_in>{surface(), mapX->get(), mapY->get(), offsetX, offsetY, remapW, remapH, outside_alpha};
+  RemapSource<T_in> source(int outside_alpha, bool other_frames = false) const {
+    return RemapSource<T_in>{
+        surface(other_frames), mapX->get(), mapY->get(), offsetX, offsetY, remapW, remapH, outside_alpha};
   }
   // The pixel of the batch's first frame a canvas position reads, in hostFrames, or nullptr where
   // this camera has none for it.
@@ -1812,6 +1836,12 @@ RemappedCamera<T_in> make_remapped_camera(
     }
   }
   camera.frames = std::make_unique<OnDevice<unsigned char>>(frames);
+  const size_t frame_bytes = static_cast<size_t>(camera.pitch) * camera.frameH;
+  std::vector<unsigned char> turned(frames.size());
+  for (int b = 0; b < kRemappedBatch; ++b) {
+    std::memcpy(turned.data() + b * frame_bytes, frames.data() + ((b + 1) % kRemappedBatch) * frame_bytes, frame_bytes);
+  }
+  camera.otherFrames = std::make_unique<OnDevice<unsigned char>>(turned);
   camera.hostFrames = std::move(frames);
 
   const size_t entries = static_cast<size_t>(camera.remapW) * camera.remapH;
@@ -2423,8 +2453,8 @@ struct RemappedScene {
     ASSERT_GE(taps_on_an_alpha_below_zero(), static_cast<size_t>(N));
   }
 
-  RemapSource<T_in> source(int i) const {
-    RemapSource<T_in> camera = cameras[i].source(outside_alpha);
+  RemapSource<T_in> source(int i, bool other_frames = false) const {
+    RemapSource<T_in> camera = cameras[i].source(outside_alpha, other_frames);
     if (i == broken_camera)
       camera.mapX = nullptr;
     return camera;
@@ -2438,7 +2468,7 @@ struct RemappedScene {
 
   // Every camera into its buffer, as a stitcher's remap leaves them: clear outside the grid. Each
   // blend of the buffers needs it again, because a compact workspace blends over the first.
-  cudaError_t remap(cudaStream_t stream) const {
+  cudaError_t remap(cudaStream_t stream, bool other_frames = false) const {
     for (int i = 0; i < N; ++i) {
       const RemappedCamera<T_in>& camera = cameras[i];
       cudaError_t status = cudaMemsetAsync(remapped[i]->get(), 0, values * sizeof(T), stream);
@@ -2451,7 +2481,7 @@ struct RemappedScene {
           static_cast<std::uint32_t>(w * sizeof(T_compute))};
       // See check_remapped_blend_is_the_blend_of_the_remapped() for the maps at an alpha of zero.
       status = batched_remap_kernel_ex_offset<T_in, T_compute>(
-          camera.surface(),
+          camera.surface(other_frames),
           dest,
           outside_alpha == 0 ? camera.markedX->get() : camera.mapX->get(),
           outside_alpha == 0 ? camera.markedY->get() : camera.mapY->get(),
@@ -2474,18 +2504,25 @@ struct RemappedScene {
     return ExtentBlend<T, N, family>::run(pointers, mask->get(), output, context, channels, stream);
   }
 
-  // The blend of the cameras.
-  cudaError_t blend(Context& context, const int* lone_taps, T* scratch, T* output, cudaStream_t stream) const {
+  // The blend of the cameras, or of the same cameras with their other frames.
+  cudaError_t blend(
+      Context& context,
+      const int* lone_taps,
+      T* scratch,
+      T* output,
+      cudaStream_t stream,
+      bool other_frames = false) const {
+    const auto camera = [&](int i) { return source(i, other_frames); };
     if constexpr (family == Family::Two) {
       return cudaBatchedLaplacianBlendRemapped<T_in, T_compute>(
-          source(0), source(1), mask->get(), lone_taps, scratch, output, context, stream);
+          camera(0), camera(1), mask->get(), lone_taps, scratch, output, context, stream);
     } else if constexpr (family == Family::Three) {
       return cudaBatchedLaplacianBlendRemapped3<T_in, T_compute>(
-          source(0), source(1), source(2), mask->get(), lone_taps, scratch, output, context, stream);
+          camera(0), camera(1), camera(2), mask->get(), lone_taps, scratch, output, context, stream);
     } else {
       RemapSources<T_in, N> sources{};
       for (int i = 0; i < N; ++i)
-        sources.image[i] = source(i);
+        sources.image[i] = camera(i);
       return cudaBatchedLaplacianBlendRemappedN<T_in, T_compute, N>(
           sources, mask->get(), lone_taps, scratch, output, context, stream, /*cacheMaskPyramid=*/true);
     }
@@ -2525,10 +2562,12 @@ bool same_bytes(const std::vector<T>& expected, const OnDevice<T>& device) {
 // the context was told where each camera's grid is.
 //
 // The context then blends the same cameras with the other lone-tap tables, as
-// check_remapped_blend_is_the_blend_of_the_remapped() does and for the same reasons, and with the
-// first again: a context used before must have kept nothing of it. A compact workspace does that
-// last blend into its own scratch, which is where a stitcher's borrowed output goes. Where the
-// input is 8-bit the same context writes an 8-bit canvas too.
+// check_remapped_blend_is_the_blend_of_the_remapped() does and for the same reasons, then with
+// other frames in them, and with the first table and frames again: a context used before must
+// have kept nothing of a table or of a frame. Level 1 is the level it builds from the frames, and
+// one it built once and kept would pass every blend of the same frames. A compact workspace does
+// that last blend into its own scratch, which is where a stitcher's borrowed output goes. Where
+// the input is 8-bit the same context writes an 8-bit canvas too.
 //
 // Last, the two kinds of call meet on one context. A two- or three-camera context belongs to the
 // kind that used it first and turns the other away. An N-camera context takes either, in any
@@ -2575,6 +2614,15 @@ void check_remapped_pyramid_is_the_pyramid_of_the_remapped(int outside_alpha) {
           T zero{};
           return std::memcmp(&v, &zero, sizeof(T)) == 0;
         }));
+        // And the same of the cameras' other frames, which blend to something else.
+        typename Scene::Context flat_other(w, h, levels, batch, compact);
+        const OnDevice<T> d_expected_other(values);
+        CUDA_CHECK(scene.remap(stream, /*other_frames=*/true));
+        ASSERT_EQ(scene.blend_remapped(flat_other, d_expected_other.get(), stream), cudaSuccess);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        const std::vector<T> expected_other = d_expected_other.download();
+        ASSERT_EQ(expected_other.size(), values);
+        ASSERT_NE(std::memcmp(expected_other.data(), expected.data(), values * sizeof(T)), 0);
 
         typename Scene::Context gathered(w, h, levels, batch, compact);
         if (extents) {
@@ -2586,10 +2634,14 @@ void check_remapped_pyramid_is_the_pyramid_of_the_remapped(int outside_alpha) {
         const OnDevice<T> d_scratch(as_scalars<T>(std::vector<float>(values, 77.0f)));
         T* const scratch = compact ? d_scratch.get() : nullptr;
         const OnDevice<T> d_tapped(values), d_untapped(values), d_stray(values), d_moved(values), d_again(values);
+        const OnDevice<T> d_other_frames(values);
         ASSERT_EQ(scene.blend(gathered, scene.taps->get(), scratch, d_tapped.get(), stream), cudaSuccess);
         ASSERT_EQ(scene.blend(gathered, scene.no_taps->get(), scratch, d_untapped.get(), stream), cudaSuccess);
         ASSERT_EQ(scene.blend(gathered, scene.stray_taps->get(), scratch, d_stray.get(), stream), cudaSuccess);
         ASSERT_EQ(scene.blend(gathered, scene.moved_taps->get(), scratch, d_moved.get(), stream), cudaSuccess);
+        ASSERT_EQ(
+            scene.blend(gathered, scene.taps->get(), scratch, d_other_frames.get(), stream, /*other_frames=*/true),
+            cudaSuccess);
         const OnDevice<T>& second = compact ? d_scratch : d_again;
         ASSERT_EQ(scene.blend(gathered, scene.taps->get(), scratch, second.get(), stream), cudaSuccess);
         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -2602,6 +2654,8 @@ void check_remapped_pyramid_is_the_pyramid_of_the_remapped(int outside_alpha) {
               << "the pyramid of the cameras took a tap that names a camera it does not have";
         }
         EXPECT_FALSE(same_bytes(expected, d_moved)) << "the pyramid of the cameras ignores its lone taps";
+        EXPECT_TRUE(same_bytes(expected_other, d_other_frames))
+            << "the pyramid of the cameras differs over other frames";
         EXPECT_TRUE(same_bytes(expected, second)) << "the pyramid of the cameras differs the second time";
         // One level reads no scratch in either workspace, and the context has latched none: the
         // next call can bring another buffer, or none. A build with assertions aborts otherwise.
