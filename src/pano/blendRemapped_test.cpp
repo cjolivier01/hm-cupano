@@ -754,11 +754,12 @@ void expect_the_same_bytes(
     Pano& second,
     const std::vector<Camera>& cameras,
     Run run,
-    bool hard_seam = false) {
+    bool hard_seam = false,
+    unsigned stream_flags = cudaStreamDefault) {
   ASSERT_TRUE(first.status().ok()) << first.status().message();
   ASSERT_TRUE(second.status().ok()) << second.status().message();
   cudaStream_t stream;
-  ASSERT_EQ(cudaSuccess, cudaStreamCreate(&stream));
+  ASSERT_EQ(cudaSuccess, cudaStreamCreateWithFlags(&stream, stream_flags));
   for (int frame = 0; frame < 3; ++frame) {
     Frames<T_input> inputs;
     inputs.fill(cameras, frame, frames_for(first, hard_seam));
@@ -1063,7 +1064,9 @@ void expect_compact_storage(Pano& gathered, Pano& fallback, const Rig& rig, Run 
   EXPECT_EQ(count(gathered), 1);
   EXPECT_EQ(count(fallback), 1);
   fallback.blend_taps().reset();
-  expect_the_same_bytes<Rgb10A2>(gathered, fallback, rig.cameras, run);
+  // Restoration must order device pointer updates before a caller stream that
+  // has no implicit dependency on the default stream.
+  expect_the_same_bytes<Rgb10A2>(gathered, fallback, rig.cameras, run, false, cudaStreamNonBlocking);
   EXPECT_EQ(count(gathered), 1);
   EXPECT_EQ(count(fallback), rig.cameras.size());
 }

@@ -947,11 +947,12 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPanoN<T_pipeline, T
   if (restored) {
     stitch_context_->scratch_needs_clear = true;
     if (stitch_context_->d_blend_inputs) {
-      CUDA_RETURN_IF_ERROR(cudaMemcpy(
+      CUDA_RETURN_IF_ERROR(cudaMemcpyAsync(
           stitch_context_->d_blend_inputs.get(),
           stitch_context_->cudaFull_raw.data(),
           stitch_context_->cudaFull_raw.size() * sizeof(const BaseScalar_t<T_compute>*),
-          cudaMemcpyHostToDevice));
+          cudaMemcpyHostToDevice,
+          stream));
     }
   }
 
