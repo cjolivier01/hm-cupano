@@ -35,8 +35,8 @@ using hm::pano::SpatialTiff;
 
 namespace {
 
-// Whether a stitcher built a lone-tap table. A single-pass blend that has one reads the cameras
-// through their remap maps, and one that has none remaps them first.
+// Whether a stitcher built a lone-tap table. A soft blend that has one reads the cameras through
+// their remap maps, and one that has none remaps them first.
 template <class Stitcher>
 bool has_lone_taps(const Stitcher& stitcher) {
   struct Probe : Stitcher {
@@ -716,9 +716,10 @@ TEST(CudaPanoAlphaTest, MinimizeBlendBailsWhenTheHardBaselineHasNoDataOutsideThe
 
   const BlendSettings blend = BlendSettings::Alpha(0.05f);
   // The blend it falls back on covers the whole canvas, and reads the cameras the way a blend
-  // that was never asked to minimize does.
-  {
-    hm::pano::cuda::CudaStitchPano<float4, float4> probe(1, blend, masks, true, /*minimize_blend=*/true);
+  // that was never asked to minimize does. So does a pyramid in its place, whose first level
+  // then comes from the frames as well.
+  for (const BlendSettings& probed : {blend, BlendSettings(3)}) {
+    hm::pano::cuda::CudaStitchPano<float4, float4> probe(1, probed, masks, true, /*minimize_blend=*/true);
     ASSERT_TRUE(probe.status().ok()) << probe.status().message();
     ASSERT_FALSE(probe.minimizes_blend()) << "the hole was meant to trip the guard";
     EXPECT_EQ(has_lone_taps(probe), (hm::kStitcherAlphaBlendRemaps<float4, float4>));
@@ -778,9 +779,10 @@ TEST(CudaPanoAlphaTest, MinimizeBlendGuardReadsTheLabelsTheHardBaselineWasBuiltF
 
   const BlendSettings blend = BlendSettings::Alpha(0.05f);
   // The blend it falls back on covers the whole canvas, and reads the cameras the way a blend
-  // that was never asked to minimize does.
-  {
-    hm::pano::cuda::CudaStitchPano<float4, float4> probe(1, blend, masks, true, /*minimize_blend=*/true);
+  // that was never asked to minimize does. So does a pyramid in its place, whose first level
+  // then comes from the frames as well.
+  for (const BlendSettings& probed : {blend, BlendSettings(3)}) {
+    hm::pano::cuda::CudaStitchPano<float4, float4> probe(1, probed, masks, true, /*minimize_blend=*/true);
     ASSERT_TRUE(probe.status().ok()) << probe.status().message();
     ASSERT_FALSE(probe.minimizes_blend()) << "the hole was meant to trip the guard";
     EXPECT_EQ(has_lone_taps(probe), (hm::kStitcherAlphaBlendRemaps<float4, float4>));
@@ -1169,7 +1171,17 @@ void check_frames_dump_is_the_remap_first_dump(int levels, int batch = 1) {
   ASSERT_TRUE(reference_status.ok()) << reference_status.message();
 
   // Another frame first: the dump is of the frames it is given, not of the last one processed.
-  ASSERT_FALSE(process_for_dump_test(*dumped, *other_left, *other_right).empty());
+  // That frame goes into a canvas larger than the panorama, which gets a copy of a blend staged
+  // in the remap scratch, so the dump finds a panorama where it is about to remap image 1.
+  {
+    auto earlier = dumped->process(
+        *other_left,
+        *other_right,
+        0,
+        make_stale_canvas<T_pipeline>(dumped->canvas_width() + 3, dumped->canvas_height() + 2, batch));
+    ASSERT_TRUE(earlier.ok()) << earlier.status().message();
+    CUDA_CHECK(cudaDeviceSynchronize());
+  }
   const int* const taps_before = dumped->blend_taps() ? dumped->blend_taps()->data() : nullptr;
   const auto* const context_before = dumped->blend_context();
   const bool initialized_before = context_before->initialized;
@@ -1267,8 +1279,8 @@ TEST(CudaPanoDumpTest, FramesDumpIsTheRemapFirstDumpBatchOfTwo) {
   check_frames_dump_is_the_remap_first_dump<float4>(3, /*batch=*/2);
 }
 
-// A one-level blend reads the cameras through their remap maps and remaps nothing, so there is
-// no level 0 for the dump that takes no frames, and it has to say what to call instead.
+// A blend that reads the cameras through their remap maps remaps nothing, so there is no level 0
+// for the dump that takes no frames, and it has to say what to call instead.
 TEST(CudaPanoDumpTest, DumpWithoutFramesAsksForThemWhenTheBlendKeptNone) {
   constexpr int kWidth = 128;
   constexpr int kHeight = 64;
@@ -1277,43 +1289,55 @@ TEST(CudaPanoDumpTest, DumpWithoutFramesAsksForThemWhenTheBlendKeptNone) {
   seam.colRange(0, (kWidth + kX2) / 2).setTo(1);
   const ControlMasks masks = make_masks(kWidth, kHeight, kX2, seam);
 
-  DumpProbe<float4> pano(/*batch_size=*/1, /*num_levels=*/1, masks, /*quiet=*/true, /*minimize_blend=*/false);
-  ASSERT_TRUE(pano.status().ok()) << pano.status().message();
-  ASSERT_TRUE(pano.blend_taps()) << "this blend was expected to read the cameras through their maps";
+  for (const int levels : {1, 3}) {
+    SCOPED_TRACE(levels);
+    DumpProbe<float4> pano(/*batch_size=*/1, levels, masks, /*quiet=*/true, /*minimize_blend=*/false);
+    ASSERT_TRUE(pano.status().ok()) << pano.status().message();
+    ASSERT_TRUE(pano.blend_taps()) << "this blend was expected to read the cameras through their maps";
 
-  const auto left = upload_dump_frame<float4>(kWidth, kHeight, 0);
-  const auto right = upload_dump_frame<float4>(kWidth, kHeight, 1);
-  const cv::Mat panorama = process_for_dump_test(pano, *left, *right);
-  ASSERT_FALSE(panorama.empty());
+    const auto left = upload_dump_frame<float4>(kWidth, kHeight, 0);
+    const auto right = upload_dump_frame<float4>(kWidth, kHeight, 1);
+    const cv::Mat panorama = process_for_dump_test(pano, *left, *right);
+    ASSERT_FALSE(panorama.empty());
 
-  const CudaStatus refused = pano.dump_soft_blend_pyramid("/unused-no-frames", /*stream=*/0);
-  EXPECT_FALSE(refused.ok());
-  EXPECT_NE(refused.message().find("dump_soft_blend_pyramid(image1, image2"), std::string::npos) << refused.message();
-  EXPECT_TRUE(pano.status().ok());
+    const CudaStatus refused = pano.dump_soft_blend_pyramid("/unused-no-frames", /*stream=*/0);
+    EXPECT_FALSE(refused.ok());
+    EXPECT_NE(refused.message().find("dump_soft_blend_pyramid(image1, image2"), std::string::npos) << refused.message();
+    EXPECT_TRUE(pano.status().ok());
 
-  // With the frames it writes the one level there is, and that level's blend is the panorama.
-  const auto dir = make_temp_dir("cuda_pano_dump_one_level");
-  const CudaStatus status = pano.dump_soft_blend_pyramid(*left, *right, dir.string(), /*stream=*/0);
-  ASSERT_TRUE(status.ok()) << status.message();
-  const cv::Mat gauss1 = read_dumped_level(dir, "gauss1", 0, CV_32FC4);
-  const cv::Mat gauss2 = read_dumped_level(dir, "gauss2", 0, CV_32FC4);
-  ASSERT_FALSE(gauss1.empty());
-  ASSERT_FALSE(gauss2.empty());
-  expect_the_same_bytes(read_dumped_level(dir, "lap1", 0, CV_32FC4), gauss1);
-  expect_the_same_bytes(read_dumped_level(dir, "lap2", 0, CV_32FC4), gauss2);
-  expect_the_same_bytes(read_dumped_level(dir, "blend", 0, CV_32FC4), panorama);
-  EXPECT_FALSE(std::filesystem::exists(dir / "reconstruct"));
-  EXPECT_GT(max_abs_diff(gauss1, gauss2), 0.0f);
+    // With the frames it writes the pyramid, the two remapped frames at the bottom of it.
+    const auto dir = make_temp_dir("cuda_pano_dump_kept_none");
+    const CudaStatus status = pano.dump_soft_blend_pyramid(*left, *right, dir.string(), /*stream=*/0);
+    ASSERT_TRUE(status.ok()) << status.message();
+    const cv::Mat gauss1 = read_dumped_level(dir, "gauss1", 0, CV_32FC4);
+    const cv::Mat gauss2 = read_dumped_level(dir, "gauss2", 0, CV_32FC4);
+    ASSERT_FALSE(gauss1.empty());
+    ASSERT_FALSE(gauss2.empty());
+    EXPECT_GT(max_abs_diff(gauss1, gauss2), 0.0f);
+    if (levels == 1) {
+      // The one level there is: its Laplacian is its Gaussian, and its blend is the panorama.
+      expect_the_same_bytes(read_dumped_level(dir, "lap1", 0, CV_32FC4), gauss1);
+      expect_the_same_bytes(read_dumped_level(dir, "lap2", 0, CV_32FC4), gauss2);
+      expect_the_same_bytes(read_dumped_level(dir, "blend", 0, CV_32FC4), panorama);
+      EXPECT_FALSE(std::filesystem::exists(dir / "reconstruct"));
+    } else {
+      // The dump keeps no reconstruction of level 0, which is the canvas. The level above it,
+      // upsampled, is what that Laplacian is added to.
+      EXPECT_FALSE(read_dumped_level(dir, "lap1", 0, CV_32FC4).empty());
+      EXPECT_FALSE(read_dumped_level(dir, "reconstruct", 1, CV_32FC4).empty());
+      EXPECT_FALSE(std::filesystem::exists(dir / "reconstruct" / "level_0_batch_0.tiff"));
+    }
 
-  // Its frames are in the remap buffers now, and the answer is still to pass the frames: no
-  // frame this stitcher processes will remap any.
-  const CudaStatus still_refused = pano.dump_soft_blend_pyramid("/unused-no-frames", /*stream=*/0);
-  EXPECT_FALSE(still_refused.ok());
-  EXPECT_NE(still_refused.message().find("dump_soft_blend_pyramid(image1, image2"), std::string::npos)
-      << still_refused.message();
+    // Its frames are in the remap buffers now, and the answer is still to pass the frames: no
+    // frame this stitcher processes will remap any.
+    const CudaStatus still_refused = pano.dump_soft_blend_pyramid("/unused-no-frames", /*stream=*/0);
+    EXPECT_FALSE(still_refused.ok());
+    EXPECT_NE(still_refused.message().find("dump_soft_blend_pyramid(image1, image2"), std::string::npos)
+        << still_refused.message();
 
-  std::error_code ec;
-  std::filesystem::remove_all(dir, ec);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+  }
 }
 
 // A compact workspace has nowhere to keep a pyramid, with or without the frames.
@@ -1355,14 +1379,15 @@ namespace {
 // clear the rest, as a frame that remaps first does after such a frame: the pyramid of the same
 // two frames is the same before that frame and after it.
 template <typename T_pipeline>
-void check_frames_dump_after_a_frame_that_wrote_the_workspace() {
+void check_frames_dump_after_a_frame_that_wrote_the_workspace(int levels) {
   constexpr int kWidth = 128;
   constexpr int kHeight = 64;
   constexpr int kX2 = 64;
   cv::Mat seam(kHeight, kWidth + kX2, CV_8U, cv::Scalar(0));
   seam.colRange(0, (kWidth + kX2) / 2).setTo(1);
   const ControlMasks masks = make_masks(kWidth, kHeight, kX2, seam);
-  DumpProbe<T_pipeline> pano(/*batch_size=*/1, /*num_levels=*/1, masks, /*quiet=*/true, /*minimize_blend=*/false);
+  SCOPED_TRACE(::testing::Message() << levels << " levels");
+  DumpProbe<T_pipeline> pano(/*batch_size=*/1, levels, masks, /*quiet=*/true, /*minimize_blend=*/false);
   ASSERT_TRUE(pano.status().ok()) << pano.status().message();
   ASSERT_TRUE(pano.blend_taps()) << "this blend was expected to read the cameras through their maps";
 
@@ -1403,9 +1428,12 @@ void check_frames_dump_after_a_frame_that_wrote_the_workspace() {
 
 } // namespace
 
+// One level, and a pyramid, whose frames go the same way.
 TEST(CudaPanoDumpTest, FramesDumpClearsAwayABlendTheWorkspaceWasLeftWith) {
-  check_frames_dump_after_a_frame_that_wrote_the_workspace<float4>();
-  check_frames_dump_after_a_frame_that_wrote_the_workspace<uchar4>();
+  for (int levels : {1, 3}) {
+    check_frames_dump_after_a_frame_that_wrote_the_workspace<float4>(levels);
+    check_frames_dump_after_a_frame_that_wrote_the_workspace<uchar4>(levels);
+  }
 }
 
 // The dump that takes frames leaves them in the remap buffers, while the stitcher's blend
@@ -1422,6 +1450,10 @@ TEST(CudaPanoDumpTest, DumpWithoutFramesRefusesAfterADumpWithFrames) {
   DumpProbe<float4> untouched(/*batch_size=*/1, /*num_levels=*/3, masks, /*quiet=*/true, /*minimize_blend=*/false);
   ASSERT_TRUE(pano.status().ok()) << pano.status().message();
   ASSERT_TRUE(untouched.status().ok()) << untouched.status().message();
+  // Only a stitcher that remaps its frames leaves a pyramid for the dump that takes none, and
+  // one with a lone-tap table does not remap.
+  pano.blend_taps().reset();
+  untouched.blend_taps().reset();
 
   const auto left = upload_dump_frame<float4>(kWidth, kHeight, 0);
   const auto right = upload_dump_frame<float4>(kWidth, kHeight, 1);
@@ -1658,6 +1690,23 @@ const char* route_name(OutputRoute route) {
   return names[static_cast<int>(route)];
 }
 
+// A stitcher whose lone-tap table can be taken away. With the table a soft blend reads the
+// cameras through their remap maps; without it the stitcher remaps them into buffers and blends
+// the buffers.
+template <typename T_pipeline, typename T_compute>
+class TapProbe : public hm::pano::cuda::CudaStitchPano<T_pipeline, T_compute> {
+ public:
+  using hm::pano::cuda::CudaStitchPano<T_pipeline, T_compute>::CudaStitchPano;
+  std::unique_ptr<hm::CudaMat<int>>& blend_taps() {
+    return this->stitch_context_->cudaBlendLoneTaps;
+  }
+  // Whether a frame has gone through the remaps. The first that does finds their buffers never
+  // cleared and clears them; one that reads the cameras through their maps leaves that undone.
+  bool remapped_a_frame() const {
+    return !this->stitch_context_->scratch_needs_clear;
+  }
+};
+
 // Whichever route a frame takes, and whichever the frame before it took, the pixels are the same.
 // A frame that blends in the scratch leaves its panorama there, where the next frame's remap
 // expects nothing outside its footprint; the earlier frame differs between two stitchers so that
@@ -1665,10 +1714,14 @@ const char* route_name(OutputRoute route) {
 // buffer past its footprint: the seam sits a pixel inside the first camera's edge, which sends a
 // pyramid there, and the frame under test has a block of transparent pixels in image 2 beyond
 // that edge, which sends the one-level and alpha blends there for want of the pixel's owner.
+//
+// Each stitcher has a twin with no lone-tap table, which remaps the cameras before it blends
+// them. A blend that reads the cameras through their maps remaps nothing, and has to write that
+// twin's bytes on every route.
 template <typename Pixel>
 void check_output_routes_agree_2(bool compact_workspace, int batch = 1) {
   using hm::pano::BlendSettings;
-  using Stitcher = hm::pano::cuda::CudaStitchPano<Pixel, Pixel>;
+  using Stitcher = TapProbe<Pixel, Pixel>;
   constexpr int n = 2;
   const int w = 97, h = 35, stride = 24, canvas_width = w + stride;
   // Label 1 is image 1, whose footprint is [0, w).
@@ -1760,18 +1813,34 @@ void check_output_routes_agree_2(bool compact_workspace, int batch = 1) {
     for (const OutputRoute earlier : routes) {
       for (const OutputRoute later : routes) {
         for (const int earlier_frame : {1, 2}) {
-          stitchers.push_back(
-              std::make_unique<Stitcher>(batch, blend, masks, true, /*minimize_blend=*/false, 0, compact_workspace));
-          Stitcher& stitcher = *stitchers.back();
-          ASSERT_TRUE(stitcher.status().ok()) << stitcher.status().message();
-          cv::Mat ignored, result;
-          run(stitcher, earlier, earlier_frame, &ignored);
-          run(stitcher, later, 0, &result);
-          ASSERT_FALSE(::testing::Test::HasFatalFailure());
-          results.push_back(result);
-          labels.push_back(
-              std::string(route_name(later)) + " after frame " + std::to_string(earlier_frame) + " " +
-              route_name(earlier));
+          // With the lone-tap table and without it.
+          for (const bool tapped : {true, false}) {
+            stitchers.push_back(
+                std::make_unique<Stitcher>(batch, blend, masks, true, /*minimize_blend=*/false, 0, compact_workspace));
+            Stitcher& stitcher = *stitchers.back();
+            ASSERT_TRUE(stitcher.status().ok()) << stitcher.status().message();
+            // Only a backend with entry points that read the cameras through their maps builds a
+            // table. Without one both stitchers of a pair remap first, and one of them is enough.
+            const bool has_table = stitcher.blend_taps() != nullptr;
+            ASSERT_EQ(has_table, (hm::kStitcherAlphaBlendRemaps<Pixel, Pixel>));
+            if (!tapped && !has_table) {
+              stitchers.pop_back();
+              continue;
+            }
+            if (!tapped)
+              stitcher.blend_taps().reset();
+            cv::Mat ignored, result;
+            run(stitcher, earlier, earlier_frame, &ignored);
+            run(stitcher, later, 0, &result);
+            ASSERT_FALSE(::testing::Test::HasFatalFailure());
+            // The bytes do not say which way a stitcher went: one with a table that remaps first
+            // all the same writes its twin's.
+            EXPECT_EQ(stitcher.remapped_a_frame(), !(tapped && has_table));
+            results.push_back(result);
+            labels.push_back(
+                std::string(route_name(later)) + " after frame " + std::to_string(earlier_frame) + " " +
+                route_name(earlier) + (tapped ? "" : ", remapped first"));
+          }
         }
       }
     }
@@ -1968,13 +2037,13 @@ cv::Mat make_pattern_image_u8(int w, int h, int idx) {
 // The stitcher, with a look at what it notes for the next frame's clear; see
 // StitchingContext::blend_wrote_scratch.
 template <typename Compute>
-struct ScratchWitness : hm::pano::cuda::CudaStitchPano<uchar4, Compute> {
-  using hm::pano::cuda::CudaStitchPano<uchar4, Compute>::CudaStitchPano;
+struct ScratchWitness : TapProbe<uchar4, Compute> {
+  using TapProbe<uchar4, Compute>::TapProbe;
   bool blend_wrote_scratch() const {
     return this->stitch_context_->blend_wrote_scratch;
   }
-  // A single-pass blend with a lone-tap table reads the cameras through their remap maps. It
-  // remaps nothing, so it clears nothing either.
+  // A blend with a lone-tap table reads the cameras through their remap maps. It remaps nothing,
+  // so it clears nothing either.
   bool reads_through_maps() const {
     return this->stitch_context_->cudaBlendLoneTaps != nullptr;
   }
@@ -2091,27 +2160,44 @@ void check_converted_routes_agree_2(bool compact_workspace, int batch = 1) {
       const auto note_route = [&](const Stitcher& stitcher, ConvertedRoute route, bool wrote_before) {
         const bool wrote = route == ConvertedRoute::kLarger || (wrote_before && stitcher.reads_through_maps());
         if (stitcher.blend_wrote_scratch() != (wrote || in_place))
-          off_route.insert(route_name(route));
+          off_route.insert(std::string(route_name(route)) + (stitcher.reads_through_maps() ? "" : ", remapped first"));
       };
       // Every stitcher stays alive until the comparison, so none inherits another's scratch.
       std::vector<std::unique_ptr<Stitcher>> stitchers;
       for (const ConvertedRoute earlier : routes) {
         for (const ConvertedRoute later : routes) {
           for (const int earlier_frame : {1, 2}) {
-            stitchers.push_back(
-                std::make_unique<Stitcher>(batch, blend, masks, true, /*minimize_blend=*/false, 0, compact_workspace));
-            Stitcher& stitcher = *stitchers.back();
-            ASSERT_TRUE(stitcher.status().ok()) << stitcher.status().message();
-            cv::Mat ignored, result;
-            run(stitcher, earlier, earlier_frame, &ignored);
-            note_route(stitcher, earlier, false);
-            run(stitcher, later, 0, &result);
-            note_route(stitcher, later, earlier == ConvertedRoute::kLarger);
-            ASSERT_FALSE(::testing::Test::HasFatalFailure());
-            results.push_back(result);
-            labels.push_back(
-                std::string(route_name(later)) + " after frame " + std::to_string(earlier_frame) + " " +
-                route_name(earlier));
+            // With the lone-tap table and without it.
+            for (const bool tapped : {true, false}) {
+              stitchers.push_back(
+                  std::make_unique<Stitcher>(
+                      batch, blend, masks, true, /*minimize_blend=*/false, 0, compact_workspace));
+              Stitcher& stitcher = *stitchers.back();
+              ASSERT_TRUE(stitcher.status().ok()) << stitcher.status().message();
+              // Only a backend with entry points that read the cameras through their maps builds a
+              // table. Without one both stitchers of a pair remap first, and one of them is enough.
+              const bool has_table = stitcher.blend_taps() != nullptr;
+              ASSERT_EQ(has_table, (hm::kStitcherAlphaBlendRemaps<uchar4, Compute>));
+              if (!tapped && !has_table) {
+                stitchers.pop_back();
+                continue;
+              }
+              if (!tapped)
+                stitcher.blend_taps().reset();
+              cv::Mat ignored, result;
+              run(stitcher, earlier, earlier_frame, &ignored);
+              note_route(stitcher, earlier, false);
+              run(stitcher, later, 0, &result);
+              note_route(stitcher, later, earlier == ConvertedRoute::kLarger);
+              ASSERT_FALSE(::testing::Test::HasFatalFailure());
+              // The bytes do not say which way a stitcher went: one with a table that remaps first
+              // all the same writes its twin's.
+              EXPECT_EQ(stitcher.remapped_a_frame(), !(tapped && has_table));
+              results.push_back(result);
+              labels.push_back(
+                  std::string(route_name(later)) + " after frame " + std::to_string(earlier_frame) + " " +
+                  route_name(earlier) + (tapped ? "" : ", remapped first"));
+            }
           }
         }
       }

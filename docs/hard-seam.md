@@ -78,26 +78,26 @@ hard-seam kernels have. On the Vulkan backend that is no pair, and a stitcher wh
 frames can take the route into builds no table (`kHardSeamTapsInto`).
 
 Each constructor asks the device for the table last, after the seam map, the scratch buffers and
-mask of a blend that minimizes and the remap maps. No constructor checks the allocations of its
-`CudaMat`s, which is all of those in the two- and three-camera stitchers; the N-camera one's mask
-and device arrays are plain allocations, which it does check, failing with a status. A device
-with room for everything the constructor asks for but the table then refuses the table, which a
-stitcher can go without, and not a buffer it cannot. That is as far as the order reaches. On the
-frame route three requests come after the constructor: the canvas `process()` allocates, on
-every call, for a caller that hands it none (a hard seam and a minimized blend never borrow one
-from the workspace), the pyramid levels a minimized Laplacian blend of more than one level
-allocates at its first blend, and, in the N-camera stitcher, the blend context's table of level
-pointers, eight bytes a level and camera, at the first Laplacian blend of any number of levels
-(`d_levelPtrs`, `cudaBlendN.h`). The two-camera stitcher's `dump_soft_blend_pyramid()`, a
-diagnostic and not a frame, allocates after the constructor as well. A device that has room for
-the table and then not for one of those has given the table its four bytes a pixel and fails the
-frame with an error, where the same stitcher without a table would have stitched. Measured with
-the device capped at everything a stitcher asks for through its first frame less half a table,
-for a hard seam and a minimized three-level blend. Handed a canvas, a hard seam loses its table
-and nothing else, and so does the blend of two cameras; the blend of three cameras, on either
-route, and of four keeps its table and fails its first frame with out of memory, a pyramid level
-refused. Handed none, every one of them keeps its table and fails its first frame: the canvas is
-refused, or a pyramid level.
+mask of a blend that minimizes and the remap maps, and after the pyramid levels of a minimized
+Laplacian blend of more than one level. The first blend used to allocate those; the constructor
+now asks for them ahead of the table (`allocate_levels_ahead()`, see
+[building the pyramid from the camera frames](laplacian-throughput.md#building-the-pyramid-from-the-camera-frames)).
+No constructor checks the allocations of its `CudaMat`s, which is all of the buffers and maps in
+the two- and three-camera stitchers; the N-camera one's mask and device arrays are plain
+allocations, which it does check, failing with a status; and a pyramid level the device refuses
+is left to the first frame, which asks again and returns the error. A device with room for
+everything the constructor asks for but the table then refuses the table, which a stitcher can
+go without, and not a buffer it cannot. That is as far as the order reaches. On the frame route one
+request comes after the constructor: the canvas `process()` allocates, on every call, for a caller
+that hands it none (a hard seam and a minimized blend never borrow one from the workspace). The
+two-camera stitcher's `dump_soft_blend_pyramid()`, a diagnostic and not a frame, allocates after the
+constructor as well. A device that has room for the table and then not for that canvas has given the
+table its four bytes a pixel and fails the frame with an error, where the same stitcher without a
+table would have stitched. Measured on the 4090, a discrete GPU, capped at everything a stitcher
+asks for through its first frame less half a table, for a hard seam and a minimized three-level
+blend, with two cameras, three on either route, and N of two and four. Handed a canvas, every one of
+them loses its table and nothing else. Handed none, every one of them keeps its table and fails its
+first frame, the canvas refused.
 
 The table costs four bytes a canvas pixel on the device, in a stitcher built with a hard seam or
 with a minimized blend that engages, in a compact workspace as in a standard one. A blend asked to

@@ -8,14 +8,15 @@
 #include <cupano/gpu/gpu_runtime.h>
 #include <array>
 #include <cassert>
+#include <cstdio>
 #include <vector>
 
 /**
  * @brief Context for batched Laplacian blending of N_IMAGES inputs.
  *
- * Retains one table of device pointers, allocated and filled on the first processing
- * stream. Later calls allocate nothing, and upload only the table's level-0 row, and that only
- * when the caller passes different images; see d_levelPtrs.
+ * Retains one table of device pointers, allocated with the levels (allocateLevels()) and filled
+ * on the first processing stream. Later calls allocate nothing, and upload only the table's
+ * level-0 row, and that only when the caller passes different images; see d_levelPtrs.
  */
 template <typename T, int N_IMAGES>
 struct CudaBatchLaplacianBlendContextN {
@@ -40,8 +41,9 @@ struct CudaBatchLaplacianBlendContextN {
   //
   // A caller that knows an image is zero outside a rectangle - every channel, alpha included, on
   // every call - can say so here before the first blend, and the Gaussian pyramid is then built
-  // only inside it. Past the rectangle a level would average zeros to zero; the level buffers
-  // start out zeroed and nothing else writes them, so the result is the same without the work.
+  // only inside it. Past the rectangle a level would average zeros to zero; the first blend
+  // clears the level buffers once and nothing else writes them, so the result is the same
+  // without the work.
   // Defaults to the whole image. Latched by the first blend; an entry made larger after that
   // fails the blend with cudaErrorInvalidValue, and one made smaller changes nothing. With
   // reuseInputs set, the first image is built whole all the same: the blend runs in place over
@@ -51,6 +53,8 @@ struct CudaBatchLaplacianBlendContextN {
   std::array<std::vector<ImageExtent>, N_IMAGES> levelExtents;
   hm::gpu::CudaStreamFence completion;
   size_t allocation_size{0};
+  // Channels the level buffers are sized for; 0 before allocateLevels().
+  int allocatedChannels{0};
 
   // Pyramid dimensions per level
   std::vector<int> widths;
@@ -132,6 +136,86 @@ struct CudaBatchLaplacianBlendContextN {
     }
     // free our pointer table
     maybeCudaFree(d_levelPtrs);
+  }
+
+  /**
+   * @brief numLevels as allocateLevels() leaves it: lowered to what the image has room for. A
+   *        level is halved only while both its sides are at least two pixels.
+   *
+   * A first blend that was not asked for its levels ahead reads this before it allocates them. A
+   * count the image lowers to one is a single pass, which reads no scratch buffer.
+   */
+  int levelsThatFit() const {
+    constexpr int kSmallestAllowableSide = 2;
+    int width = imageWidth, height = imageHeight;
+    for (int lvl = 1; lvl < numLevels; ++lvl) {
+      if (width < kSmallestAllowableSide || height < kSmallestAllowableSide)
+        return lvl;
+      width = (width + 1) / 2;
+      height = (height + 1) / 2;
+    }
+    return numLevels;
+  }
+
+  /**
+   * @brief Sets the level sizes and asks the device for every buffer the blends keep that is not
+   *        there yet, the table of level pointers included, for images of `channels` channels.
+   *        Everything said of CudaBatchLaplacianBlendContext::allocateLevels() holds here.
+   *
+   * As the first blend does, this lowers numLevels to what the image has room for.
+   */
+  cudaError_t allocateLevels(int channels, cudaStream_t stream = nullptr) {
+    if (channels < 1 || channels > 4 || numLevels < 1 || (allocatedChannels && allocatedChannels != channels))
+      return cudaErrorInvalidValue;
+    cudaError_t status = completion.initialize();
+    if (status != cudaSuccess)
+      return status;
+    hm::gpu::CudaStreamFence::RecordOnExit record_completion(completion, stream);
+    allocatedChannels = channels;
+    const int fit = levelsThatFit();
+    if (fit < numLevels) {
+      std::fprintf(stderr, "Adjusting max levels from %d to %d\n", numLevels, fit);
+      numLevels = fit;
+    }
+    widths[0] = imageWidth;
+    heights[0] = imageHeight;
+    for (int lvl = 1; lvl < numLevels; ++lvl) {
+      widths[lvl] = (widths[lvl - 1] + 1) / 2;
+      heights[lvl] = (heights[lvl - 1] + 1) / 2;
+    }
+    widths.resize(numLevels);
+    heights.resize(numLevels);
+    // allocation_size is the levels'; the pointer table has never been counted in it.
+    const auto allocate = [&](auto*& buffer, size_t bytes, bool counted = true) {
+      if (buffer || status != cudaSuccess)
+        return;
+      status = cudaMallocAsync(reinterpret_cast<void**>(&buffer), bytes, stream);
+      if (status != cudaSuccess)
+        buffer = nullptr;
+      else if (counted)
+        allocation_size += bytes;
+    };
+    const int last = numLevels - 1;
+    for (int lvl = 1; lvl <= last; ++lvl) {
+      const size_t pixels = static_cast<size_t>(widths[lvl]) * heights[lvl];
+      const size_t sizeImg = pixels * channels * batchSize * sizeof(T);
+      // Only the deepest blended level. A standard workspace builds each image's Laplacian in
+      // registers and folds every finer blended level into the reconstruction, so d_lap and the
+      // finer d_blend levels are written by nothing: N + 1 pyramids that used to be allocated
+      // and left untouched, which at N == 6 is better than nine full-resolution frames. With a
+      // single level even the deepest one is the output.
+      if (!reuseInputs && lvl == last)
+        allocate(d_blend[lvl], sizeImg);
+      allocate(d_maskPyr[lvl], pixels * N_IMAGES * sizeof(T));
+      for (int i = 0; i < N_IMAGES; ++i)
+        allocate(d_gauss[i][lvl], sizeImg);
+      // A standard workspace reconstructs every level but the coarsest, which stays where it was
+      // blended, into a buffer of its own. A compact one reconstructs over the first image's.
+      if (!reuseInputs && lvl < last)
+        allocate(d_reconstruct[lvl], sizeImg);
+    }
+    allocate(d_levelPtrs, static_cast<size_t>(numLevels) * N_IMAGES * sizeof(T*), /*counted=*/false);
+    return status;
   }
 };
 // -----------------------------------------------------------------------------
@@ -370,3 +454,55 @@ cudaError_t cudaBatchedAlphaBlendRemappedToCanvasN(
     int imageHeight,
     int batchSize,
     cudaStream_t stream = 0);
+
+/**
+ * @brief cudaBatchedLaplacianBlendWithContextN() over N cameras that are remapped as they are
+ *        read; the N-image cudaBatchedLaplacianBlendRemapped(). N_IMAGES in [2..8].
+ *
+ * The result is the one a remap of each camera into a buffer of its own, clear outside the
+ * camera's remap grid, followed by cudaBatchedLaplacianBlendWithContextN() would give - the same
+ * bits - without the remap passes. Level 1 of each Gaussian pyramid is averaged straight from the
+ * camera's frames, through its maps, and the kernel that produces level 0 takes its
+ * full-resolution pixel from the frame the lone-tap table names.
+ *
+ * An N-image context binds level 0 on every call, so one context can serve this and the flat
+ * entry points in any order.
+ *
+ * Compiled for the pixel types in CUPANO_REMAPPED_ALPHA_PAIRS (cudaUtils.cuh).
+ *
+ * @param images    The cameras, by value: nothing has to outlive the call but what they point to.
+ * @param d_mask    N_IMAGES weights per canvas pixel, [H x W x N_IMAGES], not batched.
+ * @param d_loneTaps cudaLoneTaps() of cudaLoneCameraMapN() of that mask and of these cameras'
+ *                  maps, [H x W], on the device.
+ * @param d_scratch batch*H*W*channels scalars a compact context (reuseInputs) of more than one
+ *                  level blends level 0 into before it reconstructs. It may be @p d_output and is
+ *                  none of the cameras' frames. No other context reads it, and it may be null
+ *                  there.
+ * @param d_output  batch*H*W*channels scalars of @p T_compute.
+ */
+template <typename T_in, typename T_compute, int N_IMAGES, typename F_T = float>
+cudaError_t cudaBatchedLaplacianBlendRemappedN(
+    const RemapSources<T_in, N_IMAGES>& images,
+    const BaseScalar_t<T_compute>* d_mask,
+    const int* d_loneTaps,
+    BaseScalar_t<T_compute>* d_scratch,
+    BaseScalar_t<T_compute>* d_output,
+    CudaBatchLaplacianBlendContextN<BaseScalar_t<T_compute>, N_IMAGES>& context,
+    cudaStream_t stream = 0,
+    bool cacheMaskPyramid = false);
+
+/**
+ * @brief cudaBatchedLaplacianBlendRemappedN() with the result written to a canvas of another
+ *        pixel type; see cudaBatchedLaplacianBlendToCanvasN(). Compiled for the pixel types in
+ *        CUPANO_REMAPPED_ALPHA_CANVAS_PAIRS.
+ */
+template <typename T_in, typename T_compute, typename T_out, int N_IMAGES, typename F_T = float>
+cudaError_t cudaBatchedLaplacianBlendRemappedToCanvasN(
+    const RemapSources<T_in, N_IMAGES>& images,
+    const BaseScalar_t<T_compute>* d_mask,
+    const int* d_loneTaps,
+    BaseScalar_t<T_compute>* d_scratch,
+    const CudaSurface<T_out>& canvas,
+    CudaBatchLaplacianBlendContextN<BaseScalar_t<T_compute>, N_IMAGES>& context,
+    cudaStream_t stream = 0,
+    bool cacheMaskPyramid = false);

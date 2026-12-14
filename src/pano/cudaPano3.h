@@ -80,10 +80,9 @@ struct StitchingContext3 {
   // hard seam then goes by the map and the maps, as it does into a canvas that is not the table's
   // size (hard_seam_taps_fit()).
   std::unique_ptr<CudaMat<int>> cudaHardSeamTaps;
-  // The soft-seam mask's lone-tap table (kNoLoneTap, cudaTypes.h). Built when the blend is a
-  // single pass over the whole canvas, which is the blend that can read the cameras through
-  // their remap maps, for the pixel types it can read them in (kStitcherAlphaBlendRemaps), and
-  // null otherwise.
+  // The soft-seam mask's lone-tap table (kNoLoneTap, cudaTypes.h). Built when the blend runs over
+  // the whole canvas, which is the blend that can read the cameras through their remap maps, for
+  // the pixel types it can read them in (kStitcherAlphaBlendRemaps), and null otherwise.
   std::unique_ptr<CudaMat<int>> cudaBlendLoneTaps;
 
   // 3-image Laplacian-blend context (for soft-seam case):
@@ -169,11 +168,13 @@ class CudaStitchPano3 {
    * @param stream        CUDA stream (0 = default)
    * @param canvas        preallocated “CudaMat” for the full panorama canvas
    *
-   * First remaps each input into the canvas via their remappers, then copies
-   * any “overlapping” region(s) into cudaFull0, cudaFull1, cudaFull2.  If
-   * soft‐seam, calls `cudaBatchedLaplacianBlendWithContext3(...)` on those
-   * three “full” images + 3‐channel mask.  If hard‐seam, it instead calls
-   * a conditional “dest_map” remap.  Finally returns the updated canvas.
+   * A hard seam writes each canvas pixel from the camera that owns it. A soft
+   * blend of the whole canvas reads the cameras through their remap maps where
+   * the stitcher has its lone-tap table and the pixel types are ones that route
+   * is compiled for, and then remaps nothing: cudaFull0, cudaFull1 and cudaFull2
+   * hold no camera after such a frame. Otherwise, and under a minimized blend,
+   * each camera is remapped into those three buffers and the buffers are
+   * blended. `fused` picks the remap: process_optimized() when it is set.
    */
   // A null canvas requests managed output. With compact_workspace or borrow_workspace_output, equal pixel types,
   // and full-canvas soft blending, this is a non-owning view of internal scratch. It remains valid only
@@ -201,11 +202,9 @@ class CudaStitchPano3 {
    * @param stream        CUDA stream (0 = default)
    * @param canvas        preallocated “CudaMat” for the full panorama canvas
    *
-   * First remaps each input into the canvas via their remappers, then copies
-   * any “overlapping” region(s) into cudaFull0, cudaFull1, cudaFull2.  If
-   * soft‐seam, calls `cudaBatchedLaplacianBlendWithContext3(...)` on those
-   * three “full” images + 3‐channel mask.  If hard‐seam, it instead calls
-   * a conditional “dest_map” remap.  Finally returns the updated canvas.
+   * process() with the fused remaps, which leave a pixel transparent black
+   * wherever its map entry leaves the frame. The routes are the ones described
+   * there; only what such an entry becomes differs.
    */
   template <typename T_input>
   CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> process_optimized(

@@ -194,10 +194,23 @@ CudaStitchPano<T_pipeline, T_compute>::CudaStitchPano(
         std::make_unique<CudaMat<T_compute>>(stitch_context_->batch_size(), blend_seam.cols, blend_seam.rows);
 
     stitch_context_->cudaBlendSoftSeam = std::make_unique<CudaMat<T_compute>>(blend_seam);
-    // The lone-tap table is the last thing this constructor asks the device for (upload_lone_taps()). The
-    // context below allocates at its first blend, and nothing at the one level a table is built for.
-    if (kStitcherAlphaBlendRemaps<T_pipeline, T_compute> && blend.is_single_pass() &&
-        !stitch_context_->minimizes_blend) {
+    // Alpha mode is a single pass over level 0 and needs no pyramid context. A pyramid's levels
+    // are asked for here and not at the first frame, so that they come before the tap tables
+    // (allocate_levels_ahead()).
+    if (blend.mode == BlendMode::kLaplacian) {
+      stitch_context_->laplacian_blend_context =
+          std::make_unique<CudaBatchLaplacianBlendContext<BaseScalar_t<T_compute>>>(
+              stitch_context_->cudaBlendSoftSeam->width(),
+              stitch_context_->cudaBlendSoftSeam->height(),
+              blend.num_levels,
+              /*batch_size=*/stitch_context_->batch_size(),
+              /*reuse_inputs=*/compact_workspace);
+      allocate_levels_ahead(*stitch_context_->laplacian_blend_context, stitch_context_->cudaFull1->channels());
+    }
+    // Any blend over the whole canvas reads the cameras through their remap maps, and takes this
+    // table with it. A minimized one remaps first. The table is the last thing this constructor
+    // asks the device for (upload_lone_taps()), after the pyramid's levels above.
+    if (kStitcherAlphaBlendRemaps<T_pipeline, T_compute> && !stitch_context_->minimizes_blend) {
       stitch_context_->cudaBlendLoneTaps = upload_lone_taps(
           blend_seam,
           cudaLoneCameraMap,
@@ -207,16 +220,6 @@ CudaStitchPano<T_pipeline, T_compute>::CudaStitchPano(
       if (!stitch_context_->cudaBlendLoneTaps)
         note_missing_tap_table("CudaStitchPano", "lone-tap", blend_seam.size(), quiet);
     }
-    // Alpha mode is a single pass over level 0 and needs no pyramid context.
-    if (blend.mode == BlendMode::kLaplacian) {
-      stitch_context_->laplacian_blend_context =
-          std::make_unique<CudaBatchLaplacianBlendContext<BaseScalar_t<T_compute>>>(
-              stitch_context_->cudaBlendSoftSeam->width(),
-              stitch_context_->cudaBlendSoftSeam->height(),
-              blend.num_levels,
-              /*batch_size=*/stitch_context_->batch_size(),
-              /*reuse_inputs=*/compact_workspace);
-    }
   } else {
     assert(full_seam.type() == CV_8U);
     stitch_context_->cudaBlendHardSeam = std::make_unique<CudaMat<unsigned char>>(full_seam);
@@ -225,13 +228,14 @@ CudaStitchPano<T_pipeline, T_compute>::CudaStitchPano(
   // The hard-seam tap table, where this stitcher has a hard-seam map to render from and the map
   // is the canvas's size (hard_seam_taps_would_fit()). It is the last thing this constructor asks
   // the device for, after the seam map, the scratch buffers and mask of a blend that minimizes
-  // and the remap maps, none of whose allocations is checked (upload_hard_seam_taps()). That is
-  // the constructor's order: a canvas process() allocates for a caller that hands it none, and a
-  // Laplacian pyramid at its first blend, are still asked for after the table, and so is what
-  // dump_soft_blend_pyramid() allocates: the pyramids it rebuilds and, where it is handed frames,
-  // a canvas and a blend context of its own. No stitcher gets this table and the blend's: that
-  // one is for a blend of the whole canvas, this one for a hard seam or under a blend that
-  // minimizes. In each of the three stitchers the blend's is asked for first all the same.
+  // and the remap maps, none of whose allocations is checked (upload_hard_seam_taps()), and after
+  // the levels of that blend's pyramid (allocate_levels_ahead()). That is the constructor's
+  // order: a canvas process() allocates for a caller that hands it none is still asked for after
+  // the table, and so is what dump_soft_blend_pyramid() allocates: the pyramids it rebuilds and,
+  // where it is handed frames, a canvas and a blend context of its own. No stitcher gets this
+  // table and the blend's: that one is for a blend of the whole canvas, this one for a hard seam
+  // or under a blend that minimizes. In each of the three stitchers the blend's is asked for
+  // first all the same.
   if constexpr (kHardSeamTapsInto<T_pipeline>) {
     if (stitch_context_->cudaBlendHardSeam) {
       const bool fits = hard_seam_taps_would_fit(full_seam, canvas_width, canvas_height);
@@ -391,13 +395,23 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
     return std::move(canvas);
   }
 
-  // A blend that is one pass over the whole canvas - alpha, or a Laplacian of one level - reads
-  // each camera through its remap maps instead of remapping it first: one kernel, a single camera
-  // read at every pixel outside the seam band, and neither remap buffer written or read. The
-  // lone-tap table is built for exactly those blends. cudaFull1 serves only as the result's
-  // staging buffer when the canvas cannot take it directly, and is then a buffer the blend wrote.
+  // A blend over the whole canvas reads each camera through its remap maps instead of remapping
+  // it first, and neither remap buffer is written or read. Alpha, and a Laplacian of one level,
+  // are then one kernel that reads a single camera at every pixel outside the seam band. A
+  // Laplacian of more levels averages level 1 of its pyramids straight from the frames and takes
+  // level 0 from them a pixel at a time. The lone-tap table is built for exactly those blends.
+  // cudaFull1 serves as the result's staging buffer when the canvas cannot take it directly, and
+  // as the buffer a compact Laplacian blends level 0 into; either way the blend wrote it.
   if constexpr (kAlphaBlendRemaps<T_input, T_compute>) {
     if (stitch_context.cudaBlendLoneTaps) {
+      const bool pyramid = stitch_context.blend().is_pyramid();
+      if (pyramid && !stitch_context.laplacian_blend_context->initialized) {
+        // A camera is zero outside its remap grid, so its pyramid has nothing to build there.
+        for (size_t i = 0; i < inputs.size(); ++i) {
+          stitch_context.laplacian_blend_context->imageExtents[i] = extent_of(
+              cv::Rect(canvas_manager.canvas_positions()[i], cv::Size(remap_x[i]->width(), remap_x[i]->height())));
+        }
+      }
       std::array<RemapSource<T_input>, 2> sources{};
       for (size_t i = 0; i < inputs.size(); ++i) {
         sources[i].src = inputs[i]->surface();
@@ -410,8 +424,23 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
         sources[i].outsideAlpha = 255;
       }
       CudaMat<T_compute>& blended = *stitch_context.cudaFull1;
+      const bool compact_pyramid = pyramid && stitch_context.compact_workspace;
       if (blend_converts_to(*canvas, blended)) {
         if constexpr (kBlendConvertsTo<T_pipeline, T_compute>) {
+          if (pyramid) {
+            if (compact_pyramid)
+              stitch_context.blend_wrote_scratch = true;
+            CUDA_RETURN_IF_ERROR((cudaBatchedLaplacianBlendRemappedToCanvas<T_input, T_compute, T_pipeline>(
+                sources[0],
+                sources[1],
+                stitch_context.cudaBlendSoftSeam->data_raw(),
+                stitch_context.cudaBlendLoneTaps->data(),
+                blended.data_raw(),
+                canvas->surface(),
+                *stitch_context.laplacian_blend_context,
+                stream)));
+            return std::move(canvas);
+          }
           CUDA_RETURN_IF_ERROR((cudaBatchedAlphaBlendRemappedToCanvas<T_input, T_compute, T_pipeline>(
               sources[0],
               sources[1],
@@ -433,18 +462,30 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
           canvas_is_output = true;
         }
       }
-      if (blend_out == blended.data_raw())
+      if (blend_out == blended.data_raw() || compact_pyramid)
         stitch_context.blend_wrote_scratch = true;
-      CUDA_RETURN_IF_ERROR((cudaBatchedAlphaBlendRemapped<T_input, T_compute>(
-          sources[0],
-          sources[1],
-          stitch_context.cudaBlendSoftSeam->data_raw(),
-          stitch_context.cudaBlendLoneTaps->data(),
-          blend_out,
-          blended.width(),
-          blended.height(),
-          stitch_context.batch_size(),
-          stream)));
+      if (pyramid) {
+        CUDA_RETURN_IF_ERROR((cudaBatchedLaplacianBlendRemapped<T_input, T_compute>(
+            sources[0],
+            sources[1],
+            stitch_context.cudaBlendSoftSeam->data_raw(),
+            stitch_context.cudaBlendLoneTaps->data(),
+            blended.data_raw(),
+            blend_out,
+            *stitch_context.laplacian_blend_context,
+            stream)));
+      } else {
+        CUDA_RETURN_IF_ERROR((cudaBatchedAlphaBlendRemapped<T_input, T_compute>(
+            sources[0],
+            sources[1],
+            stitch_context.cudaBlendSoftSeam->data_raw(),
+            stitch_context.cudaBlendLoneTaps->data(),
+            blend_out,
+            blended.width(),
+            blended.height(),
+            stitch_context.batch_size(),
+            stream)));
+      }
       // A borrowed canvas is a view of cudaFull1's memory, which the blend has just written. It is
       // returned as it is, as on the route that remaps first: there is nothing to copy.
       if (canvas_is_output || static_cast<const void*>(canvas->data_raw()) == blended.data_raw())
@@ -545,8 +586,7 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
   // result goes. With one level there is no pyramid: the blend reads cudaFull1 and writes the
   // output, and that is all.
   stitch_context.blend_wrote_scratch = (!convert_to_canvas && blend_out == blended.data_raw()) ||
-      (stitch_context.compact_workspace && stitch_context.blend().mode == BlendMode::kLaplacian &&
-       stitch_context.blend().num_levels > 1);
+      (stitch_context.compact_workspace && stitch_context.blend().is_pyramid());
   if (stitch_context.blend().mode == BlendMode::kAlpha) {
     if (convert_to_canvas) {
       if constexpr (kBlendConvertsTo<T_pipeline, T_compute>) {
@@ -761,8 +801,8 @@ CudaStatus CudaStitchPano<T_pipeline, T_compute>::dump_soft_blend_pyramid(
 
   // Without its lone-tap table the stitcher remaps both frames and blends the buffers, which is
   // the route that leaves a whole pyramid behind. That frame gets a blend context of its own, the
-  // shape of the stitcher's: a context allocates its levels on the first frame it blends and the
-  // Laplacians on the first dump, and keeps both, and the stitcher's is to stay as it was.
+  // shape of the stitcher's: a context is of the kind of the first frame it blends and allocates
+  // its Laplacians on the first dump, and keeps both, and the stitcher's is to stay as it was.
   using BlendContext = CudaBatchLaplacianBlendContext<BaseScalar_t<T_compute>>;
   const BlendContext& own = *stitch.laplacian_blend_context;
   auto dump_context = std::make_unique<BlendContext>(own.imageWidth, own.imageHeight, own.numLevels, own.batchSize);
