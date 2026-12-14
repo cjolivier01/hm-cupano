@@ -27,9 +27,44 @@
 #include "cupano/pano/cudaPano3.h"
 #include "cupano/pano/cudaPanoN.h"
 
-#if GPU_BACKEND_CUDA
+#if GPU_BACKEND_CUDA || GPU_BACKEND_HIP
 #include <dlfcn.h>
 
+namespace pointer_upload {
+std::atomic<void*> destination{nullptr};
+std::atomic<unsigned> attempts{0};
+std::atomic<bool> fail_once{false};
+struct Watch {
+  explicit Watch(void* pointer) {
+    attempts = 0;
+    fail_once = true;
+    destination = pointer;
+  }
+  ~Watch() {
+    destination = nullptr;
+  }
+};
+} // namespace pointer_upload
+
+extern "C" __attribute__((visibility("default"))) cudaError_t
+cudaMemcpyAsync(void* destination, const void* source, size_t bytes, cudaMemcpyKind kind, cudaStream_t stream) {
+#if GPU_BACKEND_HIP
+  const char* symbol = "hipMemcpyAsync";
+#else
+  const char* symbol = "cudaMemcpyAsync";
+#endif
+  static const auto real = reinterpret_cast<cudaError_t (*)(void*, const void*, size_t, cudaMemcpyKind, cudaStream_t)>(
+      dlsym(RTLD_NEXT, symbol));
+  if (destination && destination == pointer_upload::destination.load() && kind == cudaMemcpyHostToDevice) {
+    ++pointer_upload::attempts;
+    if (pointer_upload::fail_once.exchange(false))
+      return cudaErrorInvalidValue;
+  }
+  return real(destination, source, bytes, kind, stream);
+}
+#endif
+
+#if GPU_BACKEND_CUDA
 #include <limits>
 #include <unordered_map>
 
@@ -313,6 +348,9 @@ struct PanoN : cuda::CudaStitchPanoN<P, C> {
   using cuda::CudaStitchPanoN<P, C>::CudaStitchPanoN;
   using Pipeline = P;
   using Compute = C;
+  void* blend_inputs() {
+    return this->stitch_context_->d_blend_inputs.get();
+  }
   Taps& blend_taps() {
     return this->stitch_context_->cudaBlendLoneTaps;
   }
@@ -1094,6 +1132,28 @@ TEST(BlendRemappedTest, CompactGatherRetainsOnlyOutputScratchAndRestoresFallback
     }
   }
 }
+
+#if GPU_BACKEND_CUDA || GPU_BACKEND_HIP
+TEST(BlendRemappedTest, RestoredAlphaPointersRetryARefusedUpload) {
+  using P = half4;
+  const Rig rig = warped_rig(4);
+  PanoN<P, P> gathered(kBatch, BlendSettings::Alpha(0.2f), rig.masks, false, true, 0, true),
+      fallback(kBatch, BlendSettings::Alpha(0.2f), rig.masks, false, true, 0, true);
+  ASSERT_TRUE(fallback.status().ok());
+  ASSERT_TRUE(fallback.blend_taps());
+  ASSERT_NE(fallback.blend_inputs(), nullptr);
+  fallback.blend_taps().reset();
+  Frames<Rgb10A2> inputs;
+  inputs.fill(rig.cameras, 0);
+  ASSERT_FALSE(::testing::Test::HasFatalFailure());
+  pointer_upload::Watch watch(fallback.blend_inputs());
+  const auto refused = run_n(fallback, inputs.ptrs, nullptr, nullptr);
+  ASSERT_FALSE(refused.ok());
+  ASSERT_EQ(pointer_upload::attempts.load(), 1);
+  expect_the_same_bytes<Rgb10A2>(gathered, fallback, rig.cameras, run_n, false, cudaStreamNonBlocking);
+  EXPECT_EQ(pointer_upload::attempts.load(), 2) << "A failed pointer refresh must be retried exactly once";
+}
+#endif
 
 // None of the comparisons above says anything about a stitcher that never reads its table: one
 // that remaps first writes the same bytes. A table that sends every pixel of the canvas to one

@@ -73,9 +73,10 @@ struct StitchingContextN {
       CudaBatchLaplacianBlendContextN<BaseScalar_t<T_compute>, 8>>;
   BlendContextVariant laplacian_blend_context;
 
-  // Alpha mode: device array of the N cudaFull pointers. Filled once at construction, since the
-  // remap destinations do not move, so the per-frame blend uploads nothing.
+  // Alpha mode: device array of the N cudaFull pointers. Uploaded at construction
+  // and after restoring released remap images; ordinary frames upload nothing.
   std::unique_ptr<const BaseScalar_t<T_compute>*, CudaFreeDeleter<const BaseScalar_t<T_compute>*>> d_blend_inputs;
+  bool blend_inputs_need_upload{false};
 
   // Hard seam: single-channel index map for writing
   std::unique_ptr<CudaMat<unsigned char>> cudaBlendHardSeam; // indices [0..N-1]
