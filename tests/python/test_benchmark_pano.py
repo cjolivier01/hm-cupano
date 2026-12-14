@@ -912,6 +912,10 @@ def test_a_script_has_its_work_done_by_a_loaded_server_and_takes_it_along(tmp_pa
     inherited = environment.get("PYTHONPATH")
     inherited = inherited.split(os.pathsep) if inherited else []
     named = [str(another), str(benchmark.REPO_ROOT), *map(os.path.abspath, inherited)]
+    # A path separator in the temporary directory's name would split the other checkout's
+    # entry in two that do not exist, and this test would pass whatever the script's path
+    # line was.
+    assert os.pathsep not in str(another), f"{another} cannot be named on PYTHONPATH"
     environment["PYTHONPATH"] = os.pathsep.join(named)
     # What keeps a start directory off a module path is the script's to set.
     environment.pop("PYTHONSAFEPATH", None)
@@ -936,10 +940,11 @@ def test_a_script_has_its_work_done_by_a_loaded_server_and_takes_it_along(tmp_pa
         # before anywhere else. Asked for a cupano it would have found the other checkout's,
         # and the work would have run that one. It would have found the start directory's
         # tifffile, had the script not kept that directory off its path. The script's own is
-        # not that one: having the script's copy would then say nothing of the server.
+        # not that one: having the script's copy would then say nothing of the server. A name
+        # without a file is a bare directory, what an uninstall can leave behind.
         in_script, in_work = said.pop("origins")
         assert Path(in_script["cupano"]).parents[1] == benchmark.REPO_ROOT
-        assert elsewhere not in [Path(file).parent for file in in_script.values()]
+        assert elsewhere not in [Path(file).parent for file in in_script.values() if file]
         assert in_work == in_script
         # The result is of the script's own class. The process that made it was forked from a
         # server that was started with the library path the script was started with, and that
