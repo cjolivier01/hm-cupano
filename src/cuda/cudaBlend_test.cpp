@@ -2329,8 +2329,12 @@ struct RemappedScene {
   static constexpr size_t values = pixels * batch * channels;
 
   int outside_alpha = 255;
-  // A camera whose maps the entry points are not given, or -1.
+  // A camera the entry points are handed without one of the things it is read through, or -1.
+  enum class Missing { ColumnMap, RowMap, Frames };
   int broken_camera = -1;
+  Missing missing = Missing::ColumnMap;
+  // Whether the pyramid entry points are handed no mask.
+  bool without_mask = false;
   std::vector<RemappedCamera<T_in>> cameras;
   std::unique_ptr<OnDevice<T>> mask;
   // The table, one with no taps, one whose taps name a camera no blend here has, and one whose
@@ -2455,8 +2459,14 @@ struct RemappedScene {
 
   RemapSource<T_in> source(int i, bool other_frames = false) const {
     RemapSource<T_in> camera = cameras[i].source(outside_alpha, other_frames);
-    if (i == broken_camera)
-      camera.mapX = nullptr;
+    if (i == broken_camera) {
+      if (missing == Missing::ColumnMap)
+        camera.mapX = nullptr;
+      else if (missing == Missing::RowMap)
+        camera.mapY = nullptr;
+      else
+        camera.src.d_ptr = nullptr;
+    }
     return camera;
   }
 
@@ -2504,6 +2514,11 @@ struct RemappedScene {
     return ExtentBlend<T, N, family>::run(pointers, mask->get(), output, context, channels, stream);
   }
 
+  // The mask the two below hand on.
+  const T* blend_mask() const {
+    return without_mask ? nullptr : mask->get();
+  }
+
   // The blend of the cameras, or of the same cameras with their other frames.
   cudaError_t blend(
       Context& context,
@@ -2515,16 +2530,16 @@ struct RemappedScene {
     const auto camera = [&](int i) { return source(i, other_frames); };
     if constexpr (family == Family::Two) {
       return cudaBatchedLaplacianBlendRemapped<T_in, T_compute>(
-          camera(0), camera(1), mask->get(), lone_taps, scratch, output, context, stream);
+          camera(0), camera(1), blend_mask(), lone_taps, scratch, output, context, stream);
     } else if constexpr (family == Family::Three) {
       return cudaBatchedLaplacianBlendRemapped3<T_in, T_compute>(
-          camera(0), camera(1), camera(2), mask->get(), lone_taps, scratch, output, context, stream);
+          camera(0), camera(1), camera(2), blend_mask(), lone_taps, scratch, output, context, stream);
     } else {
       RemapSources<T_in, N> sources{};
       for (int i = 0; i < N; ++i)
         sources.image[i] = camera(i);
       return cudaBatchedLaplacianBlendRemappedN<T_in, T_compute, N>(
-          sources, mask->get(), lone_taps, scratch, output, context, stream, /*cacheMaskPyramid=*/true);
+          sources, blend_mask(), lone_taps, scratch, output, context, stream, /*cacheMaskPyramid=*/true);
     }
   }
 
@@ -2537,16 +2552,16 @@ struct RemappedScene {
       cudaStream_t stream) const {
     if constexpr (family == Family::Two) {
       return cudaBatchedLaplacianBlendRemappedToCanvas<T_in, T_compute, uchar4>(
-          source(0), source(1), mask->get(), lone_taps, scratch, canvas, context, stream);
+          source(0), source(1), blend_mask(), lone_taps, scratch, canvas, context, stream);
     } else if constexpr (family == Family::Three) {
       return cudaBatchedLaplacianBlendRemappedToCanvas3<T_in, T_compute, uchar4>(
-          source(0), source(1), source(2), mask->get(), lone_taps, scratch, canvas, context, stream);
+          source(0), source(1), source(2), blend_mask(), lone_taps, scratch, canvas, context, stream);
     } else {
       RemapSources<T_in, N> sources{};
       for (int i = 0; i < N; ++i)
         sources.image[i] = source(i);
       return cudaBatchedLaplacianBlendRemappedToCanvasN<T_in, T_compute, uchar4, N>(
-          sources, mask->get(), lone_taps, scratch, canvas, context, stream, /*cacheMaskPyramid=*/true);
+          sources, blend_mask(), lone_taps, scratch, canvas, context, stream, /*cacheMaskPyramid=*/true);
     }
   }
 };
@@ -2874,11 +2889,30 @@ void check_remapped_pyramids_reject_what_they_cannot_blend() {
       if (compact && levels > 1) {
         EXPECT_EQ(scene.blend(context, scene.taps->get(), nullptr, d_output.get(), 0), cudaErrorInvalidValue);
       }
-      // A camera without its maps.
-      scene.broken_camera = N - 1;
+      // A camera that cannot be read, each in turn: without its column map, its row map, its
+      // frames.
+      for (int camera = 0; camera < N; ++camera) {
+        for (auto missing : {Scene::Missing::ColumnMap, Scene::Missing::RowMap, Scene::Missing::Frames}) {
+          static const char* const kWithout[] = {"its column map", "its row map", "its frames"};
+          SCOPED_TRACE("camera " + std::to_string(camera) + " without " + kWithout[static_cast<int>(missing)]);
+          scene.broken_camera = camera;
+          scene.missing = missing;
+          EXPECT_EQ(scene.blend(context, scene.taps->get(), d_output.get(), d_output.get(), 0), cudaErrorInvalidValue);
+          EXPECT_EQ(
+              scene.blend_to_canvas(context, scene.taps->get(), d_output.get(), canvas(w), 0), cudaErrorInvalidValue);
+        }
+      }
+      scene.broken_camera = -1;
+      // No mask.
+      scene.without_mask = true;
       EXPECT_EQ(scene.blend(context, scene.taps->get(), d_output.get(), d_output.get(), 0), cudaErrorInvalidValue);
       EXPECT_EQ(scene.blend_to_canvas(context, scene.taps->get(), d_output.get(), canvas(w), 0), cudaErrorInvalidValue);
-      scene.broken_camera = -1;
+      scene.without_mask = false;
+      // Nowhere to put the result: no output, and a canvas without pixels.
+      EXPECT_EQ(scene.blend(context, scene.taps->get(), d_output.get(), nullptr, 0), cudaErrorInvalidValue);
+      CudaSurface<uchar4> no_pixels = canvas(w);
+      no_pixels.d_ptr = nullptr;
+      EXPECT_EQ(scene.blend_to_canvas(context, scene.taps->get(), d_output.get(), no_pixels, 0), cudaErrorInvalidValue);
       EXPECT_FALSE(context.initialized);
       // And the context still serves a call that is in order.
       EXPECT_EQ(scene.blend(context, scene.taps->get(), d_output.get(), d_output.get(), 0), cudaSuccess);
