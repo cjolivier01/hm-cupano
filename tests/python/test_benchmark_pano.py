@@ -8,6 +8,7 @@ import re
 import resource
 import select
 import signal
+import struct
 import subprocess
 import sys
 import textwrap
@@ -625,6 +626,17 @@ def begin_and_stay(parent: int) -> None:
     time.sleep(120)
 
 
+def half_an_answer() -> None:
+    """Work for run_apart() that is killed with its answer on the way.
+
+    What goes out is the length of a message and less than that much of it. `sender` is the
+    pipe of answer_apart(), which calls this.
+    """
+    sender = sys._getframe(1).f_locals["sender"]
+    os.write(sender.fileno(), struct.pack("!i", 1000) + b"half")
+    signal.raise_signal(signal.SIGKILL)
+
+
 def test_work_runs_in_a_process_of_its_own(fork_server_environment) -> None:
     environment = benchmark.binary_environment()
     assert benchmark.run_apart(os.getpid) != os.getpid()
@@ -642,9 +654,14 @@ def test_work_runs_in_a_process_of_its_own(fork_server_environment) -> None:
     # An interrupt is this process's to act on. The keyboard's reaches the other one as well,
     # which leaves it alone and is killed by this one on its way out.
     assert benchmark.run_apart(signal.getsignal, signal.SIGINT) == signal.SIG_IGN
-    # What the work raises comes back as itself.
+    # What the work raises comes back as itself, a failed run of the script's own included.
     with pytest.raises(ValueError, match="invalid literal for int.*'seven'"):
         benchmark.run_apart(int, "seven")
+    command = [sys.executable, "-c", "raise SystemExit('no room')"]
+    with pytest.raises(benchmark.RunFailed) as failed:
+        benchmark.run_apart(benchmark.run_capture, command)
+    assert failed.value.reason == "exit 1: no room"
+    assert str(failed.value) == f"Command failed (1): {' '.join(command)}\nno room\n"
     # A process that ends without an answer says how it ended, as the run of a binary does.
     with pytest.raises(benchmark.RunFailed) as killed:
         benchmark.run_apart(signal.raise_signal, signal.SIGKILL)
@@ -654,6 +671,10 @@ def test_work_runs_in_a_process_of_its_own(fork_server_environment) -> None:
     with pytest.raises(benchmark.RunFailed) as left:
         benchmark.run_apart(sys.exit, 3)
     assert left.value.reason == "exit 3: no result"
+    # So does one that was killed with its answer on the way.
+    with pytest.raises(benchmark.RunFailed) as cut:
+        benchmark.run_apart(half_an_answer)
+    assert cut.value.reason == "signal 9: no result"
 
 
 def test_an_interrupt_ends_the_work_in_flight(fork_server_environment) -> None:
@@ -782,8 +803,8 @@ def test_a_script_has_its_work_done_by_a_loaded_server_and_takes_it_along(tmp_pa
             started_with=[started_with],
         )
         # Now the script is killed while its work is under way. Nothing of it runs after that,
-        # so the work has to end by itself: left alone it would finish its frames and then
-        # keep the device's memory.
+        # so the work has to end by itself: left alone it would hold the device until its
+        # frames were done.
         deadline = time.monotonic() + 120
         while not (told.exists() and told.read_text()) and time.monotonic() < deadline:
             time.sleep(0.05)

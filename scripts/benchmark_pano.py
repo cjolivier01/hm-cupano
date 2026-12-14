@@ -131,6 +131,12 @@ class RunFailed(RuntimeError):
         super().__init__(message)
         lines = [line.strip() for line in output.splitlines() if line.strip()]
         self.reason = f"{ending}: {lines[-1] if lines else 'no output'}"
+        self.given = (ending, output, message)
+
+    def __reduce__(self) -> tuple:
+        # For the way back from a process of run_apart(): an exception is rebuilt from its
+        # message alone unless it says otherwise, and this one is made from three things.
+        return (type(self), self.given)
 
 
 def failure_reason(exc: BaseException) -> str:
@@ -193,8 +199,8 @@ def answer_apart(sender, function: Callable[..., object], args: tuple, kwargs: d
     # An interrupt is the script's to act on. The keyboard's reaches this process as well, and
     # the script kills it on its way out.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
-    # A script that is killed runs nothing on its way out, and a process it left behind would
-    # finish its frames and then keep its share of the device.
+    # A script that is killed runs nothing on its way out, and without this the process it
+    # left behind would hold the device until its frames were done, or for as long as it hung.
     threading.Thread(target=leave_with_parent, daemon=True).start()
     try:
         answer = (function(*args, **kwargs), None)
@@ -210,9 +216,11 @@ def run_apart(function: Callable[..., object], *args: object, **kwargs: object) 
     the library path binary_environment() gives: started with the one cv2 leaves behind, it
     loaded that directory's libgomp on one machine where this process has the system's.
 
-    The process outlives neither the call nor the script. It is killed on every way out of
-    here but its answer, an interrupt included, and ends by itself when this process is
-    killed. Raises RunFailed if it ended without an answer, with how it ended.
+    The process does not outlive the call: it is killed on every way out of here, an
+    interrupt included, and after its answer too if it has not left by then. When this
+    process is killed it ends by itself, as soon as Python runs in it again: one that is
+    inside a call that holds the interpreter stays until the call returns. Raises RunFailed
+    if it ended without a whole answer, with how it ended.
     """
     context = multiprocessing.get_context("forkserver")
     context.set_forkserver_preload(list(PRELOADED))
@@ -227,7 +235,7 @@ def run_apart(function: Callable[..., object], *args: object, **kwargs: object) 
         sender.close()
         try:
             result, raised = receiver.recv()
-        except EOFError:
+        except (EOFError, OSError):  # no answer, or one that was cut short
             process.join()
             status = process.exitcode
             ending = f"signal {-status}" if status < 0 else f"exit {status}"
