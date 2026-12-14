@@ -29,3 +29,4 @@
 - Add focused unit tests for planning, descriptor packing, and orchestration.
 - Add HDL testbenches for arithmetic/datapath modules when behavior changes.
 - If the environment lacks `iverilog`, simulation runners should fail clearly or skip cleanly with a direct message.
+- The tests here are tagged `manual` through `FPGA_TEST_TAGS` in `BUILD.bazel`. A new test takes the same tag and is added to the two command lines in `README.md`. Wildcards neither build nor run them: run them by name, with the line in `README.md`.
