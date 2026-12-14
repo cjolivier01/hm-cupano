@@ -26,6 +26,14 @@ from PIL import Image
 from scripts import benchmark_pano as benchmark
 
 
+def test_the_script_under_test_is_this_checkouts() -> None:
+    # `scripts` has no __init__.py, so the script is the first scripts/benchmark_pano.py on
+    # the module path. conftest.py puts this checkout first there. Left behind another
+    # checkout that PYTHONPATH names, every test here would run that one's script, and read
+    # that one's Makefile and README.
+    assert benchmark.REPO_ROOT == Path(__file__).resolve().parents[2]
+
+
 def test_parse_uhd_sizes() -> None:
     assert benchmark.parse_size("3840x2160") == (3840, 2160)
     assert benchmark.parse_size("7680x4320") == (7680, 4320)
