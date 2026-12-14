@@ -80,6 +80,10 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano3<T_pipeline, T
   // written by their own remap, in a compact workspace too; see scratch_needs_clear.
   const cv::Point output_origin =
       stitch_context.minimizes_blend ? stitch_context.blend_roi_canvas.tl() : cv::Point(0, 0);
+  CUDA_RETURN_IF_ERROR(
+      ensure_remap_scratch(stitch_context.cudaFull1, *stitch_context.cudaFull0, stitch_context.scratch_needs_clear));
+  CUDA_RETURN_IF_ERROR(
+      ensure_remap_scratch(stitch_context.cudaFull2, *stitch_context.cudaFull0, stitch_context.scratch_needs_clear));
   const std::array<CudaMat<T_compute>*, 3> full = {
       stitch_context.cudaFull0.get(), stitch_context.cudaFull1.get(), stitch_context.cudaFull2.get()};
   const std::array<const CudaMat<uint16_t>*, 3> remap_x = {

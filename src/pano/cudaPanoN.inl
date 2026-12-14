@@ -438,6 +438,12 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
         canvas_manager_->canvas_positions());
     if (!stitch_context_->cudaBlendLoneTaps)
       note_missing_tap_table("CudaStitchPanoN", "lone-tap", lone_tap_mask.size(), quiet);
+    if (compact_workspace && stitch_context_->cudaBlendLoneTaps) {
+      for (int i = 1; i < n; ++i) {
+        stitch_context_->cudaFull[i].reset();
+        stitch_context_->cudaFull_raw[i] = nullptr;
+      }
+    }
   }
 
   // The hard-seam tap table, where this stitcher has a hard-seam map to render from and the map
@@ -930,6 +936,22 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPanoN<T_pipeline, T
       if (!s.ok())
         return s;
       return std::move(canvas);
+    }
+  }
+
+  bool restored = false;
+  for (int i = 1; i < stitch_context_->n_images; ++i) {
+    CUDA_RETURN_IF_ERROR(ensure_remap_scratch(stitch_context_->cudaFull[i], *stitch_context_->cudaFull[0], restored));
+    stitch_context_->cudaFull_raw[i] = stitch_context_->cudaFull[i]->data_raw();
+  }
+  if (restored) {
+    stitch_context_->scratch_needs_clear = true;
+    if (stitch_context_->d_blend_inputs) {
+      CUDA_RETURN_IF_ERROR(cudaMemcpy(
+          stitch_context_->d_blend_inputs.get(),
+          stitch_context_->cudaFull_raw.data(),
+          stitch_context_->cudaFull_raw.size() * sizeof(const BaseScalar_t<T_compute>*),
+          cudaMemcpyHostToDevice));
     }
   }
 

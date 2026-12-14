@@ -219,6 +219,10 @@ CudaStitchPano<T_pipeline, T_compute>::CudaStitchPano(
           canvas_manager_->canvas_positions());
       if (!stitch_context_->cudaBlendLoneTaps)
         note_missing_tap_table("CudaStitchPano", "lone-tap", blend_seam.size(), quiet);
+      // The gathered blend reads camera frames directly. Keep its output scratch,
+      // but release the second remap image before the rest of the pipeline starts.
+      if (compact_workspace && stitch_context_->cudaBlendLoneTaps)
+        stitch_context_->cudaFull2.reset();
     }
   } else {
     assert(full_seam.type() == CV_8U);
@@ -506,6 +510,8 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
     }
   }
 
+  CUDA_RETURN_IF_ERROR(
+      ensure_remap_scratch(stitch_context.cudaFull2, *stitch_context.cudaFull1, stitch_context.scratch_needs_clear));
   const std::array<CudaMat<T_compute>*, 2> full = {stitch_context.cudaFull1.get(), stitch_context.cudaFull2.get()};
   // Each remap below stores to every pixel of its footprint, so a buffer only has to be cleared
   // outside it. cudaFull1 doubles as the blend destination: a frame that blended into it rewrote

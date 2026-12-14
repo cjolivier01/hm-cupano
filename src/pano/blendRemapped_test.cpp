@@ -338,7 +338,7 @@ struct PanoN : cuda::CudaStitchPanoN<P, C> {
   std::vector<CudaMat<C>*> workspace() {
     std::vector<CudaMat<C>*> buffers = {this->stitch_context_->cudaBlendOut.get()};
     for (const auto& full : this->stitch_context_->cudaFull) {
-      if (full->data() != buffers[0]->data())
+      if (!full || full->data() != buffers[0]->data())
         buffers.push_back(full.get());
     }
     return buffers;
@@ -1048,6 +1048,52 @@ TEST(BlendRemappedTest, AScaledPanoramaGetsTheRemapFirstBytes) {
   }
 }
 
+// A gathered compact workspace retains one canvas-sized image, regardless of
+// camera count. Removing the optional table must still restore the full fallback
+// workspace and produce the same pixels, including repeated packed input frames.
+template <class Pano, class Run>
+void expect_compact_storage(Pano& gathered, Pano& fallback, const Rig& rig, Run run) {
+  ASSERT_TRUE(gathered.status().ok());
+  ASSERT_TRUE(fallback.status().ok());
+  ASSERT_TRUE(gathered.blend_taps());
+  const auto count = [](Pano& pano) {
+    const auto buffers = pano.workspace();
+    return std::count_if(buffers.begin(), buffers.end(), [](const auto* buffer) { return buffer != nullptr; });
+  };
+  EXPECT_EQ(count(gathered), 1);
+  EXPECT_EQ(count(fallback), 1);
+  fallback.blend_taps().reset();
+  expect_the_same_bytes<Rgb10A2>(gathered, fallback, rig.cameras, run);
+  EXPECT_EQ(count(gathered), 1);
+  EXPECT_EQ(count(fallback), rig.cameras.size());
+}
+TEST(BlendRemappedTest, CompactGatherRetainsOnlyOutputScratchAndRestoresFallback) {
+  using P = half4;
+  for (const auto& [name, blend] : soft_blends()) {
+    SCOPED_TRACE(name);
+    {
+      const Rig rig = warped_rig(2);
+      const auto masks = two_camera_masks(rig.masks);
+      Pano2<P, P> gathered(kBatch, blend, masks, true, false, 0, true),
+          fallback(kBatch, blend, masks, true, false, 0, true);
+      expect_compact_storage(gathered, fallback, rig, run_two);
+    }
+    for (bool fused : {false, true}) {
+      const Rig rig = warped_rig(3);
+      const auto masks = three_camera_masks(rig.masks);
+      Pano3<P, P> gathered(kBatch, blend, masks, true, 0, false, true),
+          fallback(kBatch, blend, masks, true, 0, false, true);
+      expect_compact_storage(gathered, fallback, rig, run_three(fused));
+    }
+    for (int cameras = 2; cameras <= 8; ++cameras) {
+      const Rig rig = warped_rig(cameras);
+      PanoN<P, P> gathered(kBatch, blend, rig.masks, false, true, 0, true),
+          fallback(kBatch, blend, rig.masks, false, true, 0, true);
+      expect_compact_storage(gathered, fallback, rig, run_n);
+    }
+  }
+}
+
 // None of the comparisons above says anything about a stitcher that never reads its table: one
 // that remaps first writes the same bytes. A table that sends every pixel of the canvas to one
 // pixel of the first camera has to change them.
@@ -1298,7 +1344,8 @@ void expect_the_result_goes_where_the_canvas_can_take_it(
     inputs.fill(cameras, frame++);
     ASSERT_FALSE(::testing::Test::HasFatalFailure());
     for (auto* buffer : remapped.workspace())
-      ASSERT_EQ(cudaSuccess, cudaMemset(buffer->data(), 0x5A, buffer->size()));
+      if (buffer)
+        ASSERT_EQ(cudaSuccess, cudaMemset(buffer->data(), 0x5A, buffer->size()));
     remapped.blend_wrote_scratch() = false;
     std::vector<std::unique_ptr<CudaMat<unsigned char>>> rows;
     const auto process = [&](Pano& pano) {
@@ -1330,6 +1377,10 @@ void expect_the_result_goes_where_the_canvas_can_take_it(
       EXPECT_EQ(!borrowed, a->owns_memory());
     const auto workspace = remapped.workspace();
     for (size_t i = 0; i < workspace.size(); ++i) {
+      if (!workspace[i]) {
+        EXPECT_TRUE(compact && i > 0);
+        continue;
+      }
       const std::vector<unsigned char> bytes = bytes_of(*workspace[i]);
       const bool untouched = std::all_of(bytes.begin(), bytes.end(), [](unsigned char v) { return v == 0x5A; });
       EXPECT_EQ(!(i == 0 && (borrowed || staged || in_place)), untouched) << "workspace buffer " << i;
@@ -1868,7 +1919,10 @@ void expect_a_device_short_of_the_table_keeps_the_pyramid(
     device_requests::Watch watch;
     whole = make(/*quiet=*/true);
     asked = watch.journal();
-    held = watch.held();
+    // The constructor can release unused remap scratch after the table succeeds.
+    // Refuse only the table at the construction peak, not an earlier required image.
+    for (const auto& request : asked)
+      held = std::max(held, request.held + request.bytes);
   }
   ASSERT_TRUE(whole->status().ok()) << whole->status().message();
   ASSERT_TRUE(table_of(*whole) != nullptr);

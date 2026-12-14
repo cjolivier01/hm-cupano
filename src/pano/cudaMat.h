@@ -535,6 +535,21 @@ class CudaMat {
   bool owns_{true};
 };
 
+// Gathered compact blends keep only the first full-resolution scratch image.
+// A diagnostic or a fallback that remaps first restores its other images here.
+// Newly allocated memory needs the same outside-footprint clear as the first frame.
+template <typename T>
+cudaError_t ensure_remap_scratch(std::unique_ptr<CudaMat<T>>& buffer, const CudaMat<T>& layout, bool& needs_clear) {
+  if (buffer && buffer->is_valid())
+    return cudaSuccess;
+  auto replacement = std::make_unique<CudaMat<T>>(layout.batch_size(), layout.width(), layout.height());
+  if (!replacement->is_valid())
+    return cudaErrorMemoryAllocation;
+  buffer = std::move(replacement);
+  needs_clear = true;
+  return cudaSuccess;
+}
+
 /**
  * @brief Whether a kernel that addresses `workspace` as one flat array of pixels can address
  *        `canvas` the same way: the same pixel type, the same width, height and batch size, and

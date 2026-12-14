@@ -532,6 +532,10 @@ CudaStitchPano3<T_pipeline, T_compute>::CudaStitchPano3(
           canvas_manager_->canvas_positions());
       if (!stitch_context_->cudaBlendLoneTaps)
         note_missing_tap_table("CudaStitchPano3", "lone-tap", seam_color.size(), quiet);
+      if (compact_workspace && stitch_context_->cudaBlendLoneTaps) {
+        stitch_context_->cudaFull1.reset();
+        stitch_context_->cudaFull2.reset();
+      }
     }
   } else {
     upload_remappers();
@@ -710,6 +714,10 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano3<T_pipeline, T
     return std::move(canvas);
   }
 
+  CUDA_RETURN_IF_ERROR(
+      ensure_remap_scratch(stitch_context.cudaFull1, *stitch_context.cudaFull0, stitch_context.scratch_needs_clear));
+  CUDA_RETURN_IF_ERROR(
+      ensure_remap_scratch(stitch_context.cudaFull2, *stitch_context.cudaFull0, stitch_context.scratch_needs_clear));
   const std::array<CudaMat<T_compute>*, 3> full = {
       stitch_context.cudaFull0.get(), stitch_context.cudaFull1.get(), stitch_context.cudaFull2.get()};
   // Each remap below stores to every pixel of its footprint, so a buffer only has to be cleared
