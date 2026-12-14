@@ -605,11 +605,13 @@ def test_a_python_point_without_its_inputs_is_a_failed_point(monkeypatch, tmp_pa
 def fork_server_environment(monkeypatch) -> None:
     """What importing cv2 leaves: a directory in front of the path this process started with.
 
-    run_apart() takes it off again for the server it starts; monkeypatch puts back what was
-    there when the test is over.
+    run_apart() takes it off again for the server it starts, and sets PYTHONSAFEPATH, here
+    empty, which is as good as not set. monkeypatch puts back what was there of both when the
+    test is over.
     """
     started_with = benchmark.STARTUP_LD_LIBRARY_PATH or ""
     monkeypatch.setenv("LD_LIBRARY_PATH", f"/python/site-packages/cv2/../../lib:{started_with}")
+    monkeypatch.setenv("PYTHONSAFEPATH", "")
 
 
 def running(pid: int) -> bool:
@@ -644,13 +646,16 @@ def test_work_runs_in_a_process_of_its_own(fork_server_environment) -> None:
     # CUDA once this process has asked torch for a device count, and not a new interpreter
     # started by it, which pays the script's imports again.
     assert benchmark.run_apart(os.getppid) != os.getpid()
-    # Only the library path of this process changes, to the one the script started with, and
-    # the server was started with that one: not with the directory cv2 put in front of it.
-    assert dict(os.environ) == environment
+    # Two variables of this process change: the library path, to the one the script started
+    # with, and the one that keeps a start directory off a module path. The server was
+    # started with both: not with the directory cv2 put in front of the library path, and not
+    # as the `python -c` it is, which looks for modules in the directory it is started from.
+    assert dict(os.environ) == {**environment, "PYTHONSAFEPATH": "1"}
     started = benchmark.run_apart(Path("/proc/self/environ").read_bytes).split(b"\0")
     started_with = [entry[16:] for entry in started if entry.startswith(b"LD_LIBRARY_PATH=")]
     startup = benchmark.STARTUP_LD_LIBRARY_PATH
     assert started_with == ([] if startup is None else [os.fsencode(startup)])
+    assert b"PYTHONSAFEPATH=1" in started
     # An interrupt is this process's to act on. The keyboard's reaches the other one as well,
     # which leaves it alone and is killed by this one on its way out.
     assert benchmark.run_apart(signal.getsignal, signal.SIGINT) == signal.SIG_IGN
@@ -702,13 +707,15 @@ def test_an_interrupt_ends_the_work_in_flight(fork_server_environment) -> None:
 
 def test_a_script_has_its_work_done_by_a_loaded_server_and_takes_it_along(tmp_path: Path) -> None:
     # A script started by its path from the root of another checkout: a directory with a
-    # cupano of its own. Its work and what the work returns are named after the main module,
-    # which is another module in the process that does the work.
+    # cupano of its own, and here with a module named like one the server imports first. Its
+    # work and what the work returns are named after the main module, which is another module
+    # in the process that does the work.
     elsewhere = tmp_path / "elsewhere"
     (elsewhere / "cupano").mkdir(parents=True)
     names = "ControlMasks = ControlMasksN = CudaStitchPano = CudaStitchPanoN = None\n"
     (elsewhere / "cupano" / "__init__.py").write_text(names)
     (elsewhere / "cupano" / "triton_ops.py").write_text("triton_available = None\n")
+    (elsewhere / "tifffile.py").write_text("")
     script = tmp_path / "sweep.py"
     script.write_text(
         textwrap.dedent(
@@ -728,14 +735,18 @@ def test_a_script_has_its_work_done_by_a_loaded_server_and_takes_it_along(tmp_pa
             import benchmark_pano as benchmark
             import cupano
 
-            # The checkout whose cupano this process has.
-            CUPANO = str(Path(cupano.__file__).parents[1])
+
+            def origins() -> dict[str, str]:
+                # The file this process has cupano from, and each module the server imports
+                # first.
+                names = ("cupano", *benchmark.PRELOADED)
+                return {name: sys.modules[name].__file__ for name in names if name in sys.modules}
 
 
             @dataclass
             class Seen:
                 born_with: list[str]
-                cupano: str
+                origins: dict[str, str]
                 parent: int
                 started_with: list[str]
 
@@ -743,7 +754,7 @@ def test_a_script_has_its_work_done_by_a_loaded_server_and_takes_it_along(tmp_pa
             def look() -> Seen:
                 started = Path("/proc/self/environ").read_text().split("\0")
                 path = [entry[16:] for entry in started if entry.startswith("LD_LIBRARY_PATH=")]
-                return Seen(BORN_WITH, CUPANO, os.getppid(), path)
+                return Seen(BORN_WITH, origins(), os.getppid(), path)
 
 
             def stay(told: str) -> None:
@@ -759,7 +770,7 @@ def test_a_script_has_its_work_done_by_a_loaded_server_and_takes_it_along(tmp_pa
                 said = dict(
                     own_class=type(seen) is Seen,
                     born_with=seen.born_with,
-                    cupano=[CUPANO, seen.cupano],
+                    origins=[origins(), seen.origins],
                     here=BORN_WITH,
                     forked_from_this=seen.parent == os.getpid(),
                     started_with=seen.started_with,
@@ -775,6 +786,8 @@ def test_a_script_has_its_work_done_by_a_loaded_server_and_takes_it_along(tmp_pa
     startup = benchmark.STARTUP_LD_LIBRARY_PATH
     started_with = "/started/with" + (f":{startup}" if startup else "")
     environment = {**benchmark.binary_environment(), "LD_LIBRARY_PATH": started_with}
+    # What keeps a start directory off a module path is the script's to set.
+    environment.pop("PYTHONSAFEPATH", None)
     sweep = subprocess.Popen(
         [sys.executable, str(script), str(benchmark.REPO_ROOT / "scripts"), str(told)],
         cwd=elsewhere,
@@ -788,16 +801,21 @@ def test_a_script_has_its_work_done_by_a_loaded_server_and_takes_it_along(tmp_pa
         line = sweep.stdout.readline() if ready else ""
         assert line, "the script printed no line: what it wrote to stderr says why"
         said = json.loads(line)
+        # The work has the checkout's cupano, as the script has, and the script's copy of
+        # every module the server imports first. A server that keeps its own module path
+        # looks in the directory it is started from before anywhere else. It would have found
+        # this directory's cupano, had it been asked for one, and it would have found this
+        # directory's tifffile, had the script not kept the directory off its path.
+        in_script, in_work = said.pop("origins")
+        assert Path(in_script["cupano"]).parents[1] == benchmark.REPO_ROOT
+        assert in_work == in_script
         # The result is of the script's own class. The process that made it was forked from a
         # server that was started with the library path the script was started with, and that
-        # had what the script imports from outside the checkout already. It had no cupano: a
-        # server that keeps its own module path would have found this directory's, and the
-        # work would have run that one. The work has the checkout's, as the script has.
+        # had what the script imports from outside the checkout already, and no cupano.
         triton = ["triton"] if importlib.util.find_spec("triton") else []
         assert said == dict(
             own_class=True,
             born_with=["cv2", "torch"] + triton,
-            cupano=[str(benchmark.REPO_ROOT)] * 2,
             here=[],
             forked_from_this=False,
             started_with=[started_with],

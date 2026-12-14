@@ -185,6 +185,8 @@ def run_capture(cmd: list[str], cwd: Path | None = None) -> str:
 # is: a server that keeps its own module path, as Python 3.12.3's does, would import the
 # cupano of the directory the sweep was started from, another checkout's root say, and the
 # point would run that one. Each process imports the checkout's, through this script's path.
+# Such a server would look there for the other names as well, so run_apart() tells it to
+# leave that directory off its path, which Python 3.11 and later do.
 PRELOADED = ("cv2", "numpy", "torch", "tifffile", "PIL.Image", "triton")
 
 
@@ -214,7 +216,10 @@ def run_apart(function: Callable[..., object], *args: object, **kwargs: object) 
 
     The process is forked from a server that has imported PRELOADED. The server starts with
     the library path binary_environment() gives: started with the one cv2 leaves behind, it
-    loaded that directory's libgomp on one machine where this process has the system's.
+    loaded that directory's libgomp on one machine where this process has the system's. It
+    also starts with PYTHONSAFEPATH set, which from Python 3.11 keeps the directory the
+    sweep was started from off its module path: it is a `python -c`, and this script,
+    started by its path, never looks there.
 
     The process does not outlive the call: it is killed on every way out of here, an
     interrupt included, and after its answer too if it has not left by then. When this
@@ -228,6 +233,7 @@ def run_apart(function: Callable[..., object], *args: object, **kwargs: object) 
         os.environ.pop("LD_LIBRARY_PATH", None)
     else:
         os.environ["LD_LIBRARY_PATH"] = STARTUP_LD_LIBRARY_PATH
+    os.environ["PYTHONSAFEPATH"] = "1"
     receiver, sender = context.Pipe(duplex=False)
     process = context.Process(target=answer_apart, args=(sender, function, args, kwargs))
     process.start()
