@@ -329,10 +329,11 @@ It keeps no remapped frame, so its pyramid dump has to be given the frames; see
   a staged result with a frame that remaps; and check which stitchers have a table at all: none
   where the blend minimizes, where the pixel types have no pair, or where the maps are not as
   uploaded. A stitcher that goes without has to say so, in one line and not when it is quiet,
-  and one that has its table has to say nothing. A table the device refuses has to leave no
-  CUDA error behind, and has to leave one that was pending. A canvas borrowed over a seam image
-  wider than it has to come back as the view of the staging buffer that it is, with the bytes
-  of the stitcher that remaps first.
+  and one that has its table has to say nothing. The line is compared whole: the size of the
+  stitcher's own mask at four bytes a pixel, the device or the maps as the reason, and the
+  slower route. A table the device refuses has to leave no CUDA error behind, and has to leave
+  one that was pending. A canvas borrowed over a seam image wider than it has to come back as
+  the view of the staging buffer that it is, with the bytes of the stitcher that remaps first.
 - `CudaBlendRemappedTest` in `cudaBlend_test` does the same below the stitchers, against
   `batched_remap_kernel_ex_offset()` followed by the flat blend, for two, three and N cameras
   (N from 2 to 8), and then with a table of no taps, a table whose taps name a camera the blend

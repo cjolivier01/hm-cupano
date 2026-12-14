@@ -227,10 +227,11 @@ CudaStitchPano<T_pipeline, T_compute>::CudaStitchPano(
   // the device for, after the seam map, the scratch buffers and mask of a blend that minimizes
   // and the remap maps, none of whose allocations is checked (upload_hard_seam_taps()). That is
   // the constructor's order: a canvas process() allocates for a caller that hands it none, and a
-  // Laplacian pyramid at its first blend, are still asked for after the table. No stitcher gets
-  // this table and the blend's: that one is for a blend of the whole canvas, this one for a hard
-  // seam or under a blend that minimizes. In each of the three stitchers the blend's is asked for
-  // first all the same.
+  // Laplacian pyramid at its first blend, are still asked for after the table, and so is what
+  // dump_soft_blend_pyramid() allocates: the pyramids it rebuilds and, where it is handed frames,
+  // a canvas and a blend context of its own. No stitcher gets this table and the blend's: that
+  // one is for a blend of the whole canvas, this one for a hard seam or under a blend that
+  // minimizes. In each of the three stitchers the blend's is asked for first all the same.
   if constexpr (kHardSeamTapsInto<T_pipeline>) {
     if (stitch_context_->cudaBlendHardSeam) {
       const bool fits = hard_seam_taps_would_fit(full_seam, canvas_width, canvas_height);

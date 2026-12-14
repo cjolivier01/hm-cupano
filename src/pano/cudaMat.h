@@ -663,9 +663,10 @@ inline std::unique_ptr<CudaMat<int>> upload_taps(
 /// from. That route is slower and writes the same bytes. Without it the stitcher did not ask,
 /// because its seam map is not the canvas's size (hard_seam_taps_would_fit()); `size` is then
 /// that seam map's. Slower is not all there is to say of the route then, so the line says how it
-/// reads the map: by the canvas's width and height. A larger map is read cut or sheared, and a
-/// smaller one, which only the three-camera stitcher keeps, past its end, as before there were
-/// tables.
+/// reads the map: by the canvas's width and height. A map of another width is read sheared, and
+/// one of the canvas's width that is higher is read cut. One with fewer entries than the canvas,
+/// which only the three-camera stitcher keeps, is read past its end. All of it is as it was
+/// before there were tables.
 inline void note_missing_tap_table(
     const char* stitcher,
     const char* table,
@@ -768,11 +769,12 @@ inline constexpr bool kHardSeamTapsInto = kHardSeamTaps<T_output, T_output> || k
  *         a later call to find (detail::upload_tap_table()); the stitchers ask for this table
  *         after everything else they allocate at construction, so that a device with room for
  *         all of that but the table refuses the table and not a scratch buffer or a map; and a
- *         host out of memory throws. The order covers the constructor only: a canvas process()
- *         allocates for a caller that hands it none, a Laplacian pyramid allocated at the first
- *         blend and, in the N-camera stitcher, the blend context's table of level pointers at
- *         that blend are asked for after the table. The stitchers ask for no table over a seam
- *         map that is not their canvas's size (hard_seam_taps_would_fit()).
+ *         host out of memory throws. The order covers the constructor only. On the frame route
+ *         a canvas process() allocates for a caller that hands it none, a Laplacian pyramid
+ *         allocated at the first blend and, in the N-camera stitcher, the blend context's table
+ *         of level pointers at that blend are asked for after the table, and so is what the
+ *         two-camera stitcher's pyramid dump allocates. The stitchers ask for no table over a
+ *         seam map that is not their canvas's size (hard_seam_taps_would_fit()).
  */
 inline std::unique_ptr<CudaMat<int>> upload_hard_seam_taps(
     const cv::Mat& labels,
