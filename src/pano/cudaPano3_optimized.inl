@@ -71,6 +71,15 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano3<T_pipeline, T
         stream));
   }
 
+  // The fused remap leaves a pixel that maps outside its frame transparent, which is the one
+  // thing it does differently from the reference remap; see RemapSource.
+  if (detail3::alpha_blend_remaps<T_pipeline, T_compute, T_input>(stitch_context)) {
+    const std::array<const CudaMat<T_input>*, 3> inputs = {&inputImage0, &inputImage1, &inputImage2};
+    CUDA_RETURN_IF_ERROR(
+        detail3::blend_alpha_remapped(stitch_context, canvas_manager, inputs, /*outside_alpha=*/0, *canvas, stream));
+    return std::move(canvas);
+  }
+
   // The fused remap below stores to every pixel of each camera's remap grid, so a buffer only has
   // to be cleared outside it. cudaFull0 doubles as the blend destination: a frame that blended
   // into it rewrote it end to end, and the next one has to clear it. The other two are only ever

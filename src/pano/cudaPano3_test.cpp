@@ -42,6 +42,29 @@ using namespace hm;
 
 namespace {
 
+// Whether a stitcher built a lone-tap table. A single-pass blend that has one reads the cameras
+// through their remap maps, and one that has none remaps them first.
+template <class Stitcher>
+bool has_lone_taps(const Stitcher& stitcher) {
+  struct Probe : Stitcher {
+    static bool of(const Stitcher& s) {
+      return (s.*(&Probe::stitch_context_))->cudaBlendLoneTaps != nullptr;
+    }
+  };
+  return Probe::of(stitcher);
+}
+
+// Whether a stitcher has put its remap maps on the device. They go up together, so one tells.
+template <class Stitcher>
+bool has_remap_maps(const Stitcher& stitcher) {
+  struct Probe : Stitcher {
+    static bool of(const Stitcher& s) {
+      return (s.*(&Probe::stitch_context_))->remap_0_x != nullptr;
+    }
+  };
+  return Probe::of(stitcher);
+}
+
 cv::Mat make_identity_map_x(int width, int height) {
   cv::Mat map(height, width, CV_16U);
   for (int y = 0; y < height; ++y) {
@@ -1193,6 +1216,19 @@ TEST(CudaPano3AlphaTest, RejectsOutOfRangeFeather) {
   EXPECT_FALSE(pano.status().ok());
 }
 
+// The field's builder turns the masks down before the constructor uploads a map, so a map that is
+// not 16-bit comes back as its status and no map is left on the device. The uploads used to come
+// first, and a build with assertions aborted on the first camera's column map.
+TEST(CudaPano3AlphaTest, RejectsRemapMapsThatAreNot16Bit) {
+  constexpr int w = 64, h = 16, stride = 32;
+  ControlMasks3 masks = make_strip_masks3(w, h, stride);
+  masks.img0_col.convertTo(masks.img0_col, CV_32F);
+  hm::pano::cuda::CudaStitchPano3<float4, float4> pano(1, BlendSettings::Alpha(0.2f), masks, true, 0, false, false);
+  EXPECT_EQ(pano.status().code(), cudaErrorInvalidValue);
+  EXPECT_NE(pano.status().message().find("CV_16U"), std::string::npos) << pano.status().message();
+  EXPECT_FALSE(has_remap_maps(pano));
+}
+
 // The reference and fused paths share one blend dispatch, so they must agree in alpha mode too.
 TEST(CudaPano3AlphaTest, FusedMatchesReference) {
   constexpr int w = 97, h = 35, stride = 24;
@@ -1305,6 +1341,14 @@ TEST(CudaPano3AlphaTest, MinimizeBlendGuardReadsTheLabelsTheHardBaselineWasBuilt
       make_pattern_image(w, h, 0), make_pattern_image(w, h, 1), make_pattern_image(w, h, 2)};
 
   const BlendSettings blend = BlendSettings::Alpha(0.05f);
+  // The blend it falls back on covers the whole canvas, and reads the cameras the way a blend
+  // that was never asked to minimize does.
+  {
+    hm::pano::cuda::CudaStitchPano3<float4, float4> probe(1, blend, masks, true, 0, /*minimize_blend=*/true);
+    ASSERT_TRUE(probe.status().ok()) << probe.status().message();
+    ASSERT_FALSE(probe.minimizes_blend()) << "the hole was meant to trip the guard";
+    EXPECT_EQ(has_lone_taps(probe), (hm::kStitcherAlphaBlendRemaps<float4, float4>));
+  }
   const cv::Mat full = run_three(masks, blend, false, false, imgs);
   const cv::Mat mini = run_three(masks, blend, true, false, imgs);
   ASSERT_FALSE(full.empty());
@@ -1963,6 +2007,11 @@ struct ScratchWitness : hm::pano::cuda::CudaStitchPano3<uchar4, Compute> {
   bool blend_wrote_scratch() const {
     return this->stitch_context_->blend_wrote_scratch;
   }
+  // A single-pass blend with a lone-tap table reads the cameras through their remap maps. It
+  // remaps nothing, so it clears nothing either.
+  bool reads_through_maps() const {
+    return this->stitch_context_->cudaBlendLoneTaps != nullptr;
+  }
 };
 
 // As check_output_routes_agree_3(), for a pipeline whose canvas is not the compute type: the
@@ -2081,10 +2130,15 @@ void check_converted_routes_agree_3(bool compact_workspace, int batch = 1) {
         const bool in_place =
             compact_workspace && blend.mode == hm::pano::BlendMode::kLaplacian && blend.num_levels > 1;
         std::set<std::string> off_route;
-        const auto note_route = [&](const Stitcher& stitcher, ConvertedRoute route, bool fused_remap) {
-          if (stitcher.blend_wrote_scratch() != (route == ConvertedRoute::kLarger || in_place))
-            off_route.insert(std::string(route_name(route)) + (fused_remap ? ", fused" : ", reference"));
-        };
+        // A frame that remaps clears what the frame before it left in the scratch, so the flag is
+        // that frame's own. One that reads the cameras through their maps clears nothing, and the flag
+        // stays set once a frame has blended there.
+        const auto note_route =
+            [&](const Stitcher& stitcher, ConvertedRoute route, bool fused_remap, bool wrote_before) {
+              const bool wrote = route == ConvertedRoute::kLarger || (wrote_before && stitcher.reads_through_maps());
+              if (stitcher.blend_wrote_scratch() != (wrote || in_place))
+                off_route.insert(std::string(route_name(route)) + (fused_remap ? ", fused" : ", reference"));
+            };
         // Every stitcher stays alive until the comparison, so none inherits another's scratch.
         std::vector<std::unique_ptr<Stitcher>> stitchers;
         for (const ConvertedRoute earlier : routes) {
@@ -2098,9 +2152,9 @@ void check_converted_routes_agree_3(bool compact_workspace, int batch = 1) {
               cv::Mat ignored, result;
               // The earlier frame goes down this remap route after frame 1 and the other after 2.
               run(stitcher, earlier, (earlier_frame == 1) == fused, earlier_frame, &ignored);
-              note_route(stitcher, earlier, (earlier_frame == 1) == fused);
+              note_route(stitcher, earlier, (earlier_frame == 1) == fused, false);
               run(stitcher, later, fused, 0, &result);
-              note_route(stitcher, later, fused);
+              note_route(stitcher, later, fused, earlier == ConvertedRoute::kLarger);
               ASSERT_FALSE(::testing::Test::HasFatalFailure());
               results.push_back(result);
               labels.push_back(

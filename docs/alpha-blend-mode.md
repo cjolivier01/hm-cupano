@@ -104,6 +104,25 @@ four-channel compute, and the two-image kernel takes a single-channel mask and s
 second weight as `1-m`. Normalizing once on the host makes all three consistent and makes the
 kernels' own normalization a no-op.
 
+A pixel with one contributor has to come out of that division at exactly one. The two- and
+three-image kernels' shortcuts and their lone-tap tables take a pixel for one camera's only at
+one, and the three-image kernel asserts, over four channels, that no weight is above it. The
+N-image kernel and its table take any lone positive weight. A weight a float off one can also
+cost an 8-bit canvas a count where a kernel uses it without normalizing, because the store
+truncates. The two-image kernel takes the other weight as `1-m` and never normalizes. Over four
+channels it copies the pixel where the other camera's alpha is zero, so the weight counts only
+where the other camera has data too: under one the result is short of the camera's value unless
+the other camera's term rounds it back, and over one, where `1-m` is negative, it can be short
+where the other camera holds the larger value. Over three channels, with no alpha to go by, it
+blends where the other camera has nothing as well, and there a weight under one always loses the
+count. The three-image kernel normalizes over four channels only; over three a weight under one
+always loses the count. The N-image kernel always normalizes, and a mask of `half` rounds such a
+weight to one.
+`cv::divide` does not promise the one: OpenCV 4.8 on aarch64 returns something else for `x / x`,
+above it or below, for about a third of `x`, and a camera that tapers at its own footprint edge,
+with no other weight there, is such a quotient. `build_weights()` therefore sets those weights to
+one after dividing. An exact divide, numpy's among them, has no need of that.
+
 The field is built once at construction, on the full padded canvas and then cropped. Distance
 transforms are non-local, so building them from a blend-ROI crop would invent a boundary at the
 crop edge.
@@ -184,14 +203,95 @@ extra term is zero, leaving existing callers' ROIs untouched.
 `cupano/feather.py` mirrors the C++ step for step and calls the same `cv2.distanceTransform`.
 `scripts/compare_feather_parity.py --all` checks the two element by element over seven rigs (2, 3
 and 8 cameras, a blanketing third, a grazing zero-weight camera, a coverage hole, the hard
-fallback) and reports bit-identical weights, labels and metadata on all of them. Expect one
-float32 ULP on some fraction of elements on some builds rather than exact equality: OpenCV's
-`DIST_MASK_PRECISE` is not reproducible run to run, so neither side can promise bit-identity.
+fallback) and reports bit-identical weights, labels and metadata on all of them where OpenCV
+divides exactly. Expect a float or two of difference on some builds rather than exact equality:
+OpenCV's `DIST_MASK_PRECISE` is not reproducible run to run, so neither side can promise
+bit-identity, and where `cv::divide` is not correctly rounded (OpenCV 4.8 on aarch64) the
+normalized weights differ from numpy's at many elements. The script takes anything within 2e-7
+and reports it as one ULP.
 `Params::fast` selects the 5x5
 chamfer approximation, which differs between OpenCV builds by up to 3e-04 on its own, so the two
 sides are not comparable there; leave it off when they have to agree. `cupano/pano.py` exposes the
 same choice as `blend_mode="alpha"` plus
 `feather_fraction`.
+
+## Reading the cameras through their maps
+
+Without a pyramid nothing needs a remapped image twice, so a full-canvas alpha blend does not
+remap first. `cudaBatchedAlphaBlendRemapped`, `...Remapped3` and `...RemappedN` take each camera
+as a `RemapSource` - its frames, its two maps, and where its remap grid sits on the canvas - and
+the blend kernel fetches each pixel it needs through the maps. The per-camera remap buffers are
+neither written nor read, and a frame is one kernel launch. The kernel is the same
+`BatchedBlendKernel{,3,N}`, instantiated with `RemapSource` inputs where the other route passes
+pointers. `remapped_pixel()` in `cudaUtils.cuh` follows `BatchedRemapKernelExOffset` branch for
+branch, so the blend computes the same bits from the same pixels.
+
+Outside the seam band one camera has all the weight. Which camera, and which frame position its
+maps give for the pixel, never change from frame to frame, so `cudaLoneTaps()` looks both up once
+at construction into a table of one `int` per canvas pixel (`kNoLoneTap`, `cudaTypes.h`). The
+kernel reads the tap and then the frame pixel it names: two reads, where it would otherwise read
+the weights to find the camera, the camera's two map entries to find the position, and the pixel
+last, each waiting on the one before. A pixel has no tap where no camera has all its weight,
+where that camera's grid does not reach, where the map entry is the unmapped marker, and where a
+coordinate does not fit the tap's 14 bits. A tap that points outside the frame the kernel is
+handed, or at a transparent pixel, is not taken. All of those pixels go by the mask and the maps,
+as the kernel does without a table, so the table changes no pixel. It costs four bytes a canvas
+pixel on the device.
+
+The stitchers take this route when the blend covers the whole canvas and the pixel types are a
+pair the entry points are compiled for (`kAlphaBlendRemaps`, `cudaMat.h`): `uchar4` input over
+`float3`, `float4` or `half3`; `float4` over `float4`; `half4` over `half4`; packed `Rgb10A2`
+over `half4`. The three-camera stitcher has five of the six: it does not link for `uchar4` over
+`float3`. Those come from the CUDA sources, which the HIP build shares, though the route has not
+been built or run there. Other pairs, the Vulkan backend and a minimized blend remap first. A blend that was asked to minimize and found
+no region to minimize covers the whole canvas and takes the route like any other, in all three
+stitchers. In the three-camera stitcher the route stands in for either remap and gives a map
+entry outside the frame the alpha that remap would have: opaque for the reference remap,
+transparent for the fused one.
+
+A stitcher builds the table only where a frame could use it: the blend is a single pass
+(`BlendSettings::is_single_pass()`), it is not minimized, and the pipeline's pixel type - or
+packed `Rgb10A2`, where the pipeline is `half4` - is the input of one of those pairs
+(`kStitcherAlphaBlendRemaps`). A `uchar3` pipeline, a `<half4, float4>` stitcher and every
+stitcher of the Vulkan build have no such pair, build no table and pay nothing for it. Nor is
+there a table for maps that are not as the uploader takes them - `CV_16U`, a camera's two the same
+size, rows in one run of memory - or when the device will not allocate or take the table. That
+stitcher remaps first. (An alpha blend does not get that far with maps that are not `CV_16U`, or
+with a camera's two of different sizes: its weight field is built from the maps before anything
+is uploaded, and the stitcher's status is the builder's refusal. Those two are a one-level
+Laplacian's case.) Its status is still ok, and where no CUDA error was pending the refusal
+leaves none behind for a later call to find; unless it was built quiet the stitcher prints one
+line saying that it goes without the table, since nothing else tells a frame that takes twice as
+long from one that does not. Each constructor asks the device for the table last, after its
+scratch buffers and remap maps, whose allocations it does not check: a device with room for
+everything but the table then refuses the table, which a stitcher can go without, and not a
+buffer it cannot. That holds for what a constructor allocates. A canvas the stitcher allocates
+itself, for a caller that hands `process()` none, is asked for when the frame comes, after the
+table: a device that had room for the table and has none left for that canvas fails the frame
+with an error, where it would have stitched without the table's four bytes a pixel. A frame
+takes the route when the stitcher has a table and the frame's own
+pixel type has a pair. Building the table takes host memory for the length of the constructor: a
+float copy of the mask, four bytes per mask channel and pixel, which is released before the taps
+are worked out, and then five bytes per canvas pixel until the table is on the device.
+
+The result goes where the canvas can take it. A `uchar4` canvas over floating-point compute
+that is the size of the panorama is written by the kernel, each pixel converted as it is stored
+(`cudaBatchedAlphaBlendRemappedToCanvas{,3,N}`), padded rows or not. A canvas of the compute
+type with unpadded rows is written directly too, and that includes one borrowed from the
+workspace. For any other canvas the result is staged in the first scratch buffer - `cudaFull1`
+with two cameras, `cudaFull0` with three, `cudaBlendOut` with N - and copied, unless the canvas
+is itself a view of that buffer: a canvas borrowed from a workspace of another shape, which
+takes a seam image that is not the canvas's size, is returned as it is, as the remap-first route
+returns it. A frame that
+staged or borrowed has written a buffer the remaps fill, and sets `blend_wrote_scratch` so that
+a frame that remaps afterwards clears that buffer first; no other frame on this route writes
+the workspace at all. With N cameras `cudaBlendOut` is a remap buffer only in a compact
+workspace, so only there is the flag set.
+
+A Laplacian of one level has no pyramid either. It is `BatchedBlendKernel{,3,N}` over the hard
+mask, so it takes the same route, and with no seam band every pixel its camera maps has a tap.
+It keeps no remapped frame, so its pyramid dump has to be given the frames; see
+[low-memory stitching](low-memory-stitching.md).
 
 ## Tests
 
@@ -209,3 +309,43 @@ same choice as `blend_mode="alpha"` plus
 - `CudaPano{,3,N}AlphaTest` cover the stitchers end to end: zero feather reproduces the hard seam
   byte for byte, a constant input is preserved exactly, the crossfade is confined to the seam band,
   minimized and full-canvas blends agree, and compact and reference workspaces agree.
+- `//src/pano:blendRemapped_test` builds each stitcher twice and takes the lone-tap table away
+  from one, which sends it down the remap-first route. The two must return the same bytes over
+  three frames, for 2, 3 and N cameras (N from 2 to 8), both three-camera remap routes and a
+  stitcher that alternates them, both workspaces, alpha and a one-level Laplacian, and every
+  pixel pair above that the stitcher links for. The maps are nothing like the identity, with
+  unmapped entries and entries outside the frame; the frames have padded rows, transparent
+  pixels and, where they are floating point, negative zeros that lone taps land on. The
+  stitcher that kept its table must not have remapped a frame and the other must have, and a
+  pair that leaves `kAlphaBlendRemaps` stops the test from building. The comparison also runs
+  on a panorama scaled by `max_output_width` and on a rig that was asked to minimize and could
+  not.
+
+  Further cases swap the table for one that sends every pixel to one frame pixel, which must
+  change the image; check each stitcher's table against the map entries it should hold; send a
+  frame to each kind of canvas after each kind, the workspace of the stitcher with a table
+  poisoned beforehand, so that nothing but a staged or borrowed result may land in it and the
+  stitcher that remaps first has to get the same bytes whatever the frame before left; follow
+  a staged result with a frame that remaps; and check which stitchers have a table at all: none
+  where the blend minimizes, where the pixel types have no pair, or where the maps are not as
+  uploaded. A stitcher that goes without has to say so, in one line and not when it is quiet,
+  and one that has its table has to say nothing. A table the device refuses has to leave no
+  CUDA error behind, and has to leave one that was pending. A canvas borrowed over a seam image
+  wider than it has to come back as the view of the staging buffer that it is, with the bytes
+  of the stitcher that remaps first.
+- `CudaBlendRemappedTest` in `cudaBlend_test` does the same below the stitchers, against
+  `batched_remap_kernel_ex_offset()` followed by the flat blend, for two, three and N cameras
+  (N from 2 to 8), and then with a table of no taps, a table whose taps name a camera the blend
+  does not have, and a table whose taps point somewhere else. The first two must not change a
+  byte and the third must. The masks mix weights whose products a float holds exactly with
+  weights whose products it does not, and the floating-point frames have negative zeros under
+  lone taps. It also checks what the entry points refuse, the lone-camera maps against answers
+  written out by hand for the weights at the edges of the kernels' tests (-0.0, the floats next
+  to one, NaN, a negative weight, a weight above one), and the limits of the table: the 14-bit
+  coordinates, the eight cameras, the grid edges and the unmapped marker.
+- `CudaPanoDumpTest` in `cudaPano_test` compares the pyramid dump that takes frames, file for
+  file, with the dump of a stitcher that remaps first, at one and three levels and a batch of
+  two, and checks what it leaves: the stitcher's table and context where they were after a dump
+  that worked and after one that could not write, the frames that follow unchanged, a borrowed
+  output overwritten, the dump without frames refused until another frame is remapped, and both
+  forms refused in a compact workspace.

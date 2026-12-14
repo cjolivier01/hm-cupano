@@ -45,6 +45,11 @@ struct StitchingContext {
 
   std::unique_ptr<CudaMat<T_compute>> cudaBlendSoftSeam;
   std::unique_ptr<CudaMat<unsigned char>> cudaBlendHardSeam;
+  // The soft-seam mask's lone-tap table (kNoLoneTap, cudaTypes.h). Built when the blend is a
+  // single pass over the whole canvas, which is the blend that can read the cameras through
+  // their remap maps, for the pixel types it can read them in (kStitcherAlphaBlendRemaps), and
+  // null otherwise.
+  std::unique_ptr<CudaMat<int>> cudaBlendLoneTaps;
 
   // Scratch buffers
   std::unique_ptr<CudaMat<T_compute>> cudaFull1;
@@ -57,12 +62,20 @@ struct StitchingContext {
   // cudaFull1 is the one buffer something else does write, end to end: the blend, when its
   // result goes there rather than straight to the canvas (see is_flat_like() and
   // blend_converts_to()), and a compact workspace's Laplacian blend of more than one level in
-  // any case, which runs in place over image 1's pyramid. Set by a frame that did either, and
-  // then the next frame has to clear it. cudaFull2 is only read.
+  // any case, which runs in place over image 1's pyramid. A frame that remaps assigns the flag,
+  // and then the next frame that remaps has to clear the buffer. A frame that reads the cameras
+  // through their maps remaps nothing and clears nothing: it sets the flag when it blends into
+  // the buffer and otherwise leaves it as it found it, so the flag stays set until a frame
+  // remaps. cudaFull2 is only read.
   bool blend_wrote_scratch{false};
 
   // Laplacian Blend Scratch context
   std::unique_ptr<CudaBatchLaplacianBlendContext<BaseScalar_t<T_compute>>> laplacian_blend_context;
+  // The dump that takes frames remaps them into cudaFull1 and cudaFull2 and blends them in a
+  // context of its own, so afterwards level 0 of the pyramid is its frames and every other level,
+  // which is in the context above, the last processed frame's. Set from then until a frame is
+  // remapped again; the dump that takes no frames refuses in between.
+  bool scratch_holds_dumped_frames{false};
 
   // Effective ROI metadata is kept with the scratch buffers so protected compatibility helpers
   // preserve the same minimized semantics as the public process path.
@@ -152,6 +165,7 @@ class CudaStitchPano {
   // A null canvas requests managed output. With compact_workspace or borrow_workspace_output, equal pixel types,
   // and full-canvas soft blending, this is a non-owning view of internal scratch. It remains valid only
   // until the next process call or stitcher destruction. Consume it on the same stream before reuse.
+  // The dump_soft_blend_pyramid() that takes frames counts as a process call: it remaps them into that scratch.
   // Supplied canvases take precedence; other managed-output cases return owned storage.
   // Rgb10A2 inputs fuse unpacking into remapping and require half4 pipeline/compute types.
   // All inputs must remain alive until work on stream completes; calls sharing a stitcher are serialized.
@@ -163,13 +177,40 @@ class CudaStitchPano {
       std::unique_ptr<CudaMat<T_pipeline>>&& canvas,
       bool borrow_workspace_output = false);
 
-  /// Writes every pyramid level of the soft blend to @p directory.
+  /// Writes every pyramid level of the soft blend to @p directory, from what the last frame left
+  /// in the workspace.
   ///
   /// `const` in the sense that it does not change what the next frame produces, not in the sense
   /// that it leaves the workspace alone: the per-frame path never materializes the Laplacian
   /// pyramids, so this rebuilds them into the context's own buffers (allocating them on first
   /// use) before dumping. Serialize it against processing, like the rest of the debug hooks.
+  ///
+  /// A blend that reads the cameras through their remap maps leaves no remapped frames behind,
+  /// so there is no full-resolution level to build the rest from, and this returns an error
+  /// that says so. The overload that takes the frames works on either kind of stitcher. That
+  /// overload leaves its own frames in the remap buffers, so this one also refuses after it,
+  /// until another frame has been remapped.
   CudaStatus dump_soft_blend_pyramid(const std::string& directory, cudaStream_t stream) const;
+
+  /// Writes every pyramid level of the soft blend of these frames to @p directory.
+  ///
+  /// Works on any Laplacian stitcher with a standard workspace. The frames are remapped into the
+  /// scratch buffers and blended from there, as a stitcher without a lone-tap table blends every
+  /// frame, in a blend context made for the dump and freed before this returns. The stitcher's
+  /// own context is not touched: the dump leaves the workspace the size it was, and the next
+  /// frame comes out as it would have.
+  ///
+  /// For what the scratch buffers hold, though, this is a process call. An output borrowed from
+  /// the workspace is one of those buffers and holds the dump's first frame afterwards, not the
+  /// panorama: consume it before dumping. And the dump that takes no frames refuses afterwards,
+  /// until another frame has been remapped. A failure does not change status(). Serialize it
+  /// against processing, like the rest of the debug hooks.
+  template <typename T_input = T_pipeline>
+  CudaStatus dump_soft_blend_pyramid(
+      const CudaMat<T_input>& inputImage1,
+      const CudaMat<T_input>& inputImage2,
+      const std::string& directory,
+      cudaStream_t stream);
 
  protected:
   template <typename T_input>

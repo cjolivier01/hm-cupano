@@ -2,6 +2,7 @@
 
 #include <cupano/gpu/gpu_runtime.h>
 #include <opencv2/opencv.hpp>
+#include <iostream>
 #include <optional>
 #include <vector>
 
@@ -575,6 +576,123 @@ inline constexpr bool kBlendConvertsTo =
 #else
     false;
 #endif
+
+/**
+ * @brief Whether an alpha blend can read `T_input` cameras through their remap maps, and so do
+ *        without remapping them into `T_workspace` buffers first: the `...Remapped` alpha entry
+ *        points.
+ *
+ * Those are compiled from the CUDA sources for the pairs in CUPANO_REMAPPED_ALPHA_PAIRS
+ * (cudaUtils.cuh), which this has to match. Any other pair, and any other backend, remaps into
+ * the workspace and blends that.
+ */
+template <typename T_input, typename T_workspace>
+inline constexpr bool kAlphaBlendRemaps =
+#if GPU_BACKEND_CUDA || GPU_BACKEND_HIP
+    (std::is_same_v<T_input, uchar4> &&
+     (std::is_same_v<T_workspace, float3> || std::is_same_v<T_workspace, float4> ||
+      std::is_same_v<T_workspace, half3>)) ||
+    (std::is_same_v<T_input, float4> && std::is_same_v<T_workspace, float4>) ||
+    (std::is_same_v<T_input, half4> && std::is_same_v<T_workspace, half4>) ||
+    (std::is_same_v<T_input, Rgb10A2> && std::is_same_v<T_workspace, half4>);
+#else
+    false;
+#endif
+
+/**
+ * @brief Whether a <T_pipeline, T_compute> stitcher has any input it could blend that way: frames
+ *        of the pipeline's own pixel type, or packed RGB10 where the pipeline is half4. A
+ *        stitcher that has none builds no lone-tap table, which nothing would read.
+ */
+template <typename T_pipeline, typename T_compute>
+inline constexpr bool kStitcherAlphaBlendRemaps = kAlphaBlendRemaps<T_pipeline, T_compute> ||
+    (std::is_same_v<T_pipeline, half4> && kAlphaBlendRemaps<Rgb10A2, T_compute>);
+
+namespace detail {
+/// Uploads a table of `width` x `height` taps, or returns null when the device will not take it.
+/// The allocation and the copy are checked here, and the CUDA runtime's record of a failure is
+/// cleared: a CudaMat built from a cv::Mat looks at neither result, and an error nobody has read
+/// stays with the thread until the next cudaGetLastError(). That would be the first frame's
+/// remap, which would report it as its own. Where an error was already pending, which is some
+/// earlier call's, nothing is cleared and the thread still has one to report; the runtime keeps
+/// only the latest, so its code may by then be this upload's. The stitchers' constructors ask for
+/// their scratch buffers and remap maps before the table and look at none of those results.
+inline std::unique_ptr<CudaMat<int>> upload_tap_table(const int* taps, int width, int height) {
+  const bool clean = cudaPeekAtLastError() == cudaSuccess;
+  const cv::Mat host(height, width, CV_32S, const_cast<int*>(taps));
+  auto table = std::make_unique<CudaMat<int>>(host, /*copy=*/false);
+  if (table->is_valid() &&
+      cudaMemcpy(table->data(), taps, host.total() * sizeof(int), cudaMemcpyHostToDevice) == cudaSuccess)
+    return table;
+  if (clean)
+    (void)cudaGetLastError();
+  return nullptr;
+}
+} // namespace detail
+
+/// Says, unless `quiet`, that a stitcher goes without a tap table it would have used. Its frames
+/// then take the route that needs none, which is slower, and nothing else would say why. `size` is
+/// the table's, which is that of the seam image it is built over.
+inline void note_missing_tap_table(const char* stitcher, const char* table, cv::Size size, bool quiet) {
+  if (!quiet)
+    std::cout << stitcher << ": no " << table << " table (" << size.width << "x" << size.height << ", "
+              << static_cast<size_t>(size.area()) * sizeof(int)
+              << " bytes): the device did not give it, or this stitcher's maps cannot give one; frames take "
+              << "the slower route that needs none" << std::endl;
+}
+
+/**
+ * @brief Uploads the lone-tap table (kNoLoneTap, cudaTypes.h) of a soft-seam mask over cameras
+ *        with these remap maps.
+ *
+ * @param device_mask  The mask as it is uploaded, in the scalar depth the blend kernels read.
+ * @param lone_cameras One of cudaLoneCameraMap(), ...3() and ...N(), as (weights, pixels).
+ * @param remap_x,remap_y Each camera's maps as they are uploaded, in the order the blend takes the
+ *                     cameras: CV_16U, a camera's two the same size, and each one run of rows,
+ *                     which is how the uploader copies them.
+ * @param positions    Where each camera's remap grid sits on the canvas the mask covers.
+ * @return The table, or null where there is none to be had: maps that are not as above, or a
+ *         table the device would not allocate or take. A stitcher without a table remaps each
+ *         camera into its buffer first, which needs none. The device's refusal is not thrown,
+ *         and where no CUDA error was pending before it, it leaves none for a later call to find
+ *         (detail::upload_tap_table()); the stitchers say that they go without
+ *         (note_missing_tap_table()). They ask for the table after the scratch buffers and remap
+ *         maps they allocate at construction, whose results they do not check, so that a device
+ *         with room for all but the table refuses the table and not a scratch buffer or a map. The
+ *         host arrays the table is built in are allocated as any other, and a host out of memory
+ *         throws.
+ */
+template <typename LoneCameras>
+inline std::unique_ptr<CudaMat<int>> upload_lone_taps(
+    const cv::Mat& device_mask,
+    LoneCameras&& lone_cameras,
+    const std::vector<cv::Mat>& remap_x,
+    const std::vector<cv::Mat>& remap_y,
+    const std::vector<cv::Point>& positions) {
+  if (remap_x.size() != remap_y.size() || remap_x.size() != positions.size())
+    return nullptr;
+  std::vector<HostRemapMaps> cameras;
+  for (size_t i = 0; i < remap_x.size(); ++i) {
+    const cv::Mat& x = remap_x[i];
+    const cv::Mat& y = remap_y[i];
+    if (x.type() != CV_16U || y.type() != CV_16U || x.size() != y.size() || !x.isContinuous() || !y.isContinuous())
+      return nullptr;
+    cameras.push_back(
+        HostRemapMaps{
+            x.ptr<unsigned short>(), y.ptr<unsigned short>(), positions[i].x, positions[i].y, x.cols, x.rows});
+  }
+  // Widening is exact, so these are the values a kernel sees when it casts a weight to float.
+  cv::Mat weights;
+  device_mask.convertTo(weights, CV_32F);
+  const std::vector<unsigned char> lone = lone_cameras(weights.ptr<float>(), weights.total());
+  const int width = weights.cols;
+  const int height = weights.rows;
+  // Four bytes a mask channel and pixel on the host, not needed while the table is built.
+  weights.release();
+  const std::vector<int> taps =
+      cudaLoneTaps(lone.data(), width, height, cameras.data(), static_cast<int>(cameras.size()));
+  return detail::upload_tap_table(taps.data(), width, height);
+}
 
 /**
  * @brief Whether such a blend over `workspace` can write `canvas`: a pixel type it converts to,

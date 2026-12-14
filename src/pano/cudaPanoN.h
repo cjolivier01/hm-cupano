@@ -44,8 +44,11 @@ struct StitchingContextN {
   // cudaFull[0] is the one buffer something else can write, end to end, and only in a compact
   // workspace: the blend, when its result goes to cudaBlendOut - which is cudaFull[0] there -
   // rather than straight to the canvas, and a Laplacian blend of more than one level in any
-  // case, which runs in place over image 0's pyramid. Set by a frame that did either, and then
-  // the next frame has to clear it. The other buffers are only read.
+  // case, which runs in place over image 0's pyramid. A frame that remaps assigns the flag, and
+  // then the next frame that remaps has to clear the buffer. A frame that reads the cameras
+  // through their maps remaps nothing and clears nothing: it sets the flag when it blends into
+  // the buffer and otherwise leaves it as it found it, so the flag stays set until a frame
+  // remaps. The other buffers are only read.
   bool blend_wrote_scratch{false};
   // Cached raw pointers to cudaFull buffers for blending (length N).
   std::vector<const BaseScalar_t<T_compute>*> cudaFull_raw;
@@ -53,6 +56,11 @@ struct StitchingContextN {
   std::unique_ptr<CudaMat<T_compute>> cudaBlendOut;
   // Soft seam mask: [H x W x N] base scalars (not batched)
   std::unique_ptr<BaseScalar_t<T_compute>, CudaFreeDeleter<BaseScalar_t<T_compute>>> cudaBlendSoftSeam;
+  // That mask's lone-tap table (kNoLoneTap, cudaTypes.h). Built when the blend is a single pass
+  // over the whole canvas, which is the blend that can read the cameras through their remap
+  // maps, for the pixel types it can read them in (kStitcherAlphaBlendRemaps), and null
+  // otherwise.
+  std::unique_ptr<CudaMat<int>> cudaBlendLoneTaps;
 
   using BlendContextVariant = std::variant<
       std::monostate,
@@ -177,6 +185,16 @@ class CudaStitchPanoN {
       const cv::Point& blend_origin,
       BaseScalar_t<T_compute>* out,
       CudaMat<T_pipeline>* canvas = nullptr);
+
+  // The alpha blend over the whole canvas with each camera read through its remap maps instead
+  // of remapped first: one kernel, and no remap buffer written or read. cudaBlendOut serves only
+  // as the result's staging buffer when the canvas cannot take it directly. For the pixel types
+  // kAlphaBlendRemaps names, and N cameras exactly.
+  template <typename T_input, int N>
+  CudaStatus blend_alpha_remapped(
+      const std::vector<const CudaMat<T_input>*>& inputs,
+      CudaMat<T_pipeline>& canvas,
+      cudaStream_t stream);
 
  protected:
   // Protected as in CudaStitchPano, so that a test can read the workspace's state through a

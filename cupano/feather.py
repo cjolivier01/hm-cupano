@@ -244,6 +244,8 @@ def build_weights(
     # two-image kernel synthesizes the second weight as 1-m and never normalizes at all.
     total = planes.sum(axis=2)
     divisor = np.where(total == 0.0, 1.0, total).astype(np.float32)
+    # numpy divides exactly, so a pixel's only contributor gets exactly one. cv::divide does not
+    # in every OpenCV build, so featherMask.cpp sets that weight after dividing.
     planes /= divisor[..., None]
 
     result.weights = planes

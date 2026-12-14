@@ -406,16 +406,21 @@ __global__ void BatchedComputeLaplacianKernel(
 //
 // OUT is where the result goes: `T*` for a flat buffer like the inputs, which may be one of them,
 // or a CudaSurface for the caller's canvas; see store_pixel_as().
-template <typename T, typename F_T, int CHANNELS, typename OUT = T*>
+//
+// IN is what the three images are: `const T*` for flat buffers, or RemapSource for cameras that
+// are remapped as they are read; see remapped_pixel(). Each load below then has two forms that
+// produce the same pixel, and everything computed from the pixels is shared.
+template <typename T, typename F_T, int CHANNELS, typename OUT = T*, typename IN = const T*>
 __global__ void BatchedBlendKernel3(
-    const T* lap1,
-    const T* lap2,
-    const T* lap3,
+    const typename NotDeduced<IN>::type lap1,
+    const typename NotDeduced<IN>::type lap2,
+    const typename NotDeduced<IN>::type lap3,
     const T* __restrict__ mask, // [H×W×3], single (non‐batched) mask
     OUT blended, // output [batch × H × W × channels], or a canvas
     int width,
     int height,
-    int batchSize) {
+    int batchSize,
+    const int* __restrict__ loneTaps = nullptr) {
   constexpr int channels = CHANNELS;
   int b = blockIdx.z;
   if (b >= batchSize)
@@ -427,14 +432,56 @@ __global__ void BatchedBlendKernel3(
     return;
 
   int imageSize = width * height * channels;
-  const T* lap1Image = lap1 + b * imageSize;
-  const T* lap2Image = lap2 + b * imageSize;
-  const T* lap3Image = lap3 + b * imageSize;
+  const T* lap1Image = nullptr;
+  const T* lap2Image = nullptr;
+  const T* lap3Image = nullptr;
+  if constexpr (IsFlatInput<IN>::value) {
+    lap1Image = lap1 + b * imageSize;
+    lap2Image = lap2 + b * imageSize;
+    lap3Image = lap3 + b * imageSize;
+  }
   const T* maskImage = mask + (y * width + x) * 3; // 3 weights per pixel
   // A canvas is addressed by pixel rather than through a pointer; see store_pixel_as().
   T* blendImage = nullptr;
   if constexpr (IsFlatOutput<OUT>::value) {
     blendImage = blended + b * imageSize;
+  }
+
+  // Cameras that are gathered come with a lone-tap table (kNoLoneTap, cudaTypes.h). A tap says
+  // the mask gives one camera all the weight here, which is the case the shortcut below answers
+  // with that camera's pixel, and where in the camera's frame the maps put the pixel: this reads
+  // the tap and that pixel, and neither the three weights nor the maps. Anything else is left to
+  // the code below, which goes by the mask and the maps as it always has - no tap, a tap that
+  // points outside the frame, and a transparent pixel, which has to pick another camera.
+  if constexpr (!IsFlatInput<IN>::value) {
+    const int tap = loneTaps[y * width + x];
+    if (tap >= 0) {
+      // No frames unless the tap names one of the three, and then lone_tap_pixel() reads nothing.
+      CudaSurface<typename RemapPixelOf<IN>::type> frames{};
+      if (lone_tap_camera(tap) == 0) {
+        frames = lap1.src;
+      } else if (lone_tap_camera(tap) == 1) {
+        frames = lap2.src;
+      } else if (lone_tap_camera(tap) == 2) {
+        frames = lap3.src;
+      }
+      Pixel<T, CHANNELS> p;
+      if (lone_tap_pixel<T, CHANNELS>(frames, tap, b, p)) {
+        bool whole = true;
+        if constexpr (channels == 4) {
+          whole = static_cast<F_T>(p[3]) > static_cast<F_T>(0);
+        }
+        if (whole) {
+          const Pixel<T, CHANNELS> sole = sole_pixel<T, F_T, CHANNELS>(p);
+          if constexpr (IsFlatOutput<OUT>::value) {
+            store_pixel<T, CHANNELS>(blendImage + (y * width + x) * channels, sole);
+          } else {
+            store_pixel_as(blended, b, x, y, sole);
+          }
+          return;
+        }
+      }
+    }
   }
 
   // Fetch mask weights (cast to F_T)
@@ -469,16 +516,33 @@ __global__ void BatchedBlendKernel3(
   {
     const F_T zero = static_cast<F_T>(0);
     const F_T one = static_cast<F_T>(1);
+    // The image itself where there is a buffer to compare with the output; a camera that is
+    // gathered is told apart by number, and each one gathered in a branch of its own: taking the
+    // address of a kernel parameter would move all three out of parameter space into the
+    // thread's local memory.
     const T* only = nullptr;
+    int soleCamera = -1;
     if (m1 == one && m2 == zero && m3 == zero) {
       only = lap1Image;
+      soleCamera = 0;
     } else if (m1 == zero && m2 == one && m3 == zero) {
       only = lap2Image;
+      soleCamera = 1;
     } else if (m1 == zero && m2 == zero && m3 == one) {
       only = lap3Image;
+      soleCamera = 2;
     }
-    if (only) {
-      const Pixel<T, CHANNELS> p = load_pixel<T, CHANNELS>(only + idx);
+    if (IsFlatInput<IN>::value ? only != nullptr : soleCamera >= 0) {
+      Pixel<T, CHANNELS> p;
+      if constexpr (IsFlatInput<IN>::value) {
+        p = load_pixel<T, CHANNELS>(only + idx);
+      } else if (soleCamera == 0) {
+        p = remapped_pixel<T, CHANNELS>(lap1, b, x, y);
+      } else if (soleCamera == 1) {
+        p = remapped_pixel<T, CHANNELS>(lap2, b, x, y);
+      } else {
+        p = remapped_pixel<T, CHANNELS>(lap3, b, x, y);
+      }
       bool whole = true;
       if constexpr (channels == 4) {
         whole = static_cast<F_T>(p[3]) > zero;
@@ -522,16 +586,39 @@ __global__ void BatchedBlendKernel3(
   // two unless a floating-point frame holds one. The contextless Laplacian entry point passes
   // signed data and then reconstructs it through a sum that returns the same bits for either
   // zero.
+  //
+  // A camera that is gathered has no alpha to read on its own - the whole pixel comes through the
+  // maps or none of it does - so a weighted one is gathered here, once, and kept for the sum.
+  Pixel<T, CHANNELS> g1 = zero_pixel();
+  Pixel<T, CHANNELS> g2 = zero_pixel();
+  Pixel<T, CHANNELS> g3 = zero_pixel();
+  if constexpr (!IsFlatInput<IN>::value) {
+    if (m1 != static_cast<F_T>(0))
+      g1 = remapped_pixel<T, CHANNELS>(lap1, b, x, y);
+    if (m2 != static_cast<F_T>(0))
+      g2 = remapped_pixel<T, CHANNELS>(lap2, b, x, y);
+    if (m3 != static_cast<F_T>(0))
+      g3 = remapped_pixel<T, CHANNELS>(lap3, b, x, y);
+  }
   if constexpr (channels == 4) {
     // An image whose alpha is zero here is invalid and loses its mask weight; the survivors are
     // then renormalized. One scalar alpha per weighted contributor, so one that fails the test
     // never has its colour loaded at all.
-    if (m1 != static_cast<F_T>(0) && lap1Image[idx + 3] == static_cast<T>(0))
-      m1 = static_cast<F_T>(0);
-    if (m2 != static_cast<F_T>(0) && lap2Image[idx + 3] == static_cast<T>(0))
-      m2 = static_cast<F_T>(0);
-    if (m3 != static_cast<F_T>(0) && lap3Image[idx + 3] == static_cast<T>(0))
-      m3 = static_cast<F_T>(0);
+    if constexpr (IsFlatInput<IN>::value) {
+      if (m1 != static_cast<F_T>(0) && lap1Image[idx + 3] == static_cast<T>(0))
+        m1 = static_cast<F_T>(0);
+      if (m2 != static_cast<F_T>(0) && lap2Image[idx + 3] == static_cast<T>(0))
+        m2 = static_cast<F_T>(0);
+      if (m3 != static_cast<F_T>(0) && lap3Image[idx + 3] == static_cast<T>(0))
+        m3 = static_cast<F_T>(0);
+    } else {
+      if (m1 != static_cast<F_T>(0) && g1[3] == static_cast<T>(0))
+        m1 = static_cast<F_T>(0);
+      if (m2 != static_cast<F_T>(0) && g2[3] == static_cast<T>(0))
+        m2 = static_cast<F_T>(0);
+      if (m3 != static_cast<F_T>(0) && g3[3] == static_cast<T>(0))
+        m3 = static_cast<F_T>(0);
+    }
     assert(m1 >= 0 && m1 <= 1);
     assert(m2 >= 0 && m2 <= 1);
     assert(m3 >= 0 && m3 <= 1);
@@ -546,25 +633,47 @@ __global__ void BatchedBlendKernel3(
       // This matches the 2-image behavior in cudaBlend.cu (transparent pixels lose regardless of mask).
       // The three alphas are compared as scalars and only the winner is loaded whole: this is the
       // rare branch, and holding three pixels for it would cost every thread the registers.
-      const T a1 = lap1Image[idx + 3];
-      const T a2 = lap2Image[idx + 3];
-      const T a3 = lap3Image[idx + 3];
-      const T* srcImage = nullptr;
-      T amax = static_cast<T>(0);
-      if (a1 > amax) {
-        amax = a1;
-        srcImage = lap1Image;
+      if constexpr (IsFlatInput<IN>::value) {
+        const T a1 = lap1Image[idx + 3];
+        const T a2 = lap2Image[idx + 3];
+        const T a3 = lap3Image[idx + 3];
+        const T* srcImage = nullptr;
+        T amax = static_cast<T>(0);
+        if (a1 > amax) {
+          amax = a1;
+          srcImage = lap1Image;
+        }
+        if (a2 > amax) {
+          amax = a2;
+          srcImage = lap2Image;
+        }
+        if (a3 > amax) {
+          amax = a3;
+          srcImage = lap3Image;
+        }
+        // Copy the whole pixel (RGBA) from the chosen contributor, or zero if all are invalid.
+        outPix = srcImage ? load_pixel<T, CHANNELS>(srcImage + idx) : zero_pixel();
+      } else {
+        // The same choice over gathered pixels: every camera is read here, weighted or not, and
+        // the first of the highest alpha above zero is the one kept.
+        outPix = zero_pixel();
+        T amax = static_cast<T>(0);
+        const Pixel<T, CHANNELS> f1 = remapped_pixel<T, CHANNELS>(lap1, b, x, y);
+        if (f1[3] > amax) {
+          amax = f1[3];
+          outPix = f1;
+        }
+        const Pixel<T, CHANNELS> f2 = remapped_pixel<T, CHANNELS>(lap2, b, x, y);
+        if (f2[3] > amax) {
+          amax = f2[3];
+          outPix = f2;
+        }
+        const Pixel<T, CHANNELS> f3 = remapped_pixel<T, CHANNELS>(lap3, b, x, y);
+        if (f3[3] > amax) {
+          amax = f3[3];
+          outPix = f3;
+        }
       }
-      if (a2 > amax) {
-        amax = a2;
-        srcImage = lap2Image;
-      }
-      if (a3 > amax) {
-        amax = a3;
-        srcImage = lap3Image;
-      }
-      // Copy the whole pixel (RGBA) from the chosen contributor, or zero if all are invalid.
-      outPix = srcImage ? load_pixel<T, CHANNELS>(srcImage + idx) : zero_pixel();
       if constexpr (IsFlatOutput<OUT>::value) {
         store_pixel<T, CHANNELS>(blendImage + idx, outPix);
       } else {
@@ -574,9 +683,20 @@ __global__ void BatchedBlendKernel3(
     }
   }
 
-  const Pixel<T, CHANNELS> q1 = (m1 != static_cast<F_T>(0)) ? load_pixel<T, CHANNELS>(lap1Image + idx) : zero_pixel();
-  const Pixel<T, CHANNELS> q2 = (m2 != static_cast<F_T>(0)) ? load_pixel<T, CHANNELS>(lap2Image + idx) : zero_pixel();
-  const Pixel<T, CHANNELS> q3 = (m3 != static_cast<F_T>(0)) ? load_pixel<T, CHANNELS>(lap3Image + idx) : zero_pixel();
+  // A weighted image's pixel: read from its buffer, or the one gathered above. A camera the alpha
+  // test took the weight from is a zero pixel here, as it is there. The three are initialized
+  // with their pixels, not assigned them afterwards: a pixel of byte channels that is assigned
+  // whole is kept packed in a register and taken apart again for the sum.
+  const auto weighted_pixel = [](const T* image, int at, const Pixel<T, CHANNELS>& gathered) {
+    if constexpr (IsFlatInput<IN>::value) {
+      return load_pixel<T, CHANNELS>(image + at);
+    } else {
+      return gathered;
+    }
+  };
+  const Pixel<T, CHANNELS> q1 = (m1 != static_cast<F_T>(0)) ? weighted_pixel(lap1Image, idx, g1) : zero_pixel();
+  const Pixel<T, CHANNELS> q2 = (m2 != static_cast<F_T>(0)) ? weighted_pixel(lap2Image, idx, g2) : zero_pixel();
+  const Pixel<T, CHANNELS> q3 = (m3 != static_cast<F_T>(0)) ? weighted_pixel(lap3Image, idx, g3) : zero_pixel();
 
   // Color channels (0..2) use m1/m2/m3; alpha is handled separately below.
   constexpr int blend_channels = channels < 3 ? channels : 3;
@@ -1997,3 +2117,93 @@ INSTANTIATE_CUDA_BATCHED_ALPHA_BLEND_TO_CANVAS3(float, uchar4)
 INSTANTIATE_CUDA_BATCHED_ALPHA_BLEND_TO_CANVAS3(__half, uchar4)
 
 #undef INSTANTIATE_CUDA_BATCHED_ALPHA_BLEND_TO_CANVAS3
+
+// -----------------------------------------------------------------------------
+// The alpha composite over cameras that are remapped as they are read; see remapped_pixel().
+// -----------------------------------------------------------------------------
+template <typename T_in, typename T_compute, typename F_T>
+cudaError_t cudaBatchedAlphaBlendRemapped3(
+    const RemapSource<T_in>& image1,
+    const RemapSource<T_in>& image2,
+    const RemapSource<T_in>& image3,
+    const BaseScalar_t<T_compute>* d_mask,
+    const int* d_loneTaps,
+    BaseScalar_t<T_compute>* d_output,
+    int imageWidth,
+    int imageHeight,
+    int batchSize,
+    cudaStream_t stream) {
+  using T = BaseScalar_t<T_compute>;
+  constexpr int kChannels = static_cast<int>(sizeof(T_compute) / sizeof(T));
+  if (!remap_source_is_valid(image1) || !remap_source_is_valid(image2) || !remap_source_is_valid(image3))
+    return cudaErrorInvalidValue;
+  if (!d_mask || !d_loneTaps || !d_output || imageWidth <= 0 || imageHeight <= 0 || batchSize <= 0)
+    return cudaErrorInvalidValue;
+
+  dim3 block(32, 4);
+  dim3 grid((imageWidth + block.x - 1) / block.x, (imageHeight + block.y - 1) / block.y, batchSize);
+  BatchedBlendKernel3<T, F_T, kChannels, T*, RemapSource<T_in>><<<grid, block, 0, stream>>>(
+      image1, image2, image3, d_mask, d_output, imageWidth, imageHeight, batchSize, d_loneTaps);
+  CUDA_CHECK(cudaGetLastError());
+  return cudaSuccess;
+}
+
+template <typename T_in, typename T_compute, typename T_out, typename F_T>
+cudaError_t cudaBatchedAlphaBlendRemappedToCanvas3(
+    const RemapSource<T_in>& image1,
+    const RemapSource<T_in>& image2,
+    const RemapSource<T_in>& image3,
+    const BaseScalar_t<T_compute>* d_mask,
+    const int* d_loneTaps,
+    const CudaSurface<T_out>& canvas,
+    int imageWidth,
+    int imageHeight,
+    int batchSize,
+    cudaStream_t stream) {
+  using T = BaseScalar_t<T_compute>;
+  constexpr int kChannels = static_cast<int>(sizeof(T_compute) / sizeof(T));
+  if (!remap_source_is_valid(image1) || !remap_source_is_valid(image2) || !remap_source_is_valid(image3))
+    return cudaErrorInvalidValue;
+  if (!d_mask || !d_loneTaps || batchSize <= 0)
+    return cudaErrorInvalidValue;
+  if (!canvas_fits(canvas, imageWidth, imageHeight))
+    return cudaErrorInvalidValue;
+
+  dim3 block(32, 4);
+  dim3 grid((imageWidth + block.x - 1) / block.x, (imageHeight + block.y - 1) / block.y, batchSize);
+  BatchedBlendKernel3<T, F_T, kChannels, CudaSurface<T_out>, RemapSource<T_in>><<<grid, block, 0, stream>>>(
+      image1, image2, image3, d_mask, canvas, imageWidth, imageHeight, batchSize, d_loneTaps);
+  CUDA_CHECK(cudaGetLastError());
+  return cudaSuccess;
+}
+
+#define INSTANTIATE_ALPHA_BLEND_REMAPPED3(T_in, T_compute)                     \
+  template cudaError_t cudaBatchedAlphaBlendRemapped3<T_in, T_compute, float>( \
+      const RemapSource<T_in>&,                                                \
+      const RemapSource<T_in>&,                                                \
+      const RemapSource<T_in>&,                                                \
+      const BaseScalar_t<T_compute>*,                                          \
+      const int*,                                                              \
+      BaseScalar_t<T_compute>*,                                                \
+      int,                                                                     \
+      int,                                                                     \
+      int,                                                                     \
+      cudaStream_t);
+#define INSTANTIATE_ALPHA_BLEND_REMAPPED_TO_CANVAS3(T_in, T_compute)                           \
+  template cudaError_t cudaBatchedAlphaBlendRemappedToCanvas3<T_in, T_compute, uchar4, float>( \
+      const RemapSource<T_in>&,                                                                \
+      const RemapSource<T_in>&,                                                                \
+      const RemapSource<T_in>&,                                                                \
+      const BaseScalar_t<T_compute>*,                                                          \
+      const int*,                                                                              \
+      const CudaSurface<uchar4>&,                                                              \
+      int,                                                                                     \
+      int,                                                                                     \
+      int,                                                                                     \
+      cudaStream_t);
+
+CUPANO_REMAPPED_ALPHA_PAIRS(INSTANTIATE_ALPHA_BLEND_REMAPPED3)
+CUPANO_REMAPPED_ALPHA_CANVAS_PAIRS(INSTANTIATE_ALPHA_BLEND_REMAPPED_TO_CANVAS3)
+
+#undef INSTANTIATE_ALPHA_BLEND_REMAPPED_TO_CANVAS3
+#undef INSTANTIATE_ALPHA_BLEND_REMAPPED3

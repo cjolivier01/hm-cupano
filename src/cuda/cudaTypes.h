@@ -2,7 +2,9 @@
 
 #include <cupano/gpu/gpu_runtime.h>
 
+#include <cstddef>
 #include <cstdint>
+#include <vector>
 
 /*----------------------------------------------------------------------------
   Additional vector types for half (float16), USHORT, and bfloat16.
@@ -244,6 +246,129 @@ inline __device__ const T* surface_ptr(const CudaSurface<T>& surf, int batch_nr,
 template <typename T>
 inline size_t total_size(const CudaSurface<T>& surface, int batch_size = 1) {
   return surface.pitch * surface.height * batch_size;
+}
+
+/**
+ * @brief A camera as a soft-seam remap reads it: its frames, its maps, and where its remap grid
+ *        sits on the canvas. Small enough to pass to a kernel by value.
+ *
+ * `outsideAlpha` is the alpha a four-channel pixel gets where its map entry points outside the
+ * frame without being the unmapped marker: 255 from batched_remap_kernel_ex_offset(), 0 from the
+ * three-camera fused remap. An unmapped pixel is transparent either way, and so is every pixel
+ * outside the grid.
+ */
+template <typename T>
+struct RemapSource final {
+  CudaSurface<T> src;
+  const unsigned short* mapX;
+  const unsigned short* mapY;
+  int offsetX;
+  int offsetY;
+  int remapW;
+  int remapH;
+  int outsideAlpha;
+};
+
+/// N cameras for an N-camera kernel, by value: no table to upload, and none to keep alive.
+template <typename T, int N_IMAGES>
+struct RemapSources final {
+  RemapSource<T> image[N_IMAGES];
+};
+
+/**
+ * @brief What a lone-camera map holds where no one camera has all of a pixel's weight.
+ *
+ * A lone-camera map is a byte for each pixel of a blend mask: the camera that has all the weight
+ * there, counted from zero, or this. A seam mask gives one camera all the weight over most of a
+ * canvas - everywhere outside the seam bands. cudaLoneCameraMap(), ...3() and ...N() build the
+ * map with the test the blend kernel applies to the weights themselves, so it says nothing the
+ * mask does not. It stays on the host: what a kernel reads is the lone-tap table made from it.
+ */
+constexpr unsigned char kNoLoneCamera = 255;
+
+/**
+ * @brief What a lone-tap table holds where a blend has to work the pixel out for itself.
+ *
+ * A lone tap is one int for a canvas pixel that a single camera has all the weight of: which
+ * camera, and the position in its frame that its remap maps give for that pixel. Neither changes
+ * from frame to frame, so cudaLoneTaps() looks both up once. A blend over cameras that are
+ * remapped as they are read (RemapSource) then reads the tap and the frame pixel it names, where
+ * it would have read the weights to find the camera, the camera's two map entries to find the
+ * position, and the pixel last, each read waiting on the one before.
+ *
+ * The table says nothing the mask and the maps do not, and a kernel takes a tap only for what it
+ * can check: it compares the position with the frame it is handed and, where the position is
+ * outside or there is no tap, goes by the mask and the maps as it would without the table.
+ *
+ * Bits 0-13 hold the frame column, bits 14-27 the row, bits 28-30 the camera, and bit 31 is
+ * clear; kNoLoneTap is negative.
+ */
+constexpr int kNoLoneTap = -1;
+constexpr int kLoneTapCoordBits = 14;
+constexpr int kLoneTapCoordLimit = 1 << kLoneTapCoordBits;
+constexpr int kLoneTapCameraLimit = 8;
+
+inline __host__ __device__ int lone_tap(int camera, int srcX, int srcY) {
+  return (camera << (2 * kLoneTapCoordBits)) | (srcY << kLoneTapCoordBits) | srcX;
+}
+inline __host__ __device__ int lone_tap_camera(int tap) {
+  return tap >> (2 * kLoneTapCoordBits);
+}
+inline __host__ __device__ int lone_tap_x(int tap) {
+  return tap & (kLoneTapCoordLimit - 1);
+}
+inline __host__ __device__ int lone_tap_y(int tap) {
+  return (tap >> kLoneTapCoordBits) & (kLoneTapCoordLimit - 1);
+}
+
+/// A camera's remap maps as the host holds them, and where its remap grid sits on the canvas.
+struct HostRemapMaps final {
+  const unsigned short* mapX;
+  const unsigned short* mapY;
+  int offsetX;
+  int offsetY;
+  int remapW;
+  int remapH;
+};
+
+/**
+ * @brief The lone-tap table (kNoLoneTap) of a blend mask over cameras that are remapped as they
+ *        are read.
+ *
+ * A pixel gets a tap where the lone-camera map names a camera, the pixel is on that camera's
+ * remap grid, and the map entry there is a position the tap has the bits for. Everything else is
+ * kNoLoneTap, the unmapped marker included: those are the pixels a blend works out from the mask.
+ *
+ * @param loneCamera cudaLoneCameraMap(), ...3() or ...N() of the mask, [height x width].
+ * @param cameras    The maps the blend's RemapSources will carry, in the same order.
+ * @param numCameras How many, at most kLoneTapCameraLimit.
+ */
+inline std::vector<int> cudaLoneTaps(
+    const unsigned char* loneCamera,
+    int width,
+    int height,
+    const HostRemapMaps* cameras,
+    int numCameras) {
+  std::vector<int> taps(static_cast<size_t>(width) * height, kNoLoneTap);
+  for (int y = 0; y < height; ++y) {
+    for (int x = 0; x < width; ++x) {
+      const size_t pixel = static_cast<size_t>(y) * width + x;
+      const int camera = loneCamera[pixel];
+      if (camera >= numCameras || camera >= kLoneTapCameraLimit)
+        continue;
+      const HostRemapMaps& maps = cameras[camera];
+      const int rx = x - maps.offsetX;
+      const int ry = y - maps.offsetY;
+      if (rx < 0 || ry < 0 || rx >= maps.remapW || ry >= maps.remapH)
+        continue;
+      const size_t entry = static_cast<size_t>(ry) * maps.remapW + rx;
+      const int srcX = maps.mapX[entry];
+      const int srcY = maps.mapY[entry];
+      if (srcX < kLoneTapCoordLimit && srcY < kLoneTapCoordLimit)
+        taps[pixel] = lone_tap(camera, srcX, srcY);
+    }
+  }
+  return taps;
 }
 
 /**

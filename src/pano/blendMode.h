@@ -74,6 +74,12 @@ struct BlendSettings {
     return mode != BlendMode::kHardSeam;
   }
 
+  /// True when the whole blend is one kernel over the full-resolution images: the alpha crossfade,
+  /// and a Laplacian of one level, which has no pyramid and is that same kernel over a hard mask.
+  constexpr bool is_single_pass() const {
+    return mode == BlendMode::kAlpha || (mode == BlendMode::kLaplacian && num_levels == 1);
+  }
+
   /// Number of pyramid levels the blend ROI must account for. Alpha and hard seam are pointwise.
   constexpr int roi_levels() const {
     return mode == BlendMode::kLaplacian ? num_levels : 0;

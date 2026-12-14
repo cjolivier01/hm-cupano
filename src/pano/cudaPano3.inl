@@ -135,6 +135,101 @@ CudaStatusOr<bool> blend_soft(
   return canvas_holds_result;
 }
 
+// A blend that is one pass over the whole canvas - alpha, or a Laplacian of one level - can read
+// each camera through its remap maps instead of remapping it first: one kernel, a single camera
+// read at every pixel outside the seam bands, and no remap buffer written or read. The
+// lone-tap table is built for exactly those blends. Shared by the reference and fused
+// three-image paths.
+template <typename T_pipeline, typename T_compute, typename T_input>
+bool alpha_blend_remaps(const StitchingContext3<T_pipeline, T_compute>& stitch_context) {
+  return kAlphaBlendRemaps<T_input, T_compute> && stitch_context.cudaBlendLoneTaps != nullptr;
+}
+
+// `outside_alpha` is what tells the two remaps apart; see RemapSource. cudaFull0 serves only as
+// the result's staging buffer when the canvas cannot take it directly, and is then a buffer the
+// blend wrote.
+template <typename T_pipeline, typename T_compute, typename T_input>
+CudaStatus blend_alpha_remapped(
+    StitchingContext3<T_pipeline, T_compute>& stitch_context,
+    const CanvasManager3& canvas_manager,
+    const std::array<const CudaMat<T_input>*, 3>& inputs,
+    int outside_alpha,
+    CudaMat<T_pipeline>& canvas,
+    cudaStream_t stream) {
+  if constexpr (kAlphaBlendRemaps<T_input, T_compute>) {
+    const std::array<const CudaMat<uint16_t>*, 3> remap_x = {
+        stitch_context.remap_0_x.get(), stitch_context.remap_1_x.get(), stitch_context.remap_2_x.get()};
+    const std::array<const CudaMat<uint16_t>*, 3> remap_y = {
+        stitch_context.remap_0_y.get(), stitch_context.remap_1_y.get(), stitch_context.remap_2_y.get()};
+    std::array<RemapSource<T_input>, 3> sources{};
+    for (size_t i = 0; i < inputs.size(); ++i) {
+      sources[i].src = inputs[i]->surface();
+      sources[i].mapX = remap_x[i]->data();
+      sources[i].mapY = remap_y[i]->data();
+      sources[i].offsetX = canvas_manager.canvas_positions()[i].x;
+      sources[i].offsetY = canvas_manager.canvas_positions()[i].y;
+      sources[i].remapW = remap_x[i]->width();
+      sources[i].remapH = remap_x[i]->height();
+      sources[i].outsideAlpha = outside_alpha;
+    }
+    CudaMat<T_compute>& blended = *stitch_context.cudaFull0;
+    if (blend_converts_to(canvas, blended)) {
+      if constexpr (kBlendConvertsTo<T_pipeline, T_compute>) {
+        CUDA_RETURN_IF_ERROR((cudaBatchedAlphaBlendRemappedToCanvas3<T_input, T_compute, T_pipeline>(
+            sources[0],
+            sources[1],
+            sources[2],
+            stitch_context.cudaBlendSoftSeam->data_raw(),
+            stitch_context.cudaBlendLoneTaps->data(),
+            canvas.surface(),
+            blended.width(),
+            blended.height(),
+            stitch_context.batch_size(),
+            stream)));
+      }
+      return CudaStatus::OkStatus();
+    }
+    BaseScalar_t<T_compute>* blend_out = blended.data_raw();
+    bool canvas_is_output = false;
+    if constexpr (std::is_same_v<T_pipeline, T_compute>) {
+      if (is_flat_like(canvas, blended)) {
+        blend_out = canvas.data_raw();
+        canvas_is_output = true;
+      }
+    }
+    if (blend_out == blended.data_raw())
+      stitch_context.blend_wrote_scratch = true;
+    CUDA_RETURN_IF_ERROR((cudaBatchedAlphaBlendRemapped3<T_input, T_compute>(
+        sources[0],
+        sources[1],
+        sources[2],
+        stitch_context.cudaBlendSoftSeam->data_raw(),
+        stitch_context.cudaBlendLoneTaps->data(),
+        blend_out,
+        blended.width(),
+        blended.height(),
+        stitch_context.batch_size(),
+        stream)));
+    // A borrowed canvas is a view of cudaFull0's memory, which the blend has just written. It is
+    // returned as it is, as on the route that remaps first: there is nothing to copy.
+    if (canvas_is_output || static_cast<const void*>(canvas.data_raw()) == blended.data_raw())
+      return CudaStatus::OkStatus();
+    return copy_roi_batched<T_compute, T_pipeline>(
+        blended.surface(),
+        blended.width(),
+        blended.height(),
+        0,
+        0,
+        canvas.surface(),
+        0,
+        0,
+        stitch_context.batch_size(),
+        stream);
+  } else {
+    return CudaStatus(cudaErrorNotSupported, "This alpha blend does not remap these pixel types");
+  }
+}
+
 } // namespace detail3
 
 /**
@@ -219,6 +314,20 @@ CudaStitchPano3<T_pipeline, T_compute>::CudaStitchPano3(
   cv::Mat seam_indexed = masks.whole_seam_mask_image;
   assert(seam_indexed.type() == CV_8UC1);
 
+  // The remappers go to the device once the host has accepted the masks (the alpha field below can
+  // still turn them down, and returns its status) and before the scratch buffers, as in the
+  // two-camera stitcher, so that the lone-tap table is the last thing this constructor asks the
+  // device for (upload_lone_taps()).
+  const auto upload_remappers = [this, &masks]() {
+    assert(masks.img0_col.type() == CV_16U);
+    stitch_context_->remap_0_x = std::make_unique<CudaMat<uint16_t>>(masks.img0_col);
+    stitch_context_->remap_0_y = std::make_unique<CudaMat<uint16_t>>(masks.img0_row);
+    stitch_context_->remap_1_x = std::make_unique<CudaMat<uint16_t>>(masks.img1_col);
+    stitch_context_->remap_1_y = std::make_unique<CudaMat<uint16_t>>(masks.img1_row);
+    stitch_context_->remap_2_x = std::make_unique<CudaMat<uint16_t>>(masks.img2_col);
+    stitch_context_->remap_2_y = std::make_unique<CudaMat<uint16_t>>(masks.img2_row);
+  };
+
   if (!stitch_context_->is_hard_seam()) {
     cv::Mat seam_index_for_blend = seam_indexed;
 
@@ -297,6 +406,8 @@ CudaStitchPano3<T_pipeline, T_compute>::CudaStitchPano3(
       }
     }
 
+    upload_remappers();
+
 #if GPU_HAS_BF16
     // Every other scalar has its own OpenCV depth, but cudaPixelTypeToCvType maps bf16 onto the
     // CV_16F codes (cudaMat.cpp), so a bf16 mask would be written as IEEE half and read as bf16.
@@ -315,7 +426,20 @@ CudaStitchPano3<T_pipeline, T_compute>::CudaStitchPano3(
     stitch_context_->cudaFull2 = std::make_unique<CudaMat<T_compute>>(batch_size, seam_color.cols, seam_color.rows);
 
     stitch_context_->cudaBlendSoftSeam = std::make_unique<CudaMat<T_compute>>(seam_color);
-    // Alpha mode is a single pass over level 0 and needs no pyramid context.
+    if (kStitcherAlphaBlendRemaps<T_pipeline, T_compute> && blend.is_single_pass() &&
+        !stitch_context_->minimizes_blend) {
+      stitch_context_->cudaBlendLoneTaps = upload_lone_taps(
+          seam_color,
+          cudaLoneCameraMap3,
+          {masks.img0_col, masks.img1_col, masks.img2_col},
+          {masks.img0_row, masks.img1_row, masks.img2_row},
+          canvas_manager_->canvas_positions());
+      if (!stitch_context_->cudaBlendLoneTaps)
+        note_missing_tap_table("CudaStitchPano3", "lone-tap", seam_color.size(), quiet);
+    }
+    // Alpha mode is a single pass over level 0 and needs no pyramid context. A context allocates at its first
+    // blend, and nothing at the one level a table is built for, so the table above is still the last thing this
+    // constructor asks the device for.
     if (blend.mode == BlendMode::kLaplacian) {
       stitch_context_->laplacian_blend_context =
           std::make_unique<CudaBatchLaplacianBlendContext3<BaseScalar_t<T_compute>>>(
@@ -326,18 +450,10 @@ CudaStitchPano3<T_pipeline, T_compute>::CudaStitchPano3(
               /*reuse_inputs=*/compact_workspace);
     }
   } else {
+    upload_remappers();
     // Hard-seam: single channel
     stitch_context_->cudaBlendHardSeam = std::make_unique<CudaMat<unsigned char>>(seam_indexed);
   }
-
-  // Now load the remappers into context:
-  assert(masks.img0_col.type() == CV_16U);
-  stitch_context_->remap_0_x = std::make_unique<CudaMat<uint16_t>>(masks.img0_col);
-  stitch_context_->remap_0_y = std::make_unique<CudaMat<uint16_t>>(masks.img0_row);
-  stitch_context_->remap_1_x = std::make_unique<CudaMat<uint16_t>>(masks.img1_col);
-  stitch_context_->remap_1_y = std::make_unique<CudaMat<uint16_t>>(masks.img1_row);
-  stitch_context_->remap_2_x = std::make_unique<CudaMat<uint16_t>>(masks.img2_col);
-  stitch_context_->remap_2_y = std::make_unique<CudaMat<uint16_t>>(masks.img2_row);
 }
 
 namespace tmp3 {
@@ -466,6 +582,12 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano3<T_pipeline, T
 
   if (stitch_context.is_hard_seam()) {
     CUDA_RETURN_IF_ERROR(render_hard_seam());
+    return std::move(canvas);
+  }
+
+  if (detail3::alpha_blend_remaps<T_pipeline, T_compute, T_input>(stitch_context)) {
+    CUDA_RETURN_IF_ERROR(
+        detail3::blend_alpha_remapped(stitch_context, canvas_manager, inputs, /*outside_alpha=*/255, *canvas, stream));
     return std::move(canvas);
   }
 
