@@ -203,6 +203,11 @@ def test_inputs_are_the_files_opencv_and_tifffile_write(tmp_path: Path) -> None:
     # encoder holds 16 rows of a map 256 wide and 2 of one 2048 wide, and a strip height set
     # to what a width has anyway changes nothing there. The larger image is more than one
     # buffer of the PNG encoder, so another buffer size shows in it; the smaller fits one.
+    # tifffile writes a position as one strip, and at 2048x1024 a strip height under 1024
+    # rows shows, and an alignment.
+    #
+    # The 3x and nN configurations have indexed seams, which Pillow writes
+    # (write_indexed_seam()). Nothing here compares those.
     for width, height in ((256, 32), (2048, 1024)):
         directory = tmp_path / f"{width}x{height}"
         directory.mkdir()
@@ -218,16 +223,17 @@ def test_inputs_are_the_files_opencv_and_tifffile_write(tmp_path: Path) -> None:
             benchmark.write_encoded(directory / name, image)
             same = (directory / name).read_bytes() == (directory / f"opencv.{name}").read_bytes()
             assert same, f"{width}x{height}: {name} is not the file cv2.imwrite() writes"
-    # A camera's position, against tifffile handed a file and the script's arguments.
-    tifffile.imwrite(
-        tmp_path / "tifffile.mapping_0000.tif",
-        np.zeros((30, 250), dtype=np.uint8),
-        resolution=(1.0, 1.0),
-        extratags=[(286, 5, 1, (5, 1), False), (287, 5, 1, (7, 1), False)],
-    )
-    benchmark.write_position_tiff(tmp_path / "mapping_0000.tif", 250, 30, 5, 7)
-    written = (tmp_path / "mapping_0000.tif").read_bytes()
-    assert written == (tmp_path / "tifffile.mapping_0000.tif").read_bytes()
+        # A camera's position, against tifffile handed a file and the script's arguments.
+        tifffile.imwrite(
+            directory / "tifffile.mapping_0000.tif",
+            np.zeros((height, width), dtype=np.uint8),
+            resolution=(1.0, 1.0),
+            extratags=[(286, 5, 1, (5, 1), False), (287, 5, 1, (7, 1), False)],
+        )
+        benchmark.write_position_tiff(directory / "mapping_0000.tif", width, height, 5, 7)
+        written = (directory / "mapping_0000.tif").read_bytes()
+        same = written == (directory / "tifffile.mapping_0000.tif").read_bytes()
+        assert same, f"{width}x{height}: the position is not the file tifffile writes"
 
 
 def test_two_sweeps_can_write_one_input_at_once(tmp_path: Path) -> None:
