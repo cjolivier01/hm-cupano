@@ -782,9 +782,10 @@ def test_the_server_is_never_asked_for_cupano() -> None:
 
 def test_a_script_has_its_work_done_by_a_loaded_server_and_takes_it_along(tmp_path: Path) -> None:
     # A script started by its path from a directory that holds a module named like one the
-    # server imports first, while PYTHONPATH names the root of another checkout: a directory
-    # with a cupano of its own. The script's work and what the work returns are named after
-    # the main module, which is another module in the process that does the work.
+    # server imports first, while PYTHONPATH names the root of another checkout, a directory
+    # with a cupano of its own, ahead of this one's. The script's work and what the work
+    # returns are named after the main module, which is another module in the process that
+    # does the work.
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     (elsewhere / "tifffile.py").write_text("")
@@ -863,9 +864,11 @@ def test_a_script_has_its_work_done_by_a_loaded_server_and_takes_it_along(tmp_pa
     startup = benchmark.STARTUP_LD_LIBRARY_PATH
     started_with = "/started/with" + (f":{startup}" if startup else "")
     environment = {**benchmark.binary_environment(), "LD_LIBRARY_PATH": started_with}
-    # The other checkout comes before whatever this process was started with. The script puts
-    # its own checkout before both, and so has that one's cupano all the same.
-    named = [str(another), environment.get("PYTHONPATH", "")]
+    # The other checkout comes first, then this one, then whatever this process was started
+    # with. The script puts its own checkout before them all, though the path names it, and
+    # so has that one's cupano all the same. One that left a path that names its checkout as
+    # it found it would have the other's.
+    named = [str(another), str(benchmark.REPO_ROOT), environment.get("PYTHONPATH", "")]
     environment["PYTHONPATH"] = os.pathsep.join(filter(None, named))
     # What keeps a start directory off a module path is the script's to set.
     environment.pop("PYTHONSAFEPATH", None)

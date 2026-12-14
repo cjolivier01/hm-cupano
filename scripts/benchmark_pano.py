@@ -32,7 +32,9 @@ import tifffile  # noqa: E402
 from PIL import Image  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT) not in sys.path:
+# First on the path, where the path names the checkout already as well: behind an entry that
+# holds another cupano, PYTHONPATH's other checkout say, this one's would never be imported.
+if sys.path[:1] != [str(REPO_ROOT)]:
     sys.path.insert(0, str(REPO_ROOT))
 
 from cupano import (
