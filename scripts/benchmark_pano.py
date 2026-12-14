@@ -222,7 +222,10 @@ def run_apart(function: Callable[..., object], *args: object, **kwargs: object) 
     loaded that directory's libgomp on one machine where this process has the system's. It
     also starts with PYTHONSAFEPATH set, which from Python 3.11 keeps the directory the
     sweep was started from off its module path: it is a `python -c`, and this script,
-    started by its path, never looks there.
+    started by its path from another directory, never looks there. Three starts are not
+    covered: with -m, or from the script's own directory, the script does look there, and
+    with -E the server is handed the flag and ignores the variable. A server that keeps its
+    own module path can then have a module of one name from another place than the script.
 
     The process does not outlive the call: it is killed on every way out of here, an
     interrupt included, and after its answer too if it has not left by then. When this
