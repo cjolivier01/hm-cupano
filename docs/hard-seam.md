@@ -79,20 +79,22 @@ mask of a blend that minimizes and the remap maps. No constructor checks the all
 `CudaMat`s, which is all of those in the two- and three-camera stitchers; the N-camera one's mask
 and device arrays are plain allocations, which it does check, failing with a status. A device
 with room for everything the constructor asks for but the table then refuses the table, which a
-stitcher can go without, and not a buffer it cannot. That is as far as the order reaches. Three
-requests come after the constructor: the canvas `process()` allocates, on every call, for a
-caller that hands it none (a hard seam and a minimized blend never borrow one from the
-workspace), the pyramid levels a minimized Laplacian blend of more than one level allocates at
-its first blend, and, in the N-camera stitcher, the blend context's table of level pointers,
-eight bytes a level and camera, at the first Laplacian blend of any number of levels
-(`d_levelPtrs`, `cudaBlendN.h`). A device that has room for the table and then not for one of
-those has given the table its four bytes a pixel and fails the frame with an error, where the
-same stitcher without a table would have stitched. Measured with the device capped at everything
-a stitcher asks for through its first frame less half a table, for a hard seam and a minimized
-three-level blend. Handed a canvas, a hard seam loses its table and nothing else, and so does
-the blend of two cameras; the blend of three cameras, on either route, and of four keeps its
-table and fails its first frame with out of memory, a pyramid level refused. Handed none, every
-one of them keeps its table and fails its first frame: the canvas is refused, or a pyramid level.
+stitcher can go without, and not a buffer it cannot. That is as far as the order reaches. On the
+frame route three requests come after the constructor: the canvas `process()` allocates, on
+every call, for a caller that hands it none (a hard seam and a minimized blend never borrow one
+from the workspace), the pyramid levels a minimized Laplacian blend of more than one level
+allocates at its first blend, and, in the N-camera stitcher, the blend context's table of level
+pointers, eight bytes a level and camera, at the first Laplacian blend of any number of levels
+(`d_levelPtrs`, `cudaBlendN.h`). The two-camera stitcher's `dump_soft_blend_pyramid()`, a
+diagnostic and not a frame, allocates after the constructor as well. A device that has room for
+the table and then not for one of those has given the table its four bytes a pixel and fails the
+frame with an error, where the same stitcher without a table would have stitched. Measured with
+the device capped at everything a stitcher asks for through its first frame less half a table,
+for a hard seam and a minimized three-level blend. Handed a canvas, a hard seam loses its table
+and nothing else, and so does the blend of two cameras; the blend of three cameras, on either
+route, and of four keeps its table and fails its first frame with out of memory, a pyramid level
+refused. Handed none, every one of them keeps its table and fails its first frame: the canvas is
+refused, or a pyramid level.
 
 The table costs four bytes a canvas pixel on the device, in a stitcher built with a hard seam or
 with a minimized blend that engages, in a compact workspace as in a standard one. A blend asked to
@@ -171,10 +173,19 @@ is first copied, all of it, into every thread's stack frame.
   stitcher over the canvas-sized map the kernels read the larger one as: the higher map cut to
   the canvas, and the wider one sheared, since they find a label by the canvas's width.
   `hard_seam_taps_would_fit()` is also asked on the host about canvases a column and a row either
-  side of the seam map's size. And a three-camera stitcher that minimizes its blend over a seam
-  map two rows short of the canvas, the one way a minimized blend's baseline meets a seam map of
-  another size, keeps the map and builds no table. It is handed no frame, since the kernels would
-  read labels past the end of that map.
+  side of the seam map's size, and about two of the seam map's area in another shape. The line is
+  held to the seam map's own width and height and to four bytes a pixel of it. The baseline under
+  a minimized blend meets a seam map of another size in the two cases tested here, and there may
+  be others. A three-camera stitcher that minimizes its blend over a seam map two rows short of
+  the canvas keeps the map and builds no table. So does a stitcher that minimizes over a seam map
+  a column wider: three cameras in any build, the other two in a build without assertions. With
+  the seams in the middle of the canvas no blend minimizes over a wider map, since no camera's
+  grid has the extra column; with the seams within 128 columns of the right edge, which is how
+  far either side of them a blend writes, the column is inside what the blend writes and nothing
+  asks a grid for it. Neither case is handed a frame. The kernels would read labels past the end
+  of the short map. Over the wider one the region the blend writes ends a column past the
+  canvas, where the copy into the canvas stops, and the baseline under it reads the map sheared
+  while the blend's mask is cut from the map as it is.
 - A blend asked to minimize over a rig it cannot minimize over keeps no seam map and no table, and
   stitches what a blend that was never asked to does. It is refused in two ways, and both are
   tested: its region is most of the canvas, or the region is small and the hard baseline would

@@ -769,8 +769,9 @@ inline constexpr bool kHardSeamTapsInto = kHardSeamTaps<T_output, T_output> || k
  *         after everything else they allocate at construction, so that a device with room for
  *         all of that but the table refuses the table and not a scratch buffer or a map; and a
  *         host out of memory throws. The order covers the constructor only: a canvas process()
- *         allocates for a caller that hands it none, and a Laplacian pyramid allocated at the
- *         first blend, are asked for after the table. The stitchers ask for no table over a seam
+ *         allocates for a caller that hands it none, a Laplacian pyramid allocated at the first
+ *         blend and, in the N-camera stitcher, the blend context's table of level pointers at
+ *         that blend are asked for after the table. The stitchers ask for no table over a seam
  *         map that is not their canvas's size (hard_seam_taps_would_fit()).
  */
 inline std::unique_ptr<CudaMat<int>> upload_hard_seam_taps(
