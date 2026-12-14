@@ -210,6 +210,10 @@ cc_library(
 cc_test(
   name = "cudaPano_test",
   srcs = ["cudaPano_test.cpp"],
+  # 900 s, where the default is 300. On an Orin that was doing other work the four stitcher test
+  # targets (this one, cudaPano3_test, cudaPanoN_test and blendRemapped_test) took 97 to 164 s,
+  # and a target that runs out of time is reported as failed with no assertion to show for it.
+  timeout = "long",
   deps = [
     ":cuda_pano",
     "@googletest//:gtest",
@@ -220,6 +224,7 @@ cc_test(
 cc_test(
   name = "cudaPano3_test",
   srcs = ["cudaPano3_test.cpp"],
+  timeout = "long",  # as cudaPano_test
   deps = [
     ":cuda_pano",
     ":cuda_pano_n",
@@ -241,6 +246,7 @@ cc_test(
 cc_test(
   name = "cudaPanoN_test",
   srcs = ["cudaPanoN_test.cpp"],
+  timeout = "long",  # as cudaPano_test
   deps = [
     ":cuda_pano_n",
     "@googletest//:gtest",
@@ -358,6 +364,7 @@ cc_test(
 cc_test(
     name = "blendRemapped_test",
     srcs = ["blendRemapped_test.cpp"],
+    timeout = "long",  # as cudaPano_test
     # dlsym(), for the device requests the test watches.
     linkopts = ["-ldl"],
     deps = [":cuda_pano", ":cuda_pano_n", "@googletest//:gtest_main"],
