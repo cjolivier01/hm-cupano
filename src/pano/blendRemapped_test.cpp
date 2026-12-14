@@ -755,7 +755,7 @@ void expect_the_same_bytes(
     const std::vector<Camera>& cameras,
     Run run,
     bool hard_seam = false,
-    unsigned stream_flags = cudaStreamDefault) {
+    unsigned stream_flags = 0) {
   ASSERT_TRUE(first.status().ok()) << first.status().message();
   ASSERT_TRUE(second.status().ok()) << second.status().message();
   cudaStream_t stream;
