@@ -192,7 +192,8 @@ def run_capture(cmd: list[str], cwd: Path | None = None) -> str:
 # script's path.
 #
 # Such a server would look for the other names in the directory it was started from as well.
-# run_apart() has it leave that directory off its path.
+# run_apart() has it leave that directory off its path, which Python 3.11 and later do unless
+# the sweep is started with -E.
 PRELOADED = ("cv2", "numpy", "torch", "tifffile", "PIL.Image", "triton")
 
 
@@ -226,12 +227,14 @@ def run_apart(function: Callable[..., object], *args: object, **kwargs: object) 
     also starts with PYTHONSAFEPATH set, which from Python 3.11 keeps the directory the
     sweep was started from off its module path: it is a `python -c`, and this script,
     started by its path, looks there only where its own path names that directory. Four
-    starts are not covered. From the checkout's root, where `make benchmark` starts it and
-    which the script puts first on its path before it imports cupano, from the script's own
-    directory, or with -m, the script does look there; with -E the server is handed the
-    flag and ignores the variable. A server that keeps its own module path can then have a
-    module of one name from another place than the script. Neither the checkout's root nor
-    the script's directory holds a module of a name the server imports.
+    starts are not covered. From the checkout's root, where `make benchmark` starts it, from
+    the script's own directory, or with -m, the script does look there; with -E the server
+    is handed the flag and ignores the variable. A server that keeps its own module path
+    can then have a module of one name from another place than the script. For a module in
+    the checkout's root or in the script's own directory that is so in every start by the
+    script's path: the script has both on its path wherever it is started, the root first
+    before it imports cupano, and such a server has them only where PYTHONPATH names them.
+    Neither holds a module of a name the server imports.
 
     The process does not outlive the call: it is killed on every way out of here, an
     interrupt included, and after its answer too if it has not left by then. When this
