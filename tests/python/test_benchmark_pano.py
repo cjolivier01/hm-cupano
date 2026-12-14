@@ -52,6 +52,24 @@ def test_default_sizes_end_with_uhd_and_match_the_makefile(monkeypatch) -> None:
     assert re.findall(r"\d+x\d+", said.split(". ")[0]) == listed.split()
 
 
+def test_default_pixel_types_match_the_makefile_and_the_readme() -> None:
+    pairs = " ".join(benchmark.PIXEL_TYPES)
+    # `make benchmark` always passes --pixel-types as well, so the Makefile's default is the
+    # one it runs, and the help text of `make print_targets` repeats it.
+    makefile = (benchmark.REPO_ROOT / "Makefile").read_text()
+    assert f"\nBENCHMARK_PIXEL_TYPES ?= {pairs}\n" in makefile
+    listed = f"'BENCHMARK_PIXEL_TYPES Override input/canvas/compute types (default: {pairs}).'"
+    assert listed in makefile
+    macro = re.search(r"^define run_pano_benchmark\n(.*?)^endef$", makefile, re.S | re.M)
+    assert macro and "--pixel-types $(BENCHMARK_PIXEL_TYPES)" in macro.group(1)
+    # The README names the pairs of a default sweep, and the one the Python engine needs.
+    readme = (benchmark.REPO_ROOT / "README.md").read_text()
+    sentence = r"once for each input/compute pair, (.*?) by default.*?only when (\S+) is among"
+    said = re.search(sentence, readme)
+    assert said and re.findall(r"`(.+?)`", said.group(1)) == list(benchmark.PIXEL_TYPES)
+    assert said.group(2) == f"`{benchmark.PYTHON_PIXEL_TYPES}`"
+
+
 def test_selected_configurations_cover_specialized_and_generic_paths() -> None:
     configs = benchmark.selected_configurations(["2x", "3x", "nx"], [2, 3, 4])
     assert [config.label for config in configs] == ["2x", "3x", "n2", "n3", "n4"]
