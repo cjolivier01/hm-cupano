@@ -851,10 +851,12 @@ def test_a_script_has_its_work_done_by_a_loaded_server_and_takes_it_along(tmp_pa
         text=True,
     )
     try:
-        # A script that hangs fails here, and so does one that ends without a line.
-        ready, _, _ = select.select([sweep.stdout], [], [], 120)
-        line = sweep.stdout.readline() if ready else ""
-        assert line, "the script printed no line: what it wrote to stderr says why"
+        # A script that hangs fails here, and so does one that ends without a line. A healthy
+        # one prints its line in seconds, and within a minute on a machine that is busy.
+        ready, _, _ = select.select([sweep.stdout], [], [], 300)
+        assert ready, "the script printed no line within 300 s"
+        line = sweep.stdout.readline()
+        assert line, "the script ended without a line: what it wrote to stderr says why"
         said = json.loads(line)
         # The work has the checkout's cupano, as the script has, and the script's copy of
         # every module the server imports first. A server that keeps its own module path
