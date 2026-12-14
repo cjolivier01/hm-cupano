@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import gc
+import io
 import json
 import multiprocessing
 import os
@@ -366,8 +367,15 @@ def write_encoded(path: Path, image: np.ndarray) -> None:
 def write_position_tiff(
     path: Path, width: int, height: int, xpos: int, ypos: int
 ) -> None:
+    """Writes a camera's position, and raises where the write fails.
+
+    Handed a file, tifffile has numpy write the pixels through a C stream of its own, and
+    what that stream still holds when it is closed can fail to reach the disk without a
+    word. Handed memory it writes the same bytes, and Python's own write raises.
+    """
+    encoded = io.BytesIO()
     tifffile.imwrite(
-        path,
+        encoded,
         np.zeros((height, width), dtype=np.uint8),
         resolution=(1.0, 1.0),
         extratags=[
@@ -375,6 +383,7 @@ def write_position_tiff(
             (287, 5, 1, (ypos, 1), False),
         ],
     )
+    path.write_bytes(encoded.getbuffer())
 
 
 def shared_image_name(index: int) -> str:

@@ -154,25 +154,42 @@ def test_an_input_that_lost_its_last_block_is_not_kept(tmp_path: Path) -> None:
     config = benchmark.two_image_config()
     soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
 
-    def prepare_with_room_for(size: int, root: Path) -> None:
+    def refused_with_room_for(size: int, write) -> None:
         # Python ignores SIGXFSZ, so a write past this size fails as one to a full disk does.
         resource.setrlimit(resource.RLIMIT_FSIZE, (size, hard))
         try:
             with pytest.raises(OSError, match="File too large"):
-                benchmark.prepare_benchmark_directory(root, 256, 32, 128, config)
+                write()
         finally:
             resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
 
-    whole = benchmark.prepare_benchmark_directory(tmp_path / "whole", 256, 32, 128, config)
+    def prepare(root: Path) -> Path:
+        return benchmark.prepare_benchmark_directory(root, 256, 32, 128, config)
+
+    whole = prepare(tmp_path / "whole")
     image = (whole / "left.png").stat().st_size
     seam = (whole / "seam_file.png").read_bytes()
     # The first camera's image, the first file of a new directory. It is kept once written,
     # so a short one would be every later sweep's.
-    prepare_with_room_for(image - 100, tmp_path / "short")
+    refused_with_room_for(image - 100, lambda: prepare(tmp_path / "short"))
     assert [entry for entry in (tmp_path / "short").rglob("*") if not entry.is_dir()] == []
     # The seam, which every sweep writes again, in a directory that has the rest.
-    prepare_with_room_for(len(seam) - 100, tmp_path / "whole")
+    refused_with_room_for(len(seam) - 100, lambda: prepare(tmp_path / "whole"))
     assert (whole / "seam_file.png").read_bytes() == seam
+    # A camera's position. Handed the file, tifffile has numpy write the pixels through a C
+    # stream of its own, and says nothing when what that stream held at its end does not
+    # fit: the end of any image whose pixels do not fill whole blocks, as 250x30 do not.
+    position = tmp_path / "mapping_0000.tif"
+
+    def write_position() -> None:
+        write = benchmark.write_position_tiff
+        benchmark.write_whole(position, lambda path: write(path, 250, 30, 5, 7))
+
+    write_position()
+    size = position.stat().st_size
+    position.unlink()
+    refused_with_room_for(size - 100, write_position)
+    assert not position.exists()
     assert not list(tmp_path.rglob("partial.*"))
 
 
