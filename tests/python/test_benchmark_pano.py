@@ -678,6 +678,18 @@ def half_an_answer() -> None:
     signal.raise_signal(signal.SIGKILL)
 
 
+class Unbuildable(Exception):
+    """An exception that cannot be made again from what it says: it takes two things, keeps one."""
+
+    def __init__(self, first: str, second: str) -> None:
+        super().__init__(first)
+
+
+def raise_unbuildable() -> None:
+    """Work for run_apart() whose exception this process cannot rebuild."""
+    raise Unbuildable("one", "two")
+
+
 def test_work_runs_in_a_process_of_its_own(fork_server_environment) -> None:
     environment = benchmark.binary_environment()
     assert benchmark.run_apart(os.getpid) != os.getpid()
@@ -719,6 +731,10 @@ def test_work_runs_in_a_process_of_its_own(fork_server_environment) -> None:
     with pytest.raises(benchmark.RunFailed) as cut:
         benchmark.run_apart(half_an_answer)
     assert cut.value.reason == "signal 9: no result"
+    # An answer that arrived whole and cannot be rebuilt here is not a process that ended
+    # without one: the error of rebuilding it is what comes out.
+    with pytest.raises(TypeError, match="missing 1 required positional argument: 'second'"):
+        benchmark.run_apart(raise_unbuildable)
 
 
 def test_an_interrupt_ends_the_work_in_flight(fork_server_environment) -> None:
