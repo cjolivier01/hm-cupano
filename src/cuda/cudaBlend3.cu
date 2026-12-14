@@ -1422,7 +1422,8 @@ __device__ __forceinline__ Pixel<T, CHANNELS> blend_laplacian_pixel3_remapped(
 // twelve it has room for. Held to 40 it spills - frames of 24 to 48 bytes - and a compact frame of
 // three levels still goes from 2.618 to 2.509 ms at float4 from uchar4, from 2.044 to 1.966 ms at
 // half4 and from 1.825 to 1.775 ms at half4 from Rgb10A2, on an Orin at 4096x1024. The
-// three-channel instantiations fit already, and half3 does not move: 1.655 to 1.654 ms.
+// three-channel instantiations fit already, and half3 does not move: 1.655 to 1.654 ms. It was
+// timed at that layout only, and float4 from float4 and float3 were not timed.
 template <typename T, typename F_T, int CHANNELS, typename T_in>
 __global__ CUPANO_ORIN_LAUNCH_BOUNDS void FusedBatchedLaplacianBlendRemappedKernel3(
     const RemapSource<T_in> image1,
