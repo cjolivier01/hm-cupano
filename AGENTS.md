@@ -43,6 +43,7 @@
 - Framework: GoogleTest for `cc_test` under `src/*`.
 - Test files: name `*_test.cpp` colocated with code (e.g., `src/cuda/cudaBlend3_test.cpp`).
 - Run: `bazelisk test //src/...` or execute binaries in `tests/` from `bazel-bin/tests/` with flags.
+- The FPGA tests under `src/fpga` are tagged `manual`: `//src/...` neither builds nor runs them, and a failure there does not hold a change to anything else. A change under `src/fpga` runs them by name, with the line in `src/fpga/README.md`. The FPGA libraries are not tagged and still build with `//src/...`.
 - Visual checks: include output image diffs when relevant.
 
 ## Commit & PR Guidelines

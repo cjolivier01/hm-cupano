@@ -75,12 +75,26 @@ The HDL now includes a first-pass Zybo wrapper around the compute blocks, but it
 
 ## Running Tests
 
+The FPGA tests are tagged `manual`, so a wildcard neither builds nor runs them. `bazelisk test //src/...` goes on without them, and `bazelisk test //src/fpga/...` or `//src/fpga:all` finds no test target and ends in an error. Name the ones to run:
+
+```sh
+bazelisk test //src/fpga:panoFpgaController_test //src/fpga:panoFpgaPlan_test //src/fpga:fpgaStitchPano_test //src/fpga:hdl_iverilog_test
+```
+
+`panoFpgaController_test` waits 5 ms of wall-clock time for a done bit and can fail on a busy machine.
+
 ### Full optimized workspace build
 
 Use this first if you want to verify the repo still builds before touching the FPGA path:
 
 ```sh
 make perf
+```
+
+That builds the FPGA libraries and not the three C++ tests, which are `manual`. To compile those without running them, name them:
+
+```sh
+bazelisk build //src/fpga:panoFpgaController_test //src/fpga:panoFpgaPlan_test //src/fpga:fpgaStitchPano_test
 ```
 
 ### Default HDL regression
