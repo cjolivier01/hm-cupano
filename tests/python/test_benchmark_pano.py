@@ -194,21 +194,35 @@ def test_an_input_that_lost_its_last_block_is_not_kept(tmp_path: Path) -> None:
     assert not list(tmp_path.rglob("partial.*"))
 
 
-def test_inputs_are_the_files_opencv_writes(tmp_path: Path) -> None:
-    # The script has OpenCV encode an input and writes the bytes itself. They have to be the
-    # file cv2.imwrite() writes: inputs are compared across revisions byte for byte, and a
-    # sweep is not run again for a change that leaves them as they were.
-    seam = np.zeros((32, 384), dtype=np.uint8)
-    seam[:, 192:] = 255
+def test_inputs_are_the_files_opencv_and_tifffile_write(tmp_path: Path) -> None:
+    # The script has OpenCV encode an input and writes the bytes itself, and has tifffile
+    # write a position to memory. They have to be the files cv2.imwrite() and tifffile write:
+    # inputs are compared across revisions byte for byte, and a sweep is not run again for a
+    # change that leaves them as they were. The image and the map are 2048x1024, more than
+    # one buffer of the PNG encoder and more rows than a strip of the TIFF one holds: an
+    # encoder parameter that only shows from there on leaves a 256x32 input as it was.
+    seam = np.zeros((1024, 3072), dtype=np.uint8)
+    seam[:, 1536:] = 255
     inputs = {
-        "left.png": benchmark.patterned_bgr(256, 32, 0),
-        "mapping_0000_x.tif": benchmark.identity_map_x(256, 32),
+        "left.png": benchmark.patterned_bgr(2048, 1024, 0),
+        "mapping_0000_x.tif": benchmark.identity_map_x(2048, 1024),
         "seam_file.png": seam,
     }
     for name, image in inputs.items():
         assert benchmark.cv2.imwrite(str(tmp_path / f"opencv.{name}"), image)
         benchmark.write_encoded(tmp_path / name, image)
-        assert (tmp_path / name).read_bytes() == (tmp_path / f"opencv.{name}").read_bytes()
+        same = (tmp_path / name).read_bytes() == (tmp_path / f"opencv.{name}").read_bytes()
+        assert same, f"{name} is not the file cv2.imwrite() writes"
+    # A camera's position, against tifffile handed a file and the script's arguments.
+    tifffile.imwrite(
+        tmp_path / "tifffile.mapping_0000.tif",
+        np.zeros((30, 250), dtype=np.uint8),
+        resolution=(1.0, 1.0),
+        extratags=[(286, 5, 1, (5, 1), False), (287, 5, 1, (7, 1), False)],
+    )
+    benchmark.write_position_tiff(tmp_path / "mapping_0000.tif", 250, 30, 5, 7)
+    written = (tmp_path / "mapping_0000.tif").read_bytes()
+    assert written == (tmp_path / "tifffile.mapping_0000.tif").read_bytes()
 
 
 def test_two_sweeps_can_write_one_input_at_once(tmp_path: Path) -> None:
