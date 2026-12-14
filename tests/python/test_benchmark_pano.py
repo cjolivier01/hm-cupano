@@ -207,6 +207,31 @@ def test_two_sweeps_can_write_one_input_at_once(monkeypatch, tmp_path: Path) -> 
     ]
 
 
+def test_two_sweeps_can_link_one_input_at_once(monkeypatch, tmp_path: Path) -> None:
+    source = tmp_path / "mapping_0002.tif"
+    source.write_bytes(b"a map")
+    destination = tmp_path / "3x" / "mapping_0002.tif"
+    destination.parent.mkdir()
+    link = Path.symlink_to
+    raced = []
+
+    def after_another_sweep(self: Path, target: str) -> None:
+        # Another sweep on the directory makes the link just before this one does, so this
+        # one's is refused the way the second of two is.
+        link(self, target)
+        raced.append(self)
+        link(self, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "symlink_to", after_another_sweep)
+        benchmark.link_shared_input(source, destination)
+    assert raced == [destination]
+    assert destination.is_symlink() and destination.read_bytes() == b"a map"
+    # A link from an earlier sweep is left as it is.
+    benchmark.link_shared_input(tmp_path / "another.tif", destination)
+    assert destination.read_bytes() == b"a map"
+
+
 def test_warped_inputs_have_offset_cameras_and_unmapped_borders(tmp_path: Path) -> None:
     width = 256
     height = 32

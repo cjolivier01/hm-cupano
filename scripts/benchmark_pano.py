@@ -370,9 +370,10 @@ def shared_image_name(index: int) -> str:
 
 
 def link_shared_input(source: Path, destination: Path) -> None:
-    if destination.exists() or destination.is_symlink():
-        return
-    destination.symlink_to(os.path.relpath(source, destination.parent))
+    try:
+        destination.symlink_to(os.path.relpath(source, destination.parent))
+    except FileExistsError:
+        pass  # from an earlier sweep, or from one that is preparing this directory now
 
 
 def write_indexed_seam(path: Path, seam: np.ndarray) -> None:
