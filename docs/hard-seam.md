@@ -64,12 +64,15 @@ leaves none behind for the first frame's remap to report as its own. A stitcher 
 its table for either reason has an ok status and stitches the same bytes, so unless it was built
 quiet it prints one line saying so (`note_missing_tap_table()`, `cudaMat.h`), as it does for the
 blend's table. Over a seam map that is not the canvas's size it prints the line too, and there the
-line gives the seam map's size as the reason, not the device or the maps. One whose number of
-cameras never has a table prints nothing. No stitcher has this table and the blend's. And the
-entry point is compiled from the CUDA sources only, for the pixel pairs in `kHardSeamTaps`
-(`cudaMat.h`), which are the pairs the other hard-seam kernels have. On the Vulkan backend that is
-no pair, and a stitcher whose canvas type no frames can take the route into builds no table
-(`kHardSeamTapsInto`).
+line gives the seam map's size as the reason, not the device or the maps, and says that frames
+take the older route, which reads the seam map by the canvas's width and height. That is more
+than slower where the map is smaller than the canvas, which only the three-camera stitcher lets
+it be: those kernels read labels past the end of such a map, as they did before there were
+tables. One whose number of cameras never has a table prints nothing. No stitcher has this table
+and the blend's. And the entry point is compiled from the CUDA sources only, for the pixel pairs
+in `kHardSeamTaps` (`cudaMat.h`), which are the pairs the other hard-seam kernels have. On the
+Vulkan backend that is no pair, and a stitcher whose canvas type no frames can take the route
+into builds no table (`kHardSeamTapsInto`).
 
 Each constructor asks the device for the table last, after the seam map, the scratch buffers and
 mask of a blend that minimizes and the remap maps. No constructor checks the allocations of its

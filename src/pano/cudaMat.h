@@ -657,11 +657,15 @@ inline std::unique_ptr<CudaMat<int>> upload_taps(
 } // namespace detail
 
 /// Says, unless `quiet`, that a stitcher goes without a tap table it would have used, and why. Its
-/// frames then take the route that needs none, which is slower, and nothing else would say why.
-/// `size` is the table's, which is that of the seam image it is built over. With `fits` the
-/// stitcher asked for the table and got none: the device did not give it, or the maps are not ones
-/// a table is built from. Without it the stitcher did not ask, because its seam map is not the
-/// canvas's size (hard_seam_taps_would_fit()); `size` is then that seam map's.
+/// frames then take the route that needs none, and nothing else would say why. `size` is the
+/// table's, which is that of the seam image it is built over. With `fits` the stitcher asked for
+/// the table and got none: the device did not give it, or the maps are not ones a table is built
+/// from. That route is slower and writes the same bytes. Without it the stitcher did not ask,
+/// because its seam map is not the canvas's size (hard_seam_taps_would_fit()); `size` is then
+/// that seam map's. Slower is not all there is to say of the route then, so the line says how it
+/// reads the map: by the canvas's width and height. A larger map is read cut or sheared, and a
+/// smaller one, which only the three-camera stitcher keeps, past its end, as before there were
+/// tables.
 inline void note_missing_tap_table(
     const char* stitcher,
     const char* table,
@@ -671,10 +675,12 @@ inline void note_missing_tap_table(
   if (!quiet)
     std::cout << stitcher << ": no " << table << " table (" << size.width << "x" << size.height << ", "
               << static_cast<size_t>(size.area()) * sizeof(int) << " bytes): "
-              << (fits ? "the device did not give it, or this stitcher's maps cannot give one"
+              << (fits ? "the device did not give it, or this stitcher's maps cannot give one; frames take the "
+                         "slower route that needs none"
                        : "the seam map is that size and the canvas is not, so no canvas of this stitcher's would "
-                         "read it")
-              << "; frames take the slower route that needs none" << std::endl;
+                         "read it; frames take the older route, which reads the seam map by the canvas's width "
+                         "and height")
+              << std::endl;
 }
 
 /**
