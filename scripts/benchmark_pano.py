@@ -171,13 +171,14 @@ def run_capture(cmd: list[str], cwd: Path | None = None) -> str:
     return output
 
 
-# What the server a Python point is forked from imports first: this script's own imports, in
-# its order. A point's process runs the script again whatever the server holds, and with these
-# in place that costs it a fork and not the imports. A name the server cannot import is left
-# to the process: cupano on an interpreter whose fork server does not take this process's
-# module path (Python 3.12.3 does not), unless the script was started from the checkout's
-# root, as `make benchmark` starts it.
-PRELOADED = ("cv2", "numpy", "torch", "tifffile", "PIL.Image", "cupano", "cupano.triton_ops")
+# What the server a Python point is forked from imports first: what this script imports from
+# outside the checkout, in its order, and Triton, which cupano imports. A point's process runs
+# the script again whatever the server holds, and with these in place that costs it a fork and
+# the import of cupano. A name the server cannot import is left to the process. cupano always
+# is: a server that keeps its own module path, as Python 3.12.3's does, would import the
+# cupano of the directory the sweep was started from, another checkout's root say, and the
+# point would run that one. Each process imports the checkout's, through this script's path.
+PRELOADED = ("cv2", "numpy", "torch", "tifffile", "PIL.Image", "triton")
 
 
 def leave_with_parent() -> None:

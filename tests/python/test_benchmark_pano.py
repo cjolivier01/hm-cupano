@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import json
 import multiprocessing
 import os
@@ -628,9 +629,14 @@ def test_an_interrupt_ends_the_work_in_flight(fork_server_environment) -> None:
 
 
 def test_a_script_has_its_work_done_by_a_loaded_server_and_takes_it_along(tmp_path: Path) -> None:
-    # A script started by its path from the checkout's root, as `make benchmark` starts the
-    # sweep. Its work and what the work returns are named after the main module, which is
-    # another module in the process that does the work.
+    # A script started by its path from the root of another checkout: a directory with a
+    # cupano of its own. Its work and what the work returns are named after the main module,
+    # which is another module in the process that does the work.
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "cupano").mkdir(parents=True)
+    names = "ControlMasks = ControlMasksN = CudaStitchPano = CudaStitchPanoN = None\n"
+    (elsewhere / "cupano" / "__init__.py").write_text(names)
+    (elsewhere / "cupano" / "triton_ops.py").write_text("triton_available = None\n")
     script = tmp_path / "sweep.py"
     script.write_text(
         textwrap.dedent(
@@ -645,14 +651,19 @@ def test_a_script_has_its_work_done_by_a_loaded_server_and_takes_it_along(tmp_pa
             from pathlib import Path
 
             # In a process forked from the server, this is what the server had imported.
-            BORN_WITH = sorted(set(sys.modules) & {"cv2", "torch", "cupano"})
+            BORN_WITH = sorted(set(sys.modules) & {"cv2", "torch", "triton", "cupano"})
             sys.path.insert(0, sys.argv[1])
             import benchmark_pano as benchmark
+            import cupano
+
+            # The checkout whose cupano this process has.
+            CUPANO = str(Path(cupano.__file__).parents[1])
 
 
             @dataclass
             class Seen:
                 born_with: list[str]
+                cupano: str
                 parent: int
                 started_with: list[str]
 
@@ -660,7 +671,7 @@ def test_a_script_has_its_work_done_by_a_loaded_server_and_takes_it_along(tmp_pa
             def look() -> Seen:
                 started = Path("/proc/self/environ").read_text().split("\0")
                 path = [entry[16:] for entry in started if entry.startswith("LD_LIBRARY_PATH=")]
-                return Seen(BORN_WITH, os.getppid(), path)
+                return Seen(BORN_WITH, CUPANO, os.getppid(), path)
 
 
             def stay(told: str) -> None:
@@ -676,6 +687,7 @@ def test_a_script_has_its_work_done_by_a_loaded_server_and_takes_it_along(tmp_pa
                 said = dict(
                     own_class=type(seen) is Seen,
                     born_with=seen.born_with,
+                    cupano=[CUPANO, seen.cupano],
                     here=BORN_WITH,
                     forked_from_this=seen.parent == os.getpid(),
                     started_with=seen.started_with,
@@ -693,7 +705,7 @@ def test_a_script_has_its_work_done_by_a_loaded_server_and_takes_it_along(tmp_pa
     environment = {**benchmark.binary_environment(), "LD_LIBRARY_PATH": started_with}
     sweep = subprocess.Popen(
         [sys.executable, str(script), str(benchmark.REPO_ROOT / "scripts"), str(told)],
-        cwd=benchmark.REPO_ROOT,
+        cwd=elsewhere,
         env=environment,
         stdout=subprocess.PIPE,
         text=True,
@@ -705,11 +717,15 @@ def test_a_script_has_its_work_done_by_a_loaded_server_and_takes_it_along(tmp_pa
         assert line, "the script printed no line: what it wrote to stderr says why"
         said = json.loads(line)
         # The result is of the script's own class. The process that made it was forked from a
-        # server that had the script's imports already, and that was started with the library
-        # path the script was started with.
+        # server that was started with the library path the script was started with, and that
+        # had what the script imports from outside the checkout already. It had no cupano: a
+        # server that keeps its own module path would have found this directory's, and the
+        # work would have run that one. The work has the checkout's, as the script has.
+        triton = ["triton"] if importlib.util.find_spec("triton") else []
         assert said == dict(
             own_class=True,
-            born_with=["cupano", "cv2", "torch"],
+            born_with=["cv2", "torch"] + triton,
+            cupano=[str(benchmark.REPO_ROOT)] * 2,
             here=[],
             forked_from_this=False,
             started_with=[started_with],
@@ -735,10 +751,11 @@ def test_a_script_has_its_work_done_by_a_loaded_server_and_takes_it_along(tmp_pa
 
 
 def test_importing_the_script_leaves_forked_children_able_to_use_cuda() -> None:
-    # The Python points are forked from a server that has imported what the script imports,
-    # and each runs the script again. torch will not initialize CUDA in a child of a process
-    # that has asked it for the device count, which torch.cuda.is_available() does. Nothing
-    # the script imports, and nothing it does while it is imported, may ask.
+    # The Python points are forked from a server that has imported what the script imports
+    # from outside the checkout, and each runs the script again. torch will not initialize
+    # CUDA in a child of a process that has asked it for the device count, which
+    # torch.cuda.is_available() does. Nothing the script imports, and nothing it does while it
+    # is imported, may ask.
     code = (
         "import os, sys\n"
         "sys.path.insert(0, sys.argv[1])\n"
