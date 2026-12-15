@@ -26,6 +26,16 @@ from PIL import Image
 from scripts import benchmark_pano as benchmark
 
 
+def test_the_script_under_test_is_this_checkouts() -> None:
+    # `scripts` has no __init__.py, so the script is the first scripts/benchmark_pano.py on
+    # the module path. conftest.py puts this checkout ahead of every entry the start put
+    # there; only the tests' own directory, which pytest's default import mode puts first
+    # again and which holds no `scripts`, can come before it. Left behind another checkout
+    # that PYTHONPATH names, every test here would run that one's script, and read that
+    # one's Makefile and README.
+    assert benchmark.REPO_ROOT == Path(__file__).resolve().parents[2]
+
+
 def test_parse_uhd_sizes() -> None:
     assert benchmark.parse_size("3840x2160") == (3840, 2160)
     assert benchmark.parse_size("7680x4320") == (7680, 4320)
@@ -50,6 +60,26 @@ def test_default_sizes_end_with_uhd_and_match_the_makefile(monkeypatch) -> None:
     readme = (benchmark.REPO_ROOT / "README.md").read_text()
     (said,) = [line for line in readme.splitlines() if line.startswith("The standard input sizes")]
     assert re.findall(r"\d+x\d+", said.split(". ")[0]) == listed.split()
+
+
+def test_default_pixel_types_match_the_makefile_and_the_readme(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["benchmark_pano.py"])
+    default = benchmark.parse_args().pixel_types
+    pairs = " ".join(default)
+    # `make benchmark` always passes --pixel-types as well, so the Makefile's default is the
+    # one it runs, and the help text of `make print_targets` repeats it.
+    makefile = (benchmark.REPO_ROOT / "Makefile").read_text()
+    assert f"\nBENCHMARK_PIXEL_TYPES ?= {pairs}\n" in makefile
+    listed = f"'BENCHMARK_PIXEL_TYPES Override input/canvas/compute types (default: {pairs}).'"
+    assert listed in makefile
+    macro = re.search(r"^define run_pano_benchmark\n(.*?)^endef$", makefile, re.S | re.M)
+    assert macro and "--pixel-types $(BENCHMARK_PIXEL_TYPES)" in macro.group(1)
+    # The README names the pairs of a default sweep, and the one the Python engine needs.
+    readme = (benchmark.REPO_ROOT / "README.md").read_text()
+    sentence = r"once for each input/compute pair, (.*?) by default.*?only when (\S+) is among"
+    said = re.search(sentence, readme)
+    assert said and re.findall(r"`(.+?)`", said.group(1)) == default
+    assert said.group(2) == f"`{benchmark.PYTHON_PIXEL_TYPES}`"
 
 
 def test_selected_configurations_cover_specialized_and_generic_paths() -> None:
@@ -194,21 +224,53 @@ def test_an_input_that_lost_its_last_block_is_not_kept(tmp_path: Path) -> None:
     assert not list(tmp_path.rglob("partial.*"))
 
 
-def test_inputs_are_the_files_opencv_writes(tmp_path: Path) -> None:
-    # The script has OpenCV encode an input and writes the bytes itself. They have to be the
-    # file cv2.imwrite() writes: inputs are compared across revisions byte for byte, and a
-    # sweep is not run again for a change that leaves them as they were.
-    seam = np.zeros((32, 384), dtype=np.uint8)
-    seam[:, 192:] = 255
-    inputs = {
-        "left.png": benchmark.patterned_bgr(256, 32, 0),
-        "mapping_0000_x.tif": benchmark.identity_map_x(256, 32),
-        "seam_file.png": seam,
-    }
-    for name, image in inputs.items():
-        assert benchmark.cv2.imwrite(str(tmp_path / f"opencv.{name}"), image)
-        benchmark.write_encoded(tmp_path / name, image)
-        assert (tmp_path / name).read_bytes() == (tmp_path / f"opencv.{name}").read_bytes()
+def test_inputs_are_the_files_opencv_and_tifffile_write(tmp_path: Path) -> None:
+    # The script has OpenCV encode an input and writes the bytes itself, and has tifffile
+    # write a position to memory. They have to be the files cv2.imwrite() and tifffile write:
+    # inputs are compared across revisions byte for byte, and a sweep is not run again for a
+    # change that leaves them as they were. The image, the map and the seam are compared at
+    # two sizes, because an encoder parameter can leave one as it was. A strip of the TIFF
+    # encoder holds 16 rows of a map 256 wide and 2 of one 2048 wide, and a strip height set
+    # to what a width has anyway changes nothing there. The larger image is more than one
+    # buffer of the PNG encoder, so another buffer size shows in it; the smaller fits one.
+    # tifffile writes a position as one strip, so a strip height shows only in a position
+    # higher than it: at 2048x1024 one under 1024 rows does, and an alignment. One more
+    # position is compared for the others, 4320 rows high as an 8K camera's is and 8 columns
+    # wide: strips go by rows. A strip height of 4320 rows or more changes no position of a
+    # default sweep.
+    #
+    # The 3x and nN configurations have indexed seams, which Pillow writes
+    # (write_indexed_seam()). Nothing here compares those.
+    def position_is_tifffiles(directory: Path, width: int, height: int) -> bool:
+        # A camera's position, against tifffile handed a file and the script's arguments.
+        tifffile.imwrite(
+            directory / "tifffile.mapping_0000.tif",
+            np.zeros((height, width), dtype=np.uint8),
+            resolution=(1.0, 1.0),
+            extratags=[(286, 5, 1, (5, 1), False), (287, 5, 1, (7, 1), False)],
+        )
+        benchmark.write_position_tiff(directory / "mapping_0000.tif", width, height, 5, 7)
+        written = (directory / "mapping_0000.tif").read_bytes()
+        return written == (directory / "tifffile.mapping_0000.tif").read_bytes()
+
+    for width, height in ((256, 32), (2048, 1024)):
+        directory = tmp_path / f"{width}x{height}"
+        directory.mkdir()
+        seam = np.zeros((height, 3 * width // 2), dtype=np.uint8)
+        seam[:, 3 * width // 4 :] = 255
+        inputs = {
+            "left.png": benchmark.patterned_bgr(width, height, 0),
+            "mapping_0000_x.tif": benchmark.identity_map_x(width, height),
+            "seam_file.png": seam,
+        }
+        for name, image in inputs.items():
+            assert benchmark.cv2.imwrite(str(directory / f"opencv.{name}"), image)
+            benchmark.write_encoded(directory / name, image)
+            same = (directory / name).read_bytes() == (directory / f"opencv.{name}").read_bytes()
+            assert same, f"{width}x{height}: {name} is not the file cv2.imwrite() writes"
+        same = position_is_tifffiles(directory, width, height)
+        assert same, f"{width}x{height}: the position is not the file tifffile writes"
+    assert position_is_tifffiles(tmp_path, 8, 4320), "8x4320: the position is not tifffile's"
 
 
 def test_two_sweeps_can_write_one_input_at_once(tmp_path: Path) -> None:
@@ -760,17 +822,26 @@ def test_an_interrupt_ends_the_work_in_flight(fork_server_environment) -> None:
     assert not running(child)
 
 
+def test_the_server_is_never_asked_for_cupano() -> None:
+    # PRELOADED says why. The script test below shows what a point makes of a cupano the
+    # server found; this holds whatever a server can find.
+    assert not [name for name in benchmark.PRELOADED if name.split(".")[0] == "cupano"]
+
+
 def test_a_script_has_its_work_done_by_a_loaded_server_and_takes_it_along(tmp_path: Path) -> None:
-    # A script started by its path from the root of another checkout: a directory with a
-    # cupano of its own, and here with a module named like one the server imports first. Its
-    # work and what the work returns are named after the main module, which is another module
-    # in the process that does the work.
+    # A script started by its path from a directory that holds a module named like one the
+    # server imports first, while PYTHONPATH names the root of another checkout, a directory
+    # with a cupano of its own, ahead of this one's. The script's work and what the work
+    # returns are named after the main module, which is another module in the process that
+    # does the work.
     elsewhere = tmp_path / "elsewhere"
-    (elsewhere / "cupano").mkdir(parents=True)
-    names = "ControlMasks = ControlMasksN = CudaStitchPano = CudaStitchPanoN = None\n"
-    (elsewhere / "cupano" / "__init__.py").write_text(names)
-    (elsewhere / "cupano" / "triton_ops.py").write_text("triton_available = None\n")
+    elsewhere.mkdir()
     (elsewhere / "tifffile.py").write_text("")
+    another = tmp_path / "another"
+    (another / "cupano").mkdir(parents=True)
+    names = "ControlMasks = ControlMasksN = CudaStitchPano = CudaStitchPanoN = None\n"
+    (another / "cupano" / "__init__.py").write_text(names)
+    (another / "cupano" / "triton_ops.py").write_text("triton_available = None\n")
     script = tmp_path / "sweep.py"
     script.write_text(
         textwrap.dedent(
@@ -841,6 +912,22 @@ def test_a_script_has_its_work_done_by_a_loaded_server_and_takes_it_along(tmp_pa
     startup = benchmark.STARTUP_LD_LIBRARY_PATH
     started_with = "/started/with" + (f":{startup}" if startup else "")
     environment = {**benchmark.binary_environment(), "LD_LIBRARY_PATH": started_with}
+    # The other checkout comes first, then this one, then whatever this process was started
+    # with. The script puts its own checkout before them all, though the path names it, and
+    # so has that one's cupano all the same. One that left a path that names its checkout as
+    # it found it would have the other's.
+    #
+    # What this process was started with is handed on as this process read it. A `.` or an
+    # empty entry names the directory a process is in, and the script is started in the one
+    # that holds the other tifffile: it would import that one itself.
+    inherited = environment.get("PYTHONPATH")
+    inherited = inherited.split(os.pathsep) if inherited else []
+    named = [str(another), str(benchmark.REPO_ROOT), *map(os.path.abspath, inherited)]
+    # A path separator in the temporary directory's name would split the other checkout's
+    # entry in two that do not exist, and this test would pass whatever the script's path
+    # line was.
+    assert os.pathsep not in str(another), f"{another} cannot be named on PYTHONPATH"
+    environment["PYTHONPATH"] = os.pathsep.join(named)
     # What keeps a start directory off a module path is the script's to set.
     environment.pop("PYTHONSAFEPATH", None)
     sweep = subprocess.Popen(
@@ -860,15 +947,21 @@ def test_a_script_has_its_work_done_by_a_loaded_server_and_takes_it_along(tmp_pa
         said = json.loads(line)
         # The work has the checkout's cupano, as the script has, and the script's copy of
         # every module the server imports first. A server that keeps its own module path
-        # looks in the directory it is started from before anywhere else. It would have found
-        # this directory's cupano, had it been asked for one, and it would have found this
-        # directory's tifffile, had the script not kept the directory off its path.
+        # looks where PYTHONPATH says and, left to itself, in the directory it is started from
+        # before anywhere else. Asked for a cupano it would have found the other checkout's,
+        # and the work would have run that one. It would have found the start directory's
+        # tifffile, had the script not kept that directory off its path. The script's own is
+        # not that one: having the script's copy would then say nothing of the server. A name
+        # without a file is a bare directory, what an uninstall can leave behind.
         in_script, in_work = said.pop("origins")
         assert Path(in_script["cupano"]).parents[1] == benchmark.REPO_ROOT
+        assert elsewhere not in [Path(file).parent for file in in_script.values() if file]
         assert in_work == in_script
         # The result is of the script's own class. The process that made it was forked from a
         # server that was started with the library path the script was started with, and that
-        # had what the script imports from outside the checkout already, and no cupano.
+        # had what the script imports from outside the checkout already, and no cupano. A
+        # server that takes the script's module path, asked for one, would have had the
+        # checkout's, and the work would have been born with it.
         triton = ["triton"] if importlib.util.find_spec("triton") else []
         assert said == dict(
             own_class=True,

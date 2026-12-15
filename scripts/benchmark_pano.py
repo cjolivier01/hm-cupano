@@ -32,7 +32,9 @@ import tifffile  # noqa: E402
 from PIL import Image  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT) not in sys.path:
+# First on the path, where the path names the checkout already as well: behind an entry that
+# holds another cupano, PYTHONPATH's other checkout say, this one's would never be imported.
+if sys.path[:1] != [str(REPO_ROOT)]:
     sys.path.insert(0, str(REPO_ROOT))
 
 from cupano import (
@@ -183,11 +185,15 @@ def run_capture(cmd: list[str], cwd: Path | None = None) -> str:
 # outside the checkout, in its order, and Triton, which cupano imports. A point's process runs
 # the script again whatever the server holds, and with these in place that costs it a fork and
 # the import of cupano. A name the server cannot import is left to the process. cupano always
-# is: a server that keeps its own module path, as Python 3.12.3's does, would import the
-# cupano of the directory the sweep was started from, another checkout's root say, and the
-# point would run that one. Each process imports the checkout's, through this script's path.
-# Such a server would look there for the other names as well, so run_apart() tells it to
-# leave that directory off its path, which Python 3.11 and later do.
+# is: a server that keeps its own module path, as Python 3.12.3's does, would import whatever
+# cupano that path names, and the point would run that one: another checkout's on PYTHONPATH,
+# an installed copy, or, before Python 3.11 or when the sweep is started with -E, the one in
+# the directory the sweep was started from. Each process imports the checkout's, through this
+# script's path.
+#
+# Such a server would look for the other names in the directory it was started from as well.
+# run_apart() has it leave that directory off its path, which Python 3.11 and later do unless
+# the sweep is started with -E.
 PRELOADED = ("cv2", "numpy", "torch", "tifffile", "PIL.Image", "triton")
 
 
@@ -220,7 +226,20 @@ def run_apart(function: Callable[..., object], *args: object, **kwargs: object) 
     loaded that directory's libgomp on one machine where this process has the system's. It
     also starts with PYTHONSAFEPATH set, which from Python 3.11 keeps the directory the
     sweep was started from off its module path: it is a `python -c`, and this script,
-    started by its path, never looks there.
+    started by its path, looks there only where its own path names that directory. Four
+    starts are not covered. From the checkout's root, where `make benchmark` starts it, from
+    the script's own directory, or with -m, the script does look there; with -E the server
+    is handed the flag and ignores the variable. A server that keeps its own module path
+    can then have a module of one name from another place than the script. For a module in
+    the checkout's root or in the script's own directory it does not take one of those
+    starts. The script puts the root first on its path before it imports cupano, after its
+    other imports, and started by its path without -P, -I or PYTHONSAFEPATH set it has its
+    own directory first from the beginning. A server that takes the script's path looks in
+    the root for every name, so for a module there it can differ from the script for the
+    five imported before cupano. A server that keeps its own path can differ there for
+    Triton, which cupano imports, and for a module in the script's own directory for all
+    six: it has either directory only where PYTHONPATH names it. Neither holds a module of
+    a name the server imports.
 
     The process does not outlive the call: it is killed on every way out of here, an
     interrupt included, and after its answer too if it has not left by then. When this
