@@ -1,110 +1,23 @@
 #include "canvasManager.h"
 
 #include <algorithm>
+#include <cassert>
+#include <utility>
 
 namespace hm {
 namespace pano {
 
-CanvasManager::CanvasManager(CanvasInfo canvas_info, bool minimize_blend, int overlap_pad)
-    : _x1(0),
-      _y1(0),
-      _x2(0),
-      _y2(0),
-      canvas_info_(canvas_info),
-      _overlapping_width(0),
-      _minimize_blend(minimize_blend),
-      _overlap_pad(overlap_pad) {}
+CanvasManager::CanvasManager(CanvasInfo canvas_info) : canvas_info_(std::move(canvas_info)) {}
 
-void CanvasManager::updateMinimizeBlend(const cv::Size& remapped_size_1, const cv::Size& remapped_size_2) {
-  // Ensure that we have at least two positions in the canvas info.
-  assert(canvas_info_.positions.size() >= 2);
-
-  // Extract the positions where images will be placed.
-  _x1 = canvas_info_.positions[0].x;
-  _y1 = canvas_info_.positions[0].y;
-  _x2 = canvas_info_.positions[1].x;
-  _y2 = canvas_info_.positions[1].y;
-
-  // Compute the overlap width between the first image's right edge and the second image's left edge.
-  int width_1 = _remapper_1.width;
-  _overlapping_width = _x1 + width_1 - _x2;
-  const bool has_supported_overlap = _x1 <= _x2 && _overlapping_width > 0;
-  if (!_minimize_blend || !has_supported_overlap) {
-    _minimize_blend = false;
-    return;
-  }
-  _overlap_pad = std::min(_overlap_pad, std::max(0, std::min(_x2 - _x1, canvas_info_.width - width_1)));
-
-  const int blend_width = _overlapping_width + 2 * _overlap_pad;
-
-  if (_minimize_blend) {
-    // Assign X offsets for the two remappers for minimal blending region.
-    _remapper_1.xpos = _x1;
-    // Start overlapping right away in the second remapper.
-    _remapper_2.xpos = _x1 + _overlap_pad;
-    // _remapper_2.xpos = _x2;
-
-    // Define the seam box (the region to be blended) with extra padding.
-    int box_x1 = _x2 - _overlap_pad;
-    // int box_y1 = std::max(0, std::min(_y1, _y2) - _overlap_pad);
-
-    int box_x2 = width_1 + _overlap_pad;
-    // int box_y2 =
-    //     std::min(canvas_info_.height, std::max(_y1 + _remapper_1.height, _y2 + _remapper_2.height) + _overlap_pad);
-
-    // _padded_blended_tlbr = {box_x1, box_y1, box_x2, box_y2};
-
-    // Validate the seam box within the canvas boundaries.
-    assert(box_x1 >= 0);
-    assert(box_x2 <= canvas_info_.width);
-
-    // Compute ROIs for the blend region in each image.
-    // roi_blend_1 = {_x2 - _overlap_pad, 0, remapped_size_1.width - _x2 - _overlap_pad, remapped_size_1.height};
-    remapped_image_roi_blend_1 = {_x2 - _overlap_pad - _x1, 0, blend_width - _overlap_pad, remapped_size_1.height};
-    remapped_image_roi_blend_2 = {0, 0, blend_width - _overlap_pad, remapped_size_2.height};
-    assert(remapped_image_roi_blend_1.width == remapped_image_roi_blend_2.width);
-    assert(remapped_image_roi_blend_1.x + remapped_image_roi_blend_1.width <= _remapper_1.width);
-  }
-}
-
-cv::Mat CanvasManager::convertMaskMat(const cv::Mat& mask) {
-  int padw = 0, padh = 0;
-  int mwidth = mask.cols;
-  int mheight = mask.rows;
-
-  // Ensure mask is not larger than the canvas.
-  assert(mwidth <= canvas_info_.width);
-  assert(mheight <= canvas_info_.height);
-
-  // Determine horizontal/vertical padding for the mask.
-  if (mwidth < canvas_info_.width)
-    padw = canvas_info_.width - mwidth;
-  if (mheight < canvas_info_.height)
-    padh = canvas_info_.height - mheight;
-
-  cv::Mat paddedMask;
-  if (padw > 0 || padh > 0) {
-    // Replicate border pixels on right/bottom to expand the mask.
-    cv::copyMakeBorder(mask, paddedMask, 0, padh, 0, padw, cv::BORDER_REPLICATE);
-  } else {
-    paddedMask = mask;
-  }
-
-  // Double-check final dimensions.
-  assert(paddedMask.cols == canvas_info_.width);
-  assert(paddedMask.rows == canvas_info_.height);
-
-  // If minimizing blend, crop the mask to the overlap region.
-  if (_minimize_blend) {
-    int x_start = canvas_info_.positions[1].x - _overlap_pad;
-    int x_end = _remapper_1.width + _overlap_pad;
-    assert(x_start >= 0 && x_end <= paddedMask.cols);
-
-    cv::Rect roi(x_start, 0, x_end - x_start, paddedMask.rows);
-    return paddedMask(roi);
-  }
-
-  return paddedMask;
+cv::Mat CanvasManager::convertMaskMat(const cv::Mat& mask) const {
+  assert(mask.cols <= canvas_width() && mask.rows <= canvas_height());
+  const int right = std::max(0, canvas_width() - mask.cols);
+  const int bottom = std::max(0, canvas_height() - mask.rows);
+  if (right == 0 && bottom == 0)
+    return mask;
+  cv::Mat padded;
+  cv::copyMakeBorder(mask, padded, 0, bottom, 0, right, cv::BORDER_REPLICATE);
+  return padded;
 }
 
 } // namespace pano

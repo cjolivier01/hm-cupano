@@ -417,7 +417,7 @@ def test_grazing_neighbour_with_zero_weight_does_not_collapse_the_cap():
 
 
 def test_requested_radius_reports_the_request_even_when_the_cap_bites():
-    """The ROI pad is sized from the request, not from the widest seam pixel."""
+    """The ramp still reaches the requested radius away from a pinched seam."""
     width, height, seam_x = 600, 400, 396
     params = FeatherParams(fraction=1.0)
 

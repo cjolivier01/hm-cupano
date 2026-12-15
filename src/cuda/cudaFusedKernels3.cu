@@ -6,7 +6,7 @@
 #include <limits>
 #include "cudaFusedKernels3.h"
 #include "cudaUtils.cuh"
-#include "cupano/pano/canvasManager3.h"
+#include "cupano/pano/canvasManager.h"
 
 namespace hm {
 namespace pano {
@@ -258,7 +258,7 @@ CudaStatus launchFusedRemapToFullKernel3(
     CudaMat<T_compute>& cudaFull2,
     int output_origin_x,
     int output_origin_y,
-    const CanvasManager3& canvas_manager,
+    const CanvasManager& canvas_manager,
     cudaStream_t stream) {
   dim3 block(32, 8);
   dim3 grid(
@@ -312,7 +312,7 @@ CudaStatus launchFusedRemapHardSeam3(
     const CudaMat<uint16_t>& remap_2_y,
     const CudaMat<unsigned char>& hardSeamMask,
     CudaMat<T_output>& canvas,
-    const CanvasManager3& canvas_manager,
+    const CanvasManager& canvas_manager,
     cudaStream_t stream) {
   dim3 block(32, 8);
   dim3 grid(
@@ -363,7 +363,7 @@ CudaStatus launchFusedRemapHardSeam3(
       CudaMat<T_compute>&,                                                  \
       int,                                                                  \
       int,                                                                  \
-      const CanvasManager3&,                                                \
+      const CanvasManager&,                                                 \
       cudaStream_t);
 
 #define INSTANTIATE_CANVAS_KERNELS(T_pipeline)               \
@@ -379,7 +379,7 @@ CudaStatus launchFusedRemapHardSeam3(
       const CudaMat<uint16_t>&,                              \
       const CudaMat<unsigned char>&,                         \
       CudaMat<T_pipeline>&,                                  \
-      const CanvasManager3&,                                 \
+      const CanvasManager&,                                  \
       cudaStream_t);
 
 // Common instantiations
@@ -412,7 +412,7 @@ template CudaStatus launchFusedRemapHardSeam3<Rgb10A2, half4>(
     const CudaMat<uint16_t>&,
     const CudaMat<unsigned char>&,
     CudaMat<half4>&,
-    const CanvasManager3&,
+    const CanvasManager&,
     cudaStream_t);
 
 } // namespace cuda

@@ -711,35 +711,13 @@ TEST(ControlMasks3Test, LoadRejectsPlacementRemapDimensionMismatch) {
   std::filesystem::remove_all(root);
 }
 
-TEST(CanvasManagerTest, MinimizeBlendClampsPaddingToScaledCanvas) {
-  CanvasInfo canvas_info;
-  canvas_info.width = 10;
-  canvas_info.height = 4;
-  canvas_info.positions = {{0, 0}, {3, 0}};
-  CanvasManager manager(canvas_info, true);
-  manager._remapper_1.width = 8;
-  manager._remapper_1.height = 4;
-
-  manager.updateMinimizeBlend(cv::Size(8, 4), cv::Size(7, 4));
-
-  EXPECT_EQ(manager.overlap_padding(), 2);
-  EXPECT_EQ(manager.remapped_image_roi_blend_1.x, 1);
-  EXPECT_EQ(manager.remapped_image_roi_blend_1.width, 7);
-  EXPECT_EQ(manager.remapped_image_roi_blend_2.width, 7);
-}
-
-TEST(CanvasManagerTest, MinimizeBlendFallsBackForReversedLayout) {
-  CanvasInfo canvas_info;
-  canvas_info.width = 12;
-  canvas_info.height = 4;
-  canvas_info.positions = {{4, 0}, {0, 0}};
-  CanvasManager manager(canvas_info, true);
-  manager._remapper_1.width = 8;
-  manager._remapper_1.height = 4;
-
-  manager.updateMinimizeBlend(cv::Size(8, 4), cv::Size(8, 4));
-
-  EXPECT_FALSE(manager.minimize_blend());
+TEST(CanvasManagerTest, ReplicatesBordersToFillCanvas) {
+  CanvasManager manager(CanvasInfo{12, 4, {{4, 0}, {0, 0}}});
+  cv::Mat small(3, 8, CV_8U, cv::Scalar(0));
+  small.at<uchar>(2, 7) = 1;
+  const cv::Mat padded = manager.convertMaskMat(small);
+  EXPECT_EQ(padded.size(), cv::Size(12, 4));
+  EXPECT_EQ(padded.at<uchar>(3, 11), 1);
   const cv::Mat mask(4, 12, CV_8U, cv::Scalar(0));
   EXPECT_EQ(manager.convertMaskMat(mask).size(), mask.size());
 }

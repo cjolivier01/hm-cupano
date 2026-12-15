@@ -48,8 +48,7 @@ class FeatherResult:
     overlap_capped: bool = False
     capped_seam_fraction: float = 0.0
     # The labels the field was actually built from: seam_index with every pixel whose owner has no
-    # data there reassigned to the camera covering it most deeply. A coverage hole inside an
-    # overlap moves a seam, so a blend ROI derived from the original labels can miss the crossfade.
+    # data there reassigned to the camera covering it most deeply.
     corrected_labels: np.ndarray | None = None
     hard: bool = False
 
@@ -98,9 +97,7 @@ def build_weights(
 ) -> FeatherResult:
     """Feathered ``[H, W, N]`` float32 blend weights from a hard seam label image.
 
-    ``seam_index`` must be the padded, canonicalized canvas-sized label image, never a blend-ROI
-    crop: distance transforms are non-local, so cropping first produces a hard edge at the crop
-    boundary. Crop the returned weights instead.
+    ``seam_index`` must be the padded, canonicalized canvas-sized label image.
     """
     params = params or FeatherParams()
     if seam_index.size == 0 or seam_index.dtype != np.uint8 or seam_index.ndim != 2:
@@ -189,8 +186,7 @@ def build_weights(
     # cap holds a radius already, and stays at FLT_MAX where no camera covers.
     radius_map = np.minimum(cap, np.float32(radius)).astype(np.float32)
 
-    # Report against the seam, where the crossfade actually happens. Both sides of a label change,
-    # matching blend_roi::seam_boundary_bbox.
+    # Report against both sides of a label change.
     seam_boundary = np.zeros(canvas_shape, dtype=bool)
     right = labels[:, 1:] != labels[:, :-1]
     seam_boundary[:, :-1] |= right

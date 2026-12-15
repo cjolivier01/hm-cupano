@@ -4,8 +4,7 @@
 #include "cupano/cuda/cudaBlend3.h"
 #include "cupano/cuda/cudaStatus.h"
 #include "cupano/pano/blendMode.h"
-#include "cupano/pano/blendRoi.h"
-#include "cupano/pano/canvasManager3.h"
+#include "cupano/pano/canvasManager.h"
 #include "cupano/pano/controlMasks3.h"
 #include "cupano/pano/cudaMat.h"
 
@@ -88,13 +87,6 @@ struct StitchingContext3 {
   // 3-image Laplacian-blend context (for soft-seam case):
   std::unique_ptr<CudaBatchLaplacianBlendContext3<BaseScalar_t<T_compute>>> laplacian_blend_context;
 
-  // Effective ROI metadata is kept with the scratch buffers so protected compatibility helpers
-  // preserve the same minimized semantics as the public process path.
-  bool minimizes_blend{false};
-  cv::Rect blend_roi_canvas{};
-  cv::Rect write_roi_canvas{};
-  std::array<blend_roi::RemapRoi, 3> remap_rois{};
-
   constexpr int batch_size() const {
     return batch_size_;
   }
@@ -124,7 +116,6 @@ class CudaStitchPano3 {
       const ControlMasks3& control_masks,
       bool quiet = false,
       int max_output_width = 0,
-      bool minimize_blend = true,
       bool compact_workspace = false);
 
   int canvas_width() const {
@@ -139,21 +130,10 @@ class CudaStitchPano3 {
   const CudaStatus status() const {
     return status_;
   }
-  bool minimizes_blend() const {
-    return minimize_blend_ && blend_roi_canvas_.area() > 0 && write_roi_canvas_.area() > 0;
-  }
-  const cv::Rect& blend_roi_canvas() const {
-    return blend_roi_canvas_;
-  }
-  const cv::Rect& write_roi_canvas() const {
-    return write_roi_canvas_;
-  }
   BlendMode blend_mode() const {
     return blend_.mode;
   }
-  // Widest crossfade any seam pixel got, in canvas pixels. Not the width used everywhere and
-  // not an upper bound on the field: away from a pinched seam the local radius can exceed it,
-  // which is why the blend ROI pads from the requested width instead. Zero unless alpha mode.
+  // Widest crossfade at a seam pixel, in canvas pixels. Zero unless alpha mode.
   float feather_radius_px() const {
     return feather_radius_px_;
   }
@@ -172,7 +152,7 @@ class CudaStitchPano3 {
    * blend of the whole canvas reads the cameras through their remap maps where
    * the stitcher has its lone-tap table and the pixel types are ones that route
    * is compiled for, and then remaps nothing: cudaFull0, cudaFull1 and cudaFull2
-   * hold no camera after such a frame. Otherwise, and under a minimized blend,
+   * hold no camera after such a frame. Otherwise,
    * each camera is remapped into those three buffers and the buffers are
    * blended. `fused` picks the remap: process_optimized() when it is set.
    */
@@ -222,7 +202,7 @@ class CudaStitchPano3 {
       const CudaMat<T_input>& inputImage1,
       const CudaMat<T_input>& inputImage2,
       StitchingContext3<T_pipeline, T_compute>& stitch_context,
-      const CanvasManager3& canvas_manager,
+      const CanvasManager& canvas_manager,
       cudaStream_t stream,
       std::unique_ptr<CudaMat<T_pipeline>>&& canvas);
 
@@ -241,7 +221,7 @@ class CudaStitchPano3 {
       const CudaMat<T_input>& inputImage1,
       const CudaMat<T_input>& inputImage2,
       StitchingContext3<T_pipeline, T_compute>& stitch_context,
-      const CanvasManager3& canvas_manager,
+      const CanvasManager& canvas_manager,
       cudaStream_t stream,
       std::unique_ptr<CudaMat<T_pipeline>>&& canvas);
 
@@ -285,13 +265,9 @@ class CudaStitchPano3 {
   // Protected as in CudaStitchPano, so that a test can read the workspace's state through a
   // subclass.
   std::unique_ptr<StitchingContext3<T_pipeline, T_compute>> stitch_context_;
-  std::unique_ptr<CanvasManager3> canvas_manager_;
+  std::unique_ptr<CanvasManager> canvas_manager_;
   BlendSettings blend_{0};
   float feather_radius_px_{0.0f};
-  bool minimize_blend_{false};
-  cv::Rect blend_roi_canvas_{};
-  cv::Rect write_roi_canvas_{};
-  std::array<blend_roi::RemapRoi, 3> remap_rois_{};
   CudaStatus status_;
 };
 

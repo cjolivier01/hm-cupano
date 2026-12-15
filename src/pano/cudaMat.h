@@ -828,9 +828,8 @@ inline constexpr bool kHardSeamTapsInto = kHardSeamTaps<T_output, T_output> || k
  *         a later call to find (detail::upload_tap_table()); the stitchers ask for this table
  *         after everything else they allocate at construction, so that a device with room for
  *         all of that but the table refuses the table and not a scratch buffer or a map; and a
- *         host out of memory throws. The levels of a minimized Laplacian's pyramid are part of
- *         that: the stitchers ask for them at construction, before the table
- *         (allocate_levels_ahead()). The order covers the constructor only. On the frame route
+ *         host out of memory throws.
+ *         The order covers the constructor only. On the frame route
  *         a canvas process() allocates for a caller that hands it none is asked for after the
  *         table, and so is what the two-camera stitcher's pyramid dump allocates. The stitchers
  *         ask for no table over a seam map that is not their canvas's size

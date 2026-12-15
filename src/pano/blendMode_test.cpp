@@ -18,7 +18,6 @@ TEST(BlendSettingsTest, BareIntPreservesTheHistoricalEncoding) {
   EXPECT_EQ(hard.mode, BlendMode::kHardSeam);
   EXPECT_TRUE(hard.is_hard_seam());
   EXPECT_FALSE(hard.is_soft());
-  EXPECT_EQ(hard.roi_levels(), 0);
   EXPECT_TRUE(hard.Validate().empty());
 
   for (int levels : {1, 2, 6, 11}) {
@@ -27,7 +26,6 @@ TEST(BlendSettingsTest, BareIntPreservesTheHistoricalEncoding) {
     EXPECT_FALSE(laplacian.is_hard_seam()) << levels;
     EXPECT_TRUE(laplacian.is_soft()) << levels;
     EXPECT_EQ(laplacian.num_levels, levels);
-    EXPECT_EQ(laplacian.roi_levels(), levels);
     EXPECT_TRUE(laplacian.Validate().empty()) << levels;
   }
 }
@@ -59,11 +57,9 @@ TEST(BlendSettingsTest, AlphaValidatesItsFraction) {
   EXPECT_FALSE(BlendSettings::Alpha(BlendSettings::kMaxFeatherFraction + 0.01f).Validate().empty());
   EXPECT_FALSE(BlendSettings::Alpha(std::numeric_limits<float>::quiet_NaN()).Validate().empty());
 
-  // Alpha is a soft mode with no pyramid, so the blend ROI sees zero levels.
   const BlendSettings alpha = BlendSettings::Alpha(0.1f);
   EXPECT_TRUE(alpha.is_soft());
   EXPECT_FALSE(alpha.is_hard_seam());
-  EXPECT_EQ(alpha.roi_levels(), 0);
 }
 
 // The blends that are one kernel over the full-resolution images: alpha at any feather, and a
@@ -98,7 +94,6 @@ TEST(BlendSettingsTest, HardSeamFactoryMatchesTheBareZero) {
   const BlendSettings bare = 0;
   EXPECT_EQ(factory.mode, bare.mode);
   EXPECT_EQ(factory.num_levels, bare.num_levels);
-  EXPECT_EQ(factory.roi_levels(), bare.roi_levels());
   EXPECT_TRUE(factory.Validate().empty());
 }
 

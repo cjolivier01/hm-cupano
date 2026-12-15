@@ -491,7 +491,7 @@ def prepare_benchmark_directory(
         # ControlMasks::load inverts a grayscale seam: the darkest value becomes label 1 (image 1,
         # placed at x=0) and the brightest becomes label 0 (image 2, placed at x=stride). Writing
         # 255 on the left would therefore hand the left edge of the canvas to the camera that does
-        # not cover it, leaving two thirds of the panorama black and disabling minimize_blend.
+        # not cover it, leaving two thirds of the panorama black.
         seam = np.zeros((canvas_height, canvas_width), dtype=np.uint8)
         seam[:, stride + overlap // 2 :] = 255
         write_whole(base_directory / "seam_file.png", lambda path: write_encoded(path, seam))
@@ -590,7 +590,6 @@ def benchmark_python(
                 blend_mode=None if blend_mode == "auto" else blend_mode,
                 control_masks=masks,
                 quiet=True,
-                minimize_blend=False,  # match the C++ side; see benchmark_cpp
                 backend="triton",
                 enable_cuda_graphs=enable_cuda_graphs,
             )
@@ -605,7 +604,6 @@ def benchmark_python(
                 blend_mode=None if blend_mode == "auto" else blend_mode,
                 control_masks=masks,
                 quiet=True,
-                minimize_blend=False,  # match the C++ side; see benchmark_cpp
                 backend="triton",
                 enable_cuda_graphs=enable_cuda_graphs,
             )
@@ -718,9 +716,7 @@ def lends_output(pixel_types: str, blend_mode: str, levels: int) -> bool:
     """Whether a C++ stitcher asked for a borrowed output has one to lend.
 
     It lends its workspace where its pipeline and compute types are the same and the blend is a
-    soft one over the whole canvas. A hard seam, a minimized blend and mixed types all return a
-    canvas the caller owns. benchmark_cpp() always turns minimizing off, which leaves the types
-    and the hard seam.
+    soft one over the whole canvas. A hard seam or mixed types return a canvas the caller owns.
     """
     hard_seam = blend_mode == "hard" or (blend_mode == "auto" and levels == 0)
     return pixel_types in LENDING_PIXEL_TYPES and not hard_seam
@@ -748,7 +744,6 @@ def benchmark_cpp(
         # hard-seam baseline with the blend confined to a band around the seam. That hides the
         # blend path being measured: at 2048x1024 with one level, the baseline remap is ~64% of
         # the frame and the blend kernel ~14%. Benchmark the full-canvas blend instead.
-        "--minimize=0",
         f"--pixel-types={pixel_types}",
     ]
     if config.binary_kind == "n":

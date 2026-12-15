@@ -41,10 +41,3 @@ class CanvasInfo:
     width: int
     height: int
     positions: list[tuple[int, int]] = field(default_factory=list)
-
-
-@dataclass
-class Remapper:
-    width: int = 0
-    height: int = 0
-    xpos: int = 0

@@ -399,7 +399,6 @@ def test_n_camera_cpp_benchmark_passes_image_count(monkeypatch, tmp_path: Path) 
             "--batch-size=1",
             # The benchmark measures the full-canvas blend, not the seam-ROI blend the
             # binaries default to.
-            "--minimize=0",
             "--pixel-types=f16-f16",
             "--num-images=4",
         ]

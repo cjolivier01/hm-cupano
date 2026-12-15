@@ -7,7 +7,7 @@
 namespace hm {
 namespace pano {
 
-class CanvasManager3;
+class CanvasManager;
 
 namespace cuda {
 
@@ -31,7 +31,7 @@ CudaStatus launchFusedRemapToFullKernel3(
     CudaMat<T_compute>& cudaFull2,
     int output_origin_x,
     int output_origin_y,
-    const CanvasManager3& canvas_manager,
+    const CanvasManager& canvas_manager,
     cudaStream_t stream);
 
 // Source-compatible full-canvas overload.
@@ -49,7 +49,7 @@ inline CudaStatus launchFusedRemapToFullKernel3(
     CudaMat<T_compute>& cudaFull0,
     CudaMat<T_compute>& cudaFull1,
     CudaMat<T_compute>& cudaFull2,
-    const CanvasManager3& canvas_manager,
+    const CanvasManager& canvas_manager,
     cudaStream_t stream) {
   return launchFusedRemapToFullKernel3(
       inputImage0,
@@ -87,7 +87,7 @@ CudaStatus launchFusedRemapHardSeam3(
     const CudaMat<uint16_t>& remap_2_y,
     const CudaMat<unsigned char>& hardSeamMask,
     CudaMat<T_output>& canvas,
-    const CanvasManager3& canvas_manager,
+    const CanvasManager& canvas_manager,
     cudaStream_t stream);
 
 } // namespace cuda

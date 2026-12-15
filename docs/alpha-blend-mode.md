@@ -123,9 +123,7 @@ above it or below, for about a third of `x`, and a camera that tapers at its own
 with no other weight there, is such a quotient. `build_weights()` therefore sets those weights to
 one after dividing. An exact divide, numpy's among them, has no need of that.
 
-The field is built once at construction, on the full padded canvas and then cropped. Distance
-transforms are non-local, so building them from a blend-ROI crop would invent a boundary at the
-crop edge.
+The stitcher builds the field once at construction on the full padded canvas.
 
 ## Feather width
 
@@ -138,8 +136,7 @@ The radius is the total ramp width in canvas pixels, centred on the seam, and it
 pixel as described above. `feather_radius_px()` reports the *widest* crossfade any seam pixel got
 and
 `Result::min_seam_radius_px` the narrowest, which is what tells you whether some part of the seam
-is effectively hard. Neither is a safe blend-ROI pad: the local radius grows away from a pinched
-seam, so the ROI pads with `Result::requested_radius_px`, the width asked for before the cap.
+is effectively hard. The local radius can grow away from a pinched seam.
 
 `min_seam_radius_px` is a single worst pixel, and on a real rig it is almost always small: a
 coverage
@@ -166,39 +163,6 @@ Laplacian path run once at full resolution: the same kernels, the same mask layo
 alpha-validity semantics, with no pyramid, no context and no device allocation. They live in the
 same translation units as the kernels they call, which are file-local (anonymous namespaces in the
 three- and N-camera units).
-
-Two things about the ROI are easy to get backwards, and both cost real pixels.
-
-The ROI is sized from `Result::corrected_labels`, not from the seam handed in. Correction moves a
-seam to the edge of any coverage hole inside an overlap, and a ROI built from the original labels
-does not know that seam is there.
-
-The coverage guard, `blend_roi::hard_baseline_covers_soft_owners_outside_write`, takes the
-*original* labels instead. It protects the hard baseline in `cudaBlendHardSeam`, which is built
-from the originals, and a corrected owner covers by construction, so checking corrected labels
-would only ever fail where no camera covers at all.
-
-The two are independent, not one subsuming the other, and the argument for the pair runs:
-correction fires exactly where the original owner has no data and some other camera does, and the
-guard fails exactly when
-some pixel *outside* the write ROI has an original owner with no data. So a guard pass means
-corrected and original agree everywhere outside the ROI, while the corrected-label ROI plus the
-feather pad covers the whole band of every corrected seam inside it. The guard alone is not
-enough, because it never looks inside the ROI: a hole landing there passes it, and the seam the
-correction moves to that hole's edge still feathers outward. Sizing the ROI from the corrected
-labels also grows it over such a hole, which can re-enable minimizing where the guard used to veto
-it.
-
-A consequence worth knowing: on a rig with uncovered canvas outside the write ROI the guard turns
-minimizing off entirely. On `vegas-calheat-1`, 10.8% uncovered, expect the minimized path not to
-engage.
-
-Alpha mode has no pyramid, so `BlendSettings::roi_levels()` reports zero levels to
-`blend_roi::select_regions`, which zeroes the blend ROI's pyramid margin. The write ROI is padded
-by `max(overlap_padding, ceil(requested_radius_px/2) + 1)` so it covers the crossfade. The
-request, not the seam maximum: the local radius grows away from a pinched seam, so the band can
-reach far past the widest radius any seam pixel got; outside alpha mode that
-extra term is zero, leaving existing callers' ROIs untouched.
 
 `cupano/feather.py` mirrors the C++ step for step and calls the same `cv2.distanceTransform`.
 `scripts/compare_feather_parity.py --all` checks the two element by element over seven rigs (2, 3
@@ -243,14 +207,13 @@ pair the entry points are compiled for (`kAlphaBlendRemaps`, `cudaMat.h`): `ucha
 `float3`, `float4` or `half3`; `float4` over `float4`; `half4` over `half4`; packed `Rgb10A2`
 over `half4`. The three-camera stitcher has five of the six: it does not link for `uchar4` over
 `float3`. Those come from the CUDA sources, which the HIP build shares, though the route has not
-been built or run there. Other pairs, the Vulkan backend and a minimized blend remap first. A blend that was asked to minimize and found
-no region to minimize covers the whole canvas and takes the route like any other, in all three
-stitchers. In the three-camera stitcher the route stands in for either remap and gives a map
+been built or run there. Other pairs and the Vulkan backend remap first.
+In the three-camera stitcher the route stands in for either remap and gives a map
 entry outside the frame the alpha that remap would have: opaque for the reference remap,
 transparent for the fused one.
 
 A stitcher builds the table only where a frame could use it: the blend is alpha or a Laplacian
-(one of more than one level reads the same table, see below), it is not minimized, and the
+(one of more than one level reads the same table, see below), and the
 pipeline's pixel type - or packed `Rgb10A2`, where the pipeline is `half4` - is the input of one
 of those pairs (`kStitcherAlphaBlendRemaps`). A `uchar3` pipeline, a `<half4, float4>` stitcher and every
 stitcher of the Vulkan build have no such pair, build no table and pay nothing for it. Nor is
@@ -315,7 +278,7 @@ uses two kernels of its own that read the same maps and the same table; see
   the hard-seam path does.
 - `CudaPano{,3,N}AlphaTest` cover the stitchers end to end: zero feather reproduces the hard seam
   byte for byte, a constant input is preserved exactly, the crossfade is confined to the seam band,
-  minimized and full-canvas blends agree, and compact and reference workspaces agree.
+  and compact and reference workspaces agree.
 - `//src/pano:blendRemapped_test` builds each stitcher twice and takes the lone-tap table away
   from one, which sends it down the remap-first route. The two must return the same bytes over
   three frames, for 2, 3 and N cameras (N from 2 to 8), both three-camera remap routes and a
@@ -325,8 +288,7 @@ uses two kernels of its own that read the same maps and the same table; see
   transparent pixels and, where they are floating point, negative zeros that lone taps land on.
   The stitcher that kept its table must not have remapped a frame and the other must have, and
   a pair that leaves `kAlphaBlendRemaps` stops the test from building. The comparison also runs
-  on a panorama scaled by `max_output_width` and on a rig that was asked to minimize and could
-  not.
+  on a panorama scaled by `max_output_width`.
 
   Further cases swap the table for one that sends every pixel to one frame pixel, which must
   change the image; check each stitcher's table against the map entries it should hold; send a
@@ -335,7 +297,7 @@ uses two kernels of its own that read the same maps and the same table; see
   compact pyramid, may land in it and the stitcher that remaps first has to get the same bytes
   whatever the frame before left; follow
   a staged result with a frame that remaps; and check which stitchers have a table at all: none
-  where the blend minimizes, where the pixel types have no pair, or where the maps are not as
+  where the pixel types have no pair, or where the maps are not as
   uploaded. A stitcher that goes without has to say so, in one line and not when it is quiet,
   and one that has its table has to say nothing. The line is compared whole: the size of the
   stitcher's own mask at four bytes a pixel, the device or the maps as the reason, and the

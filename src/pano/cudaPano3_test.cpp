@@ -141,7 +141,6 @@ cv::Mat run_pano3(
     const ControlMasks3& masks,
     const std::array<cv::Mat, 3>& host_inputs,
     int num_levels,
-    bool minimize_blend,
     bool fused,
     int max_output_width = 0,
     bool hard_seam_taps = true) {
@@ -154,8 +153,7 @@ cv::Mat run_pano3(
       num_levels,
       masks,
       /*quiet=*/true,
-      max_output_width,
-      minimize_blend);
+      max_output_width);
   if (!pano.status().ok()) {
     ADD_FAILURE() << pano.status().message();
     return {};
@@ -195,147 +193,6 @@ void expect_mats_near(const cv::Mat& expected, const cv::Mat& actual, float tole
 }
 
 } // namespace
-
-TEST(BlendRoiTest, FindsHorizontalAndVerticalOneDimensionalBoundaries) {
-  cv::Mat horizontal(1, 7, CV_8U, cv::Scalar(0));
-  horizontal.colRange(3, 7).setTo(1);
-  const auto horizontal_bbox = hm::pano::blend_roi::seam_boundary_bbox(horizontal);
-  ASSERT_TRUE(horizontal_bbox.has_value());
-  EXPECT_EQ(*horizontal_bbox, cv::Rect(2, 0, 2, 1));
-
-  cv::Mat vertical(7, 1, CV_8U, cv::Scalar(0));
-  vertical.rowRange(4, 7).setTo(2);
-  const auto vertical_bbox = hm::pano::blend_roi::seam_boundary_bbox(vertical);
-  ASSERT_TRUE(vertical_bbox.has_value());
-  EXPECT_EQ(*vertical_bbox, cv::Rect(0, 3, 1, 2));
-}
-
-TEST(BlendRoiTest, UnionsDisconnectedBoundariesAndAlignsBlendOrigin) {
-  cv::Mat seam(384, 768, CV_8U, cv::Scalar(0));
-  seam.colRange(256, 512).setTo(1);
-  seam.colRange(512, 768).setTo(2);
-
-  const hm::pano::blend_roi::Regions regions = hm::pano::blend_roi::select_regions(seam, 4, 128);
-  ASSERT_GT(regions.blend.area(), 0);
-  EXPECT_EQ(regions.blend.x % hm::pano::blend_roi::pyramid_alignment(4), 0);
-  EXPECT_EQ(regions.blend.y % hm::pano::blend_roi::pyramid_alignment(4), 0);
-  EXPECT_LT(regions.blend.area(), seam.cols * seam.rows);
-  EXPECT_LE(regions.blend.x, regions.write.x);
-  EXPECT_GE(regions.blend.x + regions.blend.width, regions.write.x + regions.write.width);
-}
-
-TEST(BlendRoiTest, ConstantMaskFallsBackToFullBlend) {
-  cv::Mat seam(33, 65, CV_8U, cv::Scalar(1));
-  const hm::pano::blend_roi::Regions regions = hm::pano::blend_roi::select_regions(seam, 4, 128);
-  EXPECT_EQ(regions.blend.area(), 0);
-  EXPECT_EQ(regions.write.area(), 0);
-}
-
-TEST(BlendRoiTest, NearFullBlendRoiFallsBack) {
-  cv::Mat seam(256, 1024, CV_8U, cv::Scalar(0));
-  seam.colRange(170, 830).setTo(1);
-  const hm::pano::blend_roi::Regions regions = hm::pano::blend_roi::select_regions(seam, 4, 128);
-  EXPECT_EQ(regions.blend.area(), 0);
-  EXPECT_EQ(regions.write.area(), 0);
-}
-
-// ----------------------------------------------------------------------------
-// 1) Invalid ControlMasks3: constructor should set an error status.
-// ----------------------------------------------------------------------------
-
-#if 0
-TEST(CudaStitchPano3_InvalidControlMasks, ConstructorReportsError) {
-  // Create an empty ControlMasks3 (never loaded), so is_valid() == false.
-  ControlMasks3 badMasks;
-  ASSERT_FALSE(badMasks.is_valid());
-
-  // Construct the 3‐image stitcher with invalid masks:
-  hm::pano::cuda::CudaStitchPano3<unsigned char, float> stitch(
-      /*batch_size=*/1,
-      /*num_levels=*/1,
-      badMasks,
-      /*quiet=*/true);
-
-  // The internal status should be an error.
-  auto status = stitch.status();
-  ASSERT_FALSE(status.ok());
-}
-
-// ----------------------------------------------------------------------------
-// 2) Hard‐seam trivial: a 1×1 mask value = 2 → third image should appear.
-// ----------------------------------------------------------------------------
-TEST(CudaStitchPano3_HardSeamTrivial, ThirdImageWins) {
-  // 2a) Build a 1×1 single‐channel uchar mask with value 2 (indicating “use image #3”).
-  cv::Mat seam_mask(1, 1, CV_8U, cv::Scalar(2));
-
-  // 2b) Build 1×1 remap mats for all three images (identity mappings).
-  cv::Mat map1x(1, 1, CV_16U, cv::Scalar(0));
-  cv::Mat map1y(1, 1, CV_16U, cv::Scalar(0));
-  cv::Mat map2x(1, 1, CV_16U, cv::Scalar(0));
-  cv::Mat map2y(1, 1, CV_16U, cv::Scalar(0));
-  cv::Mat map3x(1, 1, CV_16U, cv::Scalar(0));
-  cv::Mat map3y(1, 1, CV_16U, cv::Scalar(0));
-
-  // 2c) Define three spatial positions so that all three images map to (0,0) in a 1×1 canvas.
-  SpatialTiff pos0{0.0f, 0.0f}, pos1{0.0f, 0.0f}, pos2{0.0f, 0.0f};
-  std::vector<SpatialTiff> positions = {pos0, pos1, pos2};
-
-  // 2d) Fill a valid ControlMasks3 with all six remap mats, the seam mask, and three positions.
-  ControlMasks3 masks;
-  masks.img0_col = map1x;
-  masks.img0_row = map1y;
-  masks.img1_col = map2x;
-  masks.img1_row = map2y;
-  masks.img2_col = map3x;
-  masks.img2_row = map3y;
-  masks.whole_seam_mask_image = seam_mask;
-  masks.positions = positions;
-  ASSERT_TRUE(masks.is_valid());
-  ASSERT_EQ(masks.canvas_width(), 1u);
-  ASSERT_EQ(masks.canvas_height(), 1u);
-
-  // 2e) Create three 1×1 host images (uchar):
-  //     image1 pixel=10, image2 pixel=50, image3 pixel=200.
-  cv::Mat host1(1, 1, CV_8UC3, cv::Scalar(10));
-  cv::Mat host2(1, 1, CV_8UC3, cv::Scalar(50));
-  cv::Mat host3(1, 1, CV_8UC3, cv::Scalar(200));
-
-  // 2f) Upload them into CudaMat<uchar>:
-  using CudaMatU = hm::CudaMat<uchar3>;
-  auto d_img0 = std::make_unique<CudaMatU>(/*batchSize=*/1, /*width=*/1, /*height=*/1);
-  auto d_img1 = std::make_unique<CudaMatU>(/*batchSize=*/1, /*width=*/1, /*height=*/1);
-  auto d_img2 = std::make_unique<CudaMatU>(/*batchSize=*/1, /*width=*/1, /*height=*/1);
-  CUDA_CHECK(d_img0->upload(host1));
-  CUDA_CHECK(d_img1->upload(host2));
-  CUDA_CHECK(d_img2->upload(host3));
-
-  // 2g) Create a 1×1 output canvas:
-  auto d_canvas = std::make_unique<CudaMatU>(/*batchSize=*/1, /*width=*/1, /*height=*/1);
-
-  // 2h) Instantiate the 3-image stitcher in hard‐seam mode (num_levels=0):
-  hm::pano::cuda::CudaStitchPano3<uchar3, float3> stitch(
-      /*batch_size=*/1,
-      /*num_levels=*/0,
-      masks,
-      /*quiet=*/true);
-
-  ASSERT_TRUE(stitch.status().ok());
-
-  // 2i) Call process(): expect the single pixel to come from image3 (value=200).
-  auto resultOr = stitch.process(*d_img0, *d_img1, *d_img2, /*stream=*/0, std::move(d_canvas));
-  ASSERT_TRUE(resultOr.ok()) << resultOr.status().message();
-
-  std::unique_ptr<CudaMatU> d_out = std::move(resultOr.ConsumeValueOrDie());
-  ASSERT_EQ(d_out->width(), 1);
-  ASSERT_EQ(d_out->height(), 1);
-
-  // 2j) Download and verify:
-  cv::Mat hostOut = d_out->download();
-  ASSERT_EQ(hostOut.type(), CV_8UC3);
-  uchar pixel = hostOut.at<uchar>(0, 0);
-  EXPECT_EQ(pixel, static_cast<uchar>(200));
-}
-#endif
 
 // ----------------------------------------------------------------------------
 // 3) Soft‐seam trivial: 1×1 labeled seam with value=1 (one-hot for image #1).
@@ -438,125 +295,7 @@ TEST(CudaStitchPano3_MaxOutputWidth, ConstructorScalesMasksBeforeCanvasAllocatio
   EXPECT_EQ(masks.canvas_height(), 32u);
 }
 
-TEST(CudaStitchPano3_MinimizeBlend, FusedAndLegacyMatchFullCanvasAcrossSeparatedSeams) {
-  constexpr int W = 768;
-  constexpr int H = 384;
-  constexpr int LEVELS = 4;
-  const std::array<cv::Size, 3> sizes = {cv::Size(W, H), cv::Size(W, H), cv::Size(W, H)};
-  const std::array<cv::Point, 3> positions = {cv::Point(0, 0), cv::Point(0, 0), cv::Point(0, 0)};
-  cv::Mat seam(H, W, CV_8U, cv::Scalar(0));
-  seam.colRange(W / 3, 2 * W / 3).setTo(1);
-  seam.colRange(2 * W / 3, W).setTo(2);
-  ControlMasks3 masks = make_masks3(sizes, positions, seam);
-  const std::array<cv::Mat, 3> inputs = {
-      make_pattern_image(W, H, 0), make_pattern_image(W, H, 1), make_pattern_image(W, H, 2)};
-
-  hm::pano::cuda::CudaStitchPano3<float4, float4> minimized(
-      /*batch_size=*/1,
-      LEVELS,
-      masks,
-      /*quiet=*/true,
-      /*max_output_width=*/0,
-      /*minimize_blend=*/true);
-  ASSERT_TRUE(minimized.status().ok()) << minimized.status().message();
-  ASSERT_TRUE(minimized.minimizes_blend());
-  EXPECT_LT(minimized.blend_roi_canvas().area(), W * H);
-
-  const cv::Mat full_fused = run_pano3(masks, inputs, LEVELS, /*minimize_blend=*/false, /*fused=*/true);
-  const cv::Mat minimized_fused = run_pano3(masks, inputs, LEVELS, /*minimize_blend=*/true, /*fused=*/true);
-  const cv::Mat full_legacy = run_pano3(masks, inputs, LEVELS, /*minimize_blend=*/false, /*fused=*/false);
-  const cv::Mat minimized_legacy = run_pano3(masks, inputs, LEVELS, /*minimize_blend=*/true, /*fused=*/false);
-
-  ASSERT_FALSE(full_fused.empty());
-  ASSERT_FALSE(minimized_fused.empty());
-  ASSERT_FALSE(full_legacy.empty());
-  ASSERT_FALSE(minimized_legacy.empty());
-  expect_mats_near(full_fused, minimized_fused);
-  expect_mats_near(full_fused, full_legacy);
-  expect_mats_near(full_fused, minimized_legacy);
-}
-
-TEST(CudaStitchPano3_MinimizeBlend, NonzeroVerticalBlendOriginMatchesFullCanvas) {
-  constexpr int W = 384;
-  constexpr int H = 1024;
-  constexpr int LEVELS = 3;
-  const std::array<cv::Size, 3> sizes = {cv::Size(W, H), cv::Size(W, H), cv::Size(W, H)};
-  const std::array<cv::Point, 3> positions = {cv::Point(0, 0), cv::Point(0, 0), cv::Point(0, 0)};
-  cv::Mat seam(H, W, CV_8U, cv::Scalar(0));
-  seam(cv::Rect(W / 3, 3 * H / 8, W / 3, H / 4)).setTo(1);
-  seam(cv::Rect(2 * W / 3, 3 * H / 8, W / 3, H / 4)).setTo(2);
-  ControlMasks3 masks = make_masks3(sizes, positions, seam);
-  const std::array<cv::Mat, 3> inputs = {
-      make_pattern_image(W, H, 0), make_pattern_image(W, H, 1), make_pattern_image(W, H, 2)};
-
-  hm::pano::cuda::CudaStitchPano3<float4, float4> minimized(
-      /*batch_size=*/1,
-      LEVELS,
-      masks,
-      /*quiet=*/true,
-      /*max_output_width=*/0,
-      /*minimize_blend=*/true);
-  ASSERT_TRUE(minimized.status().ok()) << minimized.status().message();
-  ASSERT_TRUE(minimized.minimizes_blend());
-  ASSERT_GT(minimized.blend_roi_canvas().y, 0);
-  EXPECT_LT(minimized.blend_roi_canvas().area(), W * H);
-
-  const cv::Mat full_fused = run_pano3(masks, inputs, LEVELS, /*minimize_blend=*/false, /*fused=*/true);
-  const cv::Mat minimized_fused = run_pano3(masks, inputs, LEVELS, /*minimize_blend=*/true, /*fused=*/true);
-  const cv::Mat full_legacy = run_pano3(masks, inputs, LEVELS, /*minimize_blend=*/false, /*fused=*/false);
-  const cv::Mat minimized_legacy = run_pano3(masks, inputs, LEVELS, /*minimize_blend=*/true, /*fused=*/false);
-
-  ASSERT_FALSE(full_fused.empty());
-  ASSERT_FALSE(minimized_fused.empty());
-  ASSERT_FALSE(full_legacy.empty());
-  ASSERT_FALSE(minimized_legacy.empty());
-  expect_mats_near(full_fused, minimized_fused);
-  expect_mats_near(full_fused, full_legacy);
-  expect_mats_near(full_fused, minimized_legacy);
-}
-
-TEST(CudaStitchPano3_MinimizeBlend, CappedAndUnmappedSoftSeamsMatchFullCanvas) {
-  constexpr int W = 768;
-  constexpr int H = 384;
-  constexpr int LEVELS = 4;
-  constexpr int MAX_OUTPUT_WIDTH = W / 2;
-  const std::array<cv::Size, 3> sizes = {cv::Size(W, H), cv::Size(W, H), cv::Size(W, H)};
-  const std::array<cv::Point, 3> positions = {cv::Point(0, 0), cv::Point(0, 0), cv::Point(0, 0)};
-  cv::Mat seam(H, W, CV_8U, cv::Scalar(0));
-  seam.colRange(W / 3, 2 * W / 3).setTo(1);
-  seam.colRange(2 * W / 3, W).setTo(2);
-  ControlMasks3 masks = make_masks3(sizes, positions, seam);
-  constexpr uint16_t UNMAPPED = 65535;
-  masks.img1_col(cv::Rect(W / 2 - 8, H / 2 - 8, 16, 16)).setTo(UNMAPPED);
-  masks.img1_row(cv::Rect(W / 2 - 8, H / 2 - 8, 16, 16)).setTo(UNMAPPED);
-  const std::array<cv::Mat, 3> inputs = {
-      make_pattern_image(W, H, 0), make_pattern_image(W, H, 1), make_pattern_image(W, H, 2)};
-
-  hm::pano::cuda::CudaStitchPano3<float4, float4> minimized(
-      /*batch_size=*/1,
-      LEVELS,
-      masks,
-      /*quiet=*/true,
-      MAX_OUTPUT_WIDTH,
-      /*minimize_blend=*/true);
-  ASSERT_TRUE(minimized.status().ok()) << minimized.status().message();
-  ASSERT_TRUE(minimized.minimizes_blend());
-  EXPECT_EQ(minimized.canvas_width(), MAX_OUTPUT_WIDTH);
-  EXPECT_LT(minimized.blend_roi_canvas().area(), minimized.canvas_width() * minimized.canvas_height());
-
-  const cv::Mat full = run_pano3(masks, inputs, LEVELS, /*minimize_blend=*/false, /*fused=*/true, MAX_OUTPUT_WIDTH);
-  const cv::Mat mini_fused =
-      run_pano3(masks, inputs, LEVELS, /*minimize_blend=*/true, /*fused=*/true, MAX_OUTPUT_WIDTH);
-  const cv::Mat mini_legacy =
-      run_pano3(masks, inputs, LEVELS, /*minimize_blend=*/true, /*fused=*/false, MAX_OUTPUT_WIDTH);
-  ASSERT_FALSE(full.empty());
-  ASSERT_FALSE(mini_fused.empty());
-  ASSERT_FALSE(mini_legacy.empty());
-  expect_mats_near(full, mini_fused);
-  expect_mats_near(full, mini_legacy);
-}
-
-TEST(CudaStitchPano3_MinimizeBlend, SpecializedThreeMatchesGenericNThree) {
+TEST(CudaStitchPano3_SoftSeam, SpecializedThreeMatchesGenericNThree) {
   constexpr int W = 768;
   constexpr int H = 256;
   constexpr int LEVELS = 4;
@@ -568,7 +307,7 @@ TEST(CudaStitchPano3_MinimizeBlend, SpecializedThreeMatchesGenericNThree) {
   ControlMasks3 masks3 = make_masks3(sizes, positions, seam);
   const std::array<cv::Mat, 3> host_inputs = {
       make_pattern_image(W, H, 0), make_pattern_image(W, H, 1), make_pattern_image(W, H, 2)};
-  const cv::Mat specialized = run_pano3(masks3, host_inputs, LEVELS, /*minimize_blend=*/true, /*fused=*/true);
+  const cv::Mat specialized = run_pano3(masks3, host_inputs, LEVELS, /*fused=*/true);
   ASSERT_FALSE(specialized.empty());
 
   hm::pano::ControlMasksN masks_n;
@@ -587,10 +326,8 @@ TEST(CudaStitchPano3_MinimizeBlend, SpecializedThreeMatchesGenericNThree) {
       /*batch_size=*/1,
       LEVELS,
       masks_n,
-      /*minimize_blend=*/true,
       /*quiet=*/true);
   ASSERT_TRUE(generic.status().ok()) << generic.status().message();
-  ASSERT_TRUE(generic.minimizes_blend());
   auto canvas = std::make_unique<hm::CudaMat<float4>>(1, generic.canvas_width(), generic.canvas_height());
   auto generic_result = generic.process(input_ptrs, /*stream=*/0, std::move(canvas));
   ASSERT_TRUE(generic_result.ok()) << generic_result.status().message();
@@ -599,84 +336,7 @@ TEST(CudaStitchPano3_MinimizeBlend, SpecializedThreeMatchesGenericNThree) {
   expect_mats_near(specialized, generic_output);
 }
 
-TEST(CudaStitchPano3_MinimizeBlend, ReorderedOffsetFootprintsMatchFullCanvas) {
-  constexpr int W = 384;
-  constexpr int H = 320;
-  constexpr int CANVAS_W = 640;
-  constexpr int CANVAS_H = 416;
-  constexpr int LEVELS = 3;
-  const std::array<cv::Size, 3> sizes = {cv::Size(W, H), cv::Size(W, H), cv::Size(W, H)};
-  const std::array<cv::Point, 3> positions = {cv::Point(256, 96), cv::Point(0, 0), cv::Point(128, 48)};
-  cv::Mat seam(CANVAS_H, CANVAS_W, CV_8U, cv::Scalar(1));
-  seam.colRange(224, 416).setTo(2);
-  seam.colRange(416, CANVAS_W).setTo(0);
-  ControlMasks3 masks = make_masks3(sizes, positions, seam);
-  const std::array<cv::Mat, 3> inputs = {
-      make_pattern_image(W, H, 0), make_pattern_image(W, H, 1), make_pattern_image(W, H, 2)};
-
-  const cv::Mat full = run_pano3(masks, inputs, LEVELS, /*minimize_blend=*/false, /*fused=*/true);
-  const cv::Mat minimized = run_pano3(masks, inputs, LEVELS, /*minimize_blend=*/true, /*fused=*/true);
-  const cv::Mat minimized_legacy = run_pano3(masks, inputs, LEVELS, /*minimize_blend=*/true, /*fused=*/false);
-  ASSERT_FALSE(full.empty());
-  ASSERT_FALSE(minimized.empty());
-  ASSERT_FALSE(minimized_legacy.empty());
-  expect_mats_near(full, minimized);
-  expect_mats_near(full, minimized_legacy);
-}
-
-TEST(CudaStitchPano3_MinimizeBlend, NoBoundaryUsesFullSoftFallback) {
-  constexpr int W = 96;
-  constexpr int H = 64;
-  const std::array<cv::Size, 3> sizes = {cv::Size(W, H), cv::Size(W, H), cv::Size(W, H)};
-  const std::array<cv::Point, 3> positions = {cv::Point(0, 0), cv::Point(0, 0), cv::Point(0, 0)};
-  cv::Mat seam(H, W, CV_8U, cv::Scalar(1));
-  ControlMasks3 masks = make_masks3(sizes, positions, seam);
-  const std::array<cv::Mat, 3> inputs = {
-      make_pattern_image(W, H, 0), make_pattern_image(W, H, 1), make_pattern_image(W, H, 2)};
-
-  hm::pano::cuda::CudaStitchPano3<float4, float4> pano(
-      /*batch_size=*/1,
-      /*num_levels=*/3,
-      masks,
-      /*quiet=*/true,
-      /*max_output_width=*/0,
-      /*minimize_blend=*/true);
-  ASSERT_TRUE(pano.status().ok()) << pano.status().message();
-  EXPECT_FALSE(pano.minimizes_blend());
-
-  const cv::Mat full = run_pano3(masks, inputs, /*num_levels=*/3, /*minimize_blend=*/false, /*fused=*/true);
-  const cv::Mat fallback = run_pano3(masks, inputs, /*num_levels=*/3, /*minimize_blend=*/true, /*fused=*/true);
-  ASSERT_FALSE(full.empty());
-  ASSERT_FALSE(fallback.empty());
-  expect_mats_near(full, fallback);
-}
-
-TEST(CudaStitchPano3_MinimizeBlend, HardSeamIgnoresMinimizeRequest) {
-  constexpr int W = 64;
-  constexpr int H = 32;
-  const std::array<cv::Size, 3> sizes = {cv::Size(W, H), cv::Size(W, H), cv::Size(W, H)};
-  const std::array<cv::Point, 3> positions = {cv::Point(0, 0), cv::Point(0, 0), cv::Point(0, 0)};
-  cv::Mat seam(H, W, CV_8U, cv::Scalar(0));
-  seam.colRange(W / 3, 2 * W / 3).setTo(1);
-  seam.colRange(2 * W / 3, W).setTo(2);
-  ControlMasks3 masks = make_masks3(sizes, positions, seam);
-  const std::array<cv::Mat, 3> inputs = {
-      make_pattern_image(W, H, 0), make_pattern_image(W, H, 1), make_pattern_image(W, H, 2)};
-
-  // With the seam map's tap table both routes are one kernel. Without it they are the fused
-  // kernel and the per-camera remaps, which is the pair this compares.
-  for (const bool taps : {true, false}) {
-    SCOPED_TRACE(taps ? "from the tap table" : "from the seam map");
-    const cv::Mat fused = run_pano3(masks, inputs, /*num_levels=*/0, /*minimize_blend=*/true, /*fused=*/true, 0, taps);
-    const cv::Mat legacy =
-        run_pano3(masks, inputs, /*num_levels=*/0, /*minimize_blend=*/true, /*fused=*/false, 0, taps);
-    ASSERT_FALSE(fused.empty());
-    ASSERT_FALSE(legacy.empty());
-    expect_mats_near(fused, legacy, /*tolerance=*/0.0f);
-  }
-}
-
-TEST(CudaStitchPano3_MinimizeBlend, BatchTwoUsesCallerStreamAcrossFrames) {
+TEST(CudaStitchPano3_SoftSeam, BatchTwoUsesCallerStreamAcrossFrames) {
   constexpr int W = 768;
   constexpr int H = 192;
   constexpr int LEVELS = 3;
@@ -698,12 +358,8 @@ TEST(CudaStitchPano3_MinimizeBlend, BatchTwoUsesCallerStreamAcrossFrames) {
       hm::CudaMat<float4>(host_batches[0]), hm::CudaMat<float4>(host_batches[1]), hm::CudaMat<float4>(host_batches[2])};
 
   hm::pano::cuda::CudaStitchPano3<float4, float4> full(
-      /*batch_size=*/2, LEVELS, masks, /*quiet=*/true, /*max_output_width=*/0, /*minimize_blend=*/false);
-  hm::pano::cuda::CudaStitchPano3<float4, float4> minimized(
-      /*batch_size=*/2, LEVELS, masks, /*quiet=*/true, /*max_output_width=*/0, /*minimize_blend=*/true);
+      /*batch_size=*/2, LEVELS, masks, /*quiet=*/true, /*max_output_width=*/0);
   ASSERT_TRUE(full.status().ok()) << full.status().message();
-  ASSERT_TRUE(minimized.status().ok()) << minimized.status().message();
-  ASSERT_TRUE(minimized.minimizes_blend());
 
   cudaStream_t stream{};
 #if defined(USE_VULKAN)
@@ -712,19 +368,13 @@ TEST(CudaStitchPano3_MinimizeBlend, BatchTwoUsesCallerStreamAcrossFrames) {
   CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
 #endif
   auto full_canvas = std::make_unique<hm::CudaMat<float4>>(2, W, H);
-  auto mini_canvas = std::make_unique<hm::CudaMat<float4>>(2, W, H);
   auto full_result = full.process(inputs[0], inputs[1], inputs[2], stream, std::move(full_canvas));
   ASSERT_TRUE(full_result.ok()) << full_result.status().message();
-  auto mini_result = minimized.process(inputs[0], inputs[1], inputs[2], stream, std::move(mini_canvas));
-  ASSERT_TRUE(mini_result.ok()) << mini_result.status().message();
   CUDA_CHECK(cudaStreamSynchronize(stream));
 
   auto full_output = full_result.ConsumeValueOrDie();
-  auto mini_output = mini_result.ConsumeValueOrDie();
   const cv::Mat first_full_0 = full_output->download(0);
   const cv::Mat first_full_1 = full_output->download(1);
-  expect_mats_near(first_full_0, mini_output->download(0));
-  expect_mats_near(first_full_1, mini_output->download(1));
 
   std::array<std::vector<cv::Mat>, 3> second_host_batches;
   for (int image = 0; image < 3; ++image) {
@@ -739,208 +389,19 @@ TEST(CudaStitchPano3_MinimizeBlend, BatchTwoUsesCallerStreamAcrossFrames) {
       hm::CudaMat<float4>(second_host_batches[1]),
       hm::CudaMat<float4>(second_host_batches[2])};
   const std::vector<cv::Mat> stale_full_batch(2, cv::Mat(H, W, CV_32FC4, cv::Scalar(31, 37, 41, 43)));
-  const std::vector<cv::Mat> stale_mini_batch(2, cv::Mat(H, W, CV_32FC4, cv::Scalar(47, 53, 59, 61)));
   auto second_full_canvas = std::make_unique<hm::CudaMat<float4>>(stale_full_batch);
-  auto second_mini_canvas = std::make_unique<hm::CudaMat<float4>>(stale_mini_batch);
   auto second_full_result =
       full.process(second_inputs[0], second_inputs[1], second_inputs[2], stream, std::move(second_full_canvas));
   ASSERT_TRUE(second_full_result.ok()) << second_full_result.status().message();
-  auto second_mini_result =
-      minimized.process(second_inputs[0], second_inputs[1], second_inputs[2], stream, std::move(second_mini_canvas));
-  ASSERT_TRUE(second_mini_result.ok()) << second_mini_result.status().message();
   CUDA_CHECK(cudaStreamSynchronize(stream));
 
   auto second_full_output = second_full_result.ConsumeValueOrDie();
-  auto second_mini_output = second_mini_result.ConsumeValueOrDie();
   const cv::Mat second_full_0 = second_full_output->download(0);
   const cv::Mat second_full_1 = second_full_output->download(1);
-  expect_mats_near(second_full_0, second_mini_output->download(0));
-  expect_mats_near(second_full_1, second_mini_output->download(1));
   EXPECT_GT(cv::norm(first_full_0, second_full_0, cv::NORM_INF), 1.0);
   EXPECT_GT(cv::norm(first_full_1, second_full_1, cv::NORM_INF), 1.0);
   CUDA_CHECK(cudaStreamDestroy(stream));
 }
-
-#if 0
-// Helper to compute expected average (integer truncation for uchar, exact for float)
-template <typename T>
-T expectedAverage(T a, T b, T c) {
-  if constexpr (std::is_same_v<T, unsigned char>) {
-    return static_cast<T>((int(a.x) + int(b.x) + int(c.x)) / 3);
-  } else {
-    return {
-        static_cast<T>((a.x + b.x + c.x) / 3.0f),
-        static_cast<T>((a.y + b.y + c.y) / 3.0f),
-        static_cast<T>((a.y + b.y + c.y) / 3.0f)};
-  }
-}
-
-// Test fixture for 3x3 blending with three separate masks
-template <typename T = uchar3>
-class Blend3x3Test : public ::testing::Test {
- protected:
-  void SetUp() override {
-    W = 3;
-    H = 3;
-    C = 1; // single‐channel
-    B = 1; // batch size = 1
-    numLevels = 1; // single‐level pyramid → no down/up sampling
-
-    imageSize = W * H * C * B;
-    maskSize = W * H * B;
-
-    // Allocate host arrays
-    h_im0.resize(imageSize);
-    h_im1.resize(imageSize);
-    h_im2.resize(imageSize);
-    h_mask0.resize(maskSize);
-    h_mask1.resize(maskSize);
-    h_mask2.resize(maskSize);
-    h_out.resize(imageSize);
-
-    // Initialize three distinct 3×3 images:
-    // image0 pixels = 0 + row*10 + col
-    // image1 pixels = 100 + row*10 + col
-    // image2 pixels = 200 + row*10 + col
-    for (int r = 0; r < H; ++r) {
-      for (int c = 0; c < W; ++c) {
-        int idx = r * W + c;
-        auto base = static_cast<T>(r * 10 + c);
-        h_im0[idx] = base;
-        h_im1[idx] = static_cast<T>(100 + (r * 10 + c));
-        h_im2[idx] = static_cast<T>(200 + (r * 10 + c));
-      }
-    }
-
-    // Zero‐initialize all masks
-    std::fill(h_mask0.begin(), h_mask0.end(), 0.0f);
-    std::fill(h_mask1.begin(), h_mask1.end(), 0.0f);
-    std::fill(h_mask2.begin(), h_mask2.end(), 0.0f);
-
-    // Set up mask so that:
-    //  - At (0,0): mask0=1 (pure image0)
-    //  - At (1,1): mask0=1, mask1=1, mask2=1 (equal blend)
-    //  - At (2,2): mask2=1 (pure image2)
-    auto setMask = [&](int r, int c, float m0, float m1, float m2) {
-      int idx = r * W + c;
-      h_mask0[idx] = m0;
-      h_mask1[idx] = m1;
-      h_mask2[idx] = m2;
-    };
-    setMask(0, 0, 1.0f, 0.0f, 0.0f);
-    setMask(1, 1, 1.0f, 1.0f, 1.0f);
-    setMask(2, 2, 0.0f, 0.0f, 1.0f);
-
-    // The rest of the pixels keep masks = 0, so output should be 0 (from image0).
-
-    // Allocate device arrays
-    CUDA_CHECK(hm::gpu::allocate_device_ready((void**)&d_im0, imageSize * sizeof(T)));
-    CUDA_CHECK(hm::gpu::allocate_device_ready((void**)&d_im1, imageSize * sizeof(T)));
-    CUDA_CHECK(hm::gpu::allocate_device_ready((void**)&d_im2, imageSize * sizeof(T)));
-    CUDA_CHECK(hm::gpu::allocate_device_ready((void**)&d_mask0, maskSize * sizeof(float)));
-    CUDA_CHECK(hm::gpu::allocate_device_ready((void**)&d_mask1, maskSize * sizeof(float)));
-    CUDA_CHECK(hm::gpu::allocate_device_ready((void**)&d_mask2, maskSize * sizeof(float)));
-    CUDA_CHECK(hm::gpu::allocate_device_ready((void**)&d_out, imageSize * sizeof(T)));
-
-    // Copy host → device
-    CUDA_CHECK(cudaMemcpy(d_im0, h_im0.data(), imageSize * sizeof(T), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_im1, h_im1.data(), imageSize * sizeof(T), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_im2, h_im2.data(), imageSize * sizeof(T), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_mask0, h_mask0.data(), maskSize * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_mask1, h_mask1.data(), maskSize * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_mask2, h_mask2.data(), maskSize * sizeof(float), cudaMemcpyHostToDevice));
-  }
-
-  void TearDown() override {
-    hm::gpu::free_device_ready(d_im0);
-    hm::gpu::free_device_ready(d_im1);
-    hm::gpu::free_device_ready(d_im2);
-    hm::gpu::free_device_ready(d_mask0);
-    hm::gpu::free_device_ready(d_mask1);
-    hm::gpu::free_device_ready(d_mask2);
-    hm::gpu::free_device_ready(d_out);
-  }
-
-  int W, H, C, B, numLevels;
-  int imageSize, maskSize;
-
-  std::vector<T> h_im0, h_im1, h_im2, h_out;
-  std::vector<float> h_mask0, h_mask1, h_mask2;
-
-  T* d_im0;
-  T* d_im1;
-  T* d_im2;
-  float* d_mask0;
-  float* d_mask1;
-  float* d_mask2;
-  T* d_out;
-};
-
-TYPED_TEST_SUITE_P(Blend3x3Test);
-
-// Test that the output at (0,0) comes purely from image0,
-// at (1,1) is the average of image0/image1/image2,
-// at (2,2) comes purely from image2. Other pixels default to image0 (since mask=0).
-TYPED_TEST_P(Blend3x3Test, VerifyCornerAndCenterBlending) {
-  using T = uchar3;
-
-  // Invoke the no‐context 3‐image blender with one pyramid level:
-  cudaError_t err = cudaBatchedLaplacianBlend3<uchar3, float3>(
-      this->d_im0,
-      this->d_im1,
-      this->d_im2,
-      this->d_mask0,
-      this->d_mask1,
-      this->d_mask2,
-      this->d_out,
-      this->W,
-      this->H,
-      this->C,
-      this->numLevels,
-      this->B,
-      /*stream=*/0);
-  ASSERT_EQ(err, cudaSuccess);
-
-  // Copy device→host
-  CUDA_CHECK(cudaMemcpy(this->h_out.data(), this->d_out, this->imageSize * sizeof(T), cudaMemcpyDeviceToHost));
-
-  // (0,0): expect image0(0,0) = 0 + (0*10+0) = 0
-  {
-    int idx = 0 * this->W + 0;
-    T expected = this->h_im0[idx];
-    EXPECT_EQ(this->h_out[idx], expected) << "(0,0) expected " << int(expected) << ", got " << int(this->h_out[idx]);
-  }
-  // (1,1): average of image0(1,1)= (1*10+1)=11,
-  //         image1(1,1)=100+(1*10+1)=111,
-  //         image2(1,1)=200+(1*10+1)=211 → (11+111+211)/3 = 111
-  {
-    int idx = 1 * this->W + 1;
-    T v0 = this->h_im0[idx];
-    T v1 = this->h_im1[idx];
-    T v2 = this->h_im2[idx];
-    T expected = expectedAverage<T>(v0, v1, v2);
-    EXPECT_EQ(this->h_out[idx], expected) << "(1,1) expected " << int(expected) << ", got " << int(this->h_out[idx]);
-  }
-  // (2,2): expect image2(2,2)=200+(2*10+2)=222
-  {
-    int idx = 2 * this->W + 2;
-    T expected = this->h_im2[idx];
-    EXPECT_EQ(this->h_out[idx], expected) << "(2,2) expected " << int(expected) << ", got " << int(this->h_out[idx]);
-  }
-  // Check another pixel, e.g. (0,1): mask0=mask1=mask2=0 → output should be image0(0,1)= (0*10+1)=1
-  {
-    int idx = 0 * this->W + 1;
-    T expected = this->h_im0[idx];
-    EXPECT_EQ(this->h_out[idx], expected) << "(0,1) expected " << int(expected) << ", got " << int(this->h_out[idx]);
-  }
-}
-
-REGISTER_TYPED_TEST_SUITE_P(Blend3x3Test, VerifyCornerAndCenterBlending);
-
-// Instantiate for unsigned char and float
-using MyTypes = ::testing::Types<unsigned char, float>;
-INSTANTIATE_TYPED_TEST_SUITE_P(My, Blend3x3Test, MyTypes);
-#endif
 
 // ----------------------------------------------------------------------------
 // Main runner for Google Test
@@ -952,13 +413,9 @@ int main(int argc, char** argv) {
 
 namespace {
 template <typename Pixel>
-void check_compact_borrowed_3(
-    bool compact_workspace = true,
-    bool minimize_blend = false,
-    bool supplied_output = false,
-    bool fused = true) {
-  const int w = minimize_blend ? 513 : 97, h = 35, n = 3;
-  const int stride = minimize_blend ? 400 : 24;
+void check_compact_borrowed_3(bool compact_workspace = true, bool supplied_output = false, bool fused = true) {
+  const int w = 97, h = 35, n = 3;
+  const int stride = 24;
   const int canvas_width = w + stride * (n - 1);
   cv::Mat seam(h, canvas_width, CV_8U, cv::Scalar(0));
   for (int x = 0; x < canvas_width; ++x)
@@ -968,12 +425,10 @@ void check_compact_borrowed_3(
       {cv::Point(0, 0), cv::Point(stride, 0), cv::Point(2 * stride, 0)},
       seam);
   for (int levels : {0, 1, 4}) {
-    hm::pano::cuda::CudaStitchPano3<Pixel, Pixel> reference(1, levels, masks, true, 0, minimize_blend, false);
-    hm::pano::cuda::CudaStitchPano3<Pixel, Pixel> compact(1, levels, masks, true, 0, minimize_blend, compact_workspace);
+    hm::pano::cuda::CudaStitchPano3<Pixel, Pixel> reference(1, levels, masks, true, 0);
+    hm::pano::cuda::CudaStitchPano3<Pixel, Pixel> compact(1, levels, masks, true, 0, compact_workspace);
     ASSERT_TRUE(reference.status().ok()) << reference.status().message();
     ASSERT_TRUE(compact.status().ok()) << compact.status().message();
-    if (minimize_blend && levels)
-      ASSERT_TRUE(compact.minimizes_blend()) << "fixture must exercise owned minimized output";
     for (int frame = 0; frame < 3; ++frame) {
       std::vector<std::unique_ptr<hm::CudaMat<Pixel>>> inputs;
       std::vector<const hm::CudaMat<Pixel>*> ptrs;
@@ -1001,7 +456,7 @@ void check_compact_borrowed_3(
       auto owned = expected.ConsumeValueOrDie();
       auto borrowed = actual.ConsumeValueOrDie();
       EXPECT_TRUE(owned->owns_memory());
-      EXPECT_EQ(borrowed->owns_memory(), supplied_output || levels == 0 || compact.minimizes_blend());
+      EXPECT_EQ(borrowed->owns_memory(), supplied_output || levels == 0);
       if (supplied_output)
         EXPECT_EQ(borrowed->data(), supplied_pointer);
       EXPECT_EQ(borrowed->width(), canvas_width);
@@ -1042,7 +497,6 @@ void check_single_level_matches_hard_seam_3() {
       masks,
       /*quiet=*/true,
       /*max_output_width=*/0,
-      /*minimize_blend=*/false,
       /*compact_workspace=*/false);
   hm::pano::cuda::CudaStitchPano3<Pixel, Pixel> soft(
       1,
@@ -1050,7 +504,6 @@ void check_single_level_matches_hard_seam_3() {
       masks,
       /*quiet=*/true,
       /*max_output_width=*/0,
-      /*minimize_blend=*/false,
       /*compact_workspace=*/false);
   ASSERT_TRUE(hard.status().ok()) << hard.status().message();
   ASSERT_TRUE(soft.status().ok()) << soft.status().message();
@@ -1118,14 +571,11 @@ TEST(CudaPano3OutputTest, StandardWorkspaceBorrowedOutputMatchesOwnedFloat4) {
 TEST(CudaPano3OutputTest, StandardWorkspaceBorrowedOutputMatchesOwnedHalf4) {
   check_compact_borrowed_3<half4>(false);
 }
-TEST(CudaPano3OutputTest, BorrowRequestKeepsMinimizedOutputOwned) {
+TEST(CudaPano3OutputTest, BorrowRequestPreservesSuppliedCanvas) {
   check_compact_borrowed_3<half4>(false, true);
 }
-TEST(CudaPano3OutputTest, BorrowRequestPreservesSuppliedCanvas) {
-  check_compact_borrowed_3<half4>(false, false, true);
-}
 TEST(CudaPano3OutputTest, StandardWorkspaceBorrowedReferenceRouteMatchesOwnedHalf4) {
-  check_compact_borrowed_3<half4>(false, false, false, false);
+  check_compact_borrowed_3<half4>(false, false, false);
 }
 
 namespace {
@@ -1143,13 +593,8 @@ ControlMasks3 make_strip_masks3(int w, int h, int stride) {
       seam);
 }
 
-cv::Mat run_three(
-    const ControlMasks3& masks,
-    BlendSettings blend,
-    bool minimize_blend,
-    bool fused,
-    const std::vector<cv::Mat>& imgs) {
-  hm::pano::cuda::CudaStitchPano3<float4, float4> pano(1, blend, masks, true, 0, minimize_blend, false);
+cv::Mat run_three(const ControlMasks3& masks, BlendSettings blend, bool fused, const std::vector<cv::Mat>& imgs) {
+  hm::pano::cuda::CudaStitchPano3<float4, float4> pano(1, blend, masks, true, 0);
   EXPECT_TRUE(pano.status().ok()) << pano.status().message();
   if (!pano.status().ok())
     return {};
@@ -1174,7 +619,7 @@ cv::Mat run_three(
 
 TEST(CudaPano3AlphaTest, RejectsIntegralCompute) {
   const ControlMasks3 masks = make_strip_masks3(97, 35, 24);
-  hm::pano::cuda::CudaStitchPano3<uchar3, uchar3> pano(1, BlendSettings::Alpha(0.2f), masks, true, 0, false);
+  hm::pano::cuda::CudaStitchPano3<uchar3, uchar3> pano(1, BlendSettings::Alpha(0.2f), masks, true, 0);
   EXPECT_EQ(pano.status().code(), cudaErrorNotSupported);
 }
 
@@ -1185,8 +630,8 @@ TEST(CudaPano3AlphaTest, ZeroFeatherMatchesHardSeam) {
       make_pattern_image(w, h, 0), make_pattern_image(w, h, 1), make_pattern_image(w, h, 2)};
 
   for (bool fused : {false, true}) {
-    const cv::Mat hard = run_three(masks, BlendSettings::HardSeam(), false, fused, imgs);
-    const cv::Mat alpha = run_three(masks, BlendSettings::Alpha(0.0f), false, fused, imgs);
+    const cv::Mat hard = run_three(masks, BlendSettings::HardSeam(), fused, imgs);
+    const cv::Mat alpha = run_three(masks, BlendSettings::Alpha(0.0f), fused, imgs);
     ASSERT_FALSE(hard.empty());
     ASSERT_FALSE(alpha.empty());
     ASSERT_EQ(hard.total() * hard.elemSize(), alpha.total() * alpha.elemSize());
@@ -1201,7 +646,7 @@ TEST(CudaPano3AlphaTest, ConstantInputIsPreservedExactly) {
   const std::vector<cv::Mat> imgs(3, cv::Mat(h, w, CV_32FC4, colour));
 
   for (bool fused : {false, true}) {
-    const cv::Mat out = run_three(masks, BlendSettings::Alpha(0.2f), false, fused, imgs);
+    const cv::Mat out = run_three(masks, BlendSettings::Alpha(0.2f), fused, imgs);
     ASSERT_FALSE(out.empty());
     for (int y = 0; y < out.rows; ++y) {
       const cv::Vec4f* row = out.ptr<cv::Vec4f>(y);
@@ -1222,8 +667,8 @@ TEST(CudaPano3AlphaTest, FeatherChangesOnlyTheSeamBand) {
   const std::vector<cv::Mat> imgs = {
       make_pattern_image(w, h, 1), make_pattern_image(w, h, 2), make_pattern_image(w, h, 3)};
 
-  const cv::Mat hard = run_three(masks, BlendSettings::HardSeam(), false, false, imgs);
-  const cv::Mat alpha = run_three(masks, BlendSettings::Alpha(0.15f), false, false, imgs);
+  const cv::Mat hard = run_three(masks, BlendSettings::HardSeam(), false, imgs);
+  const cv::Mat alpha = run_three(masks, BlendSettings::Alpha(0.15f), false, imgs);
   ASSERT_FALSE(hard.empty());
   ASSERT_FALSE(alpha.empty());
 
@@ -1243,7 +688,7 @@ TEST(CudaPano3AlphaTest, FeatherChangesOnlyTheSeamBand) {
 TEST(CudaPano3AlphaTest, RejectsOutOfRangeFeather) {
   constexpr int w = 64, h = 16, stride = 32;
   const ControlMasks3 masks = make_strip_masks3(w, h, stride);
-  hm::pano::cuda::CudaStitchPano3<float4, float4> pano(1, BlendSettings::Alpha(-0.5f), masks, true, 0, false, false);
+  hm::pano::cuda::CudaStitchPano3<float4, float4> pano(1, BlendSettings::Alpha(-0.5f), masks, true, 0, false);
   EXPECT_FALSE(pano.status().ok());
 }
 
@@ -1254,7 +699,7 @@ TEST(CudaPano3AlphaTest, RejectsRemapMapsThatAreNot16Bit) {
   constexpr int w = 64, h = 16, stride = 32;
   ControlMasks3 masks = make_strip_masks3(w, h, stride);
   masks.img0_col.convertTo(masks.img0_col, CV_32F);
-  hm::pano::cuda::CudaStitchPano3<float4, float4> pano(1, BlendSettings::Alpha(0.2f), masks, true, 0, false, false);
+  hm::pano::cuda::CudaStitchPano3<float4, float4> pano(1, BlendSettings::Alpha(0.2f), masks, true, 0, false);
   EXPECT_EQ(pano.status().code(), cudaErrorInvalidValue);
   EXPECT_NE(pano.status().message().find("CV_16U"), std::string::npos) << pano.status().message();
   EXPECT_FALSE(has_remap_maps(pano));
@@ -1267,134 +712,18 @@ TEST(CudaPano3AlphaTest, FusedMatchesReference) {
   const std::vector<cv::Mat> imgs = {
       make_pattern_image(w, h, 0), make_pattern_image(w, h, 1), make_pattern_image(w, h, 2)};
 
-  const cv::Mat reference = run_three(masks, BlendSettings::Alpha(0.15f), false, false, imgs);
-  const cv::Mat fused = run_three(masks, BlendSettings::Alpha(0.15f), false, true, imgs);
+  const cv::Mat reference = run_three(masks, BlendSettings::Alpha(0.15f), false, imgs);
+  const cv::Mat fused = run_three(masks, BlendSettings::Alpha(0.15f), true, imgs);
   ASSERT_FALSE(reference.empty());
   ASSERT_FALSE(fused.empty());
   expect_mats_near(reference, fused);
 }
 
-TEST(CudaPano3AlphaTest, MinimizeBlendMatchesFullCanvas) {
-  // Wide enough that select_regions does not reject the ROI for covering most of the canvas.
-  constexpr int w = 2000, h = 200, stride = 700;
-  const ControlMasks3 masks = make_strip_masks3(w, h, stride);
-  const std::vector<cv::Mat> imgs = {
-      make_pattern_image(w, h, 0), make_pattern_image(w, h, 1), make_pattern_image(w, h, 2)};
-
-  {
-    hm::pano::cuda::CudaStitchPano3<float4, float4> probe(1, BlendSettings::Alpha(0.1f), masks, true, 0, true, false);
-    ASSERT_TRUE(probe.status().ok()) << probe.status().message();
-    ASSERT_TRUE(probe.minimizes_blend()) << "fixture too small for the blend ROI to engage";
-  }
-  const cv::Mat full = run_three(masks, BlendSettings::Alpha(0.1f), false, false, imgs);
-  const cv::Mat mini = run_three(masks, BlendSettings::Alpha(0.1f), true, false, imgs);
-  ASSERT_FALSE(full.empty());
-  ASSERT_FALSE(mini.empty());
-  expect_mats_near(full, mini);
-}
-
-// The ROI padding is written out per stitcher rather than shared, so the N-camera coverage does
-// not protect this path. The guard itself is already covered here by
-// CudaStitchPano3_MinimizeBlend.ReorderedOffsetFootprintsMatchFullCanvas.
-
-// Correcting a coverage hole moves a seam to its edge. The guard only inspects pixels outside the
-// write ROI, so a hole that lands inside it passes, and the crossfade from the moved seam then
-// runs outside a ROI derived from the labels handed in.
-TEST(CudaPano3AlphaTest, MinimizeBlendCoversASeamTheCorrectionMovedInsideTheWriteRoi) {
-  constexpr int w = 3400, h = 400, seam_x = 1700;
-  // Cameras 0 and 1 both blanket; camera 2 owns nothing, so the corrected labels differ from the
-  // originals exactly over the hole.
-  cv::Mat seam(h, w, CV_8U, cv::Scalar(1));
-  seam.colRange(0, seam_x).setTo(0);
-  ControlMasks3 masks = make_masks3(
-      {cv::Size(w, h), cv::Size(w, h), cv::Size(w, h)}, {cv::Point(0, 0), cv::Point(0, 0), cv::Point(0, 0)}, seam);
-  // Alpha(0.05) asks for 170 px, so the pad is 128 and the write ROI starts at 1572. Camera 0
-  // owns x < 1700, so the hole goes there, starting on the ROI's first column.
-  masks.img0_col(cv::Rect(1572, 0, 60, h)).setTo(65535);
-  masks.img0_row(cv::Rect(1572, 0, 60, h)).setTo(65535);
-  const std::vector<cv::Mat> imgs = {
-      make_pattern_image(w, h, 0), make_pattern_image(w, h, 1), make_pattern_image(w, h, 2)};
-
-  const BlendSettings blend = BlendSettings::Alpha(0.05f);
-  {
-    hm::pano::cuda::CudaStitchPano3<float4, float4> probe(1, blend, masks, true, 0, true, false);
-    ASSERT_TRUE(probe.status().ok()) << probe.status().message();
-    ASSERT_TRUE(probe.minimizes_blend()) << "the hole must stay inside the write ROI, not trip the guard";
-  }
-  const cv::Mat full = run_three(masks, blend, false, false, imgs);
-  const cv::Mat mini = run_three(masks, blend, true, false, imgs);
-  ASSERT_FALSE(full.empty());
-  ASSERT_FALSE(mini.empty());
-  expect_mats_near(full, mini);
-}
-
-// The seam maximum is not an upper bound on where the band reaches, so the ROI pads from the
-// request. A port of the N fixture; canvas height is what makes it discriminate.
-TEST(CudaPano3AlphaTest, MinimizeBlendMatchesFullCanvasWhenTheSeamIsPinchedButTheBandIsNot) {
-  constexpr int canvas_w = 1200, h = 900, seam_x = 600, seam_w = 5;
-  // Camera 0 blankets; camera 1 is a narrower window whose left edge sits just left of the seam.
-  cv::Mat seam(h, canvas_w, CV_8U, cv::Scalar(0));
-  seam.colRange(seam_x, seam_x + seam_w).setTo(1);
-  const ControlMasks3 masks = make_masks3(
-      {cv::Size(canvas_w, h), cv::Size(605, h), cv::Size(canvas_w, h)},
-      {cv::Point(0, 0), cv::Point(595, 0), cv::Point(0, 0)},
-      seam);
-  const std::vector<cv::Mat> imgs = {
-      make_pattern_image(canvas_w, h, 0), make_pattern_image(605, h, 1), make_pattern_image(canvas_w, h, 2)};
-
-  // narrowest = 605, so 0.9 asks for 544.5 and max_px clamps it to 512 against a pinched seam.
-  const BlendSettings blend = BlendSettings::Alpha(0.9f);
-  {
-    hm::pano::cuda::CudaStitchPano3<float4, float4> probe(1, blend, masks, true, 0, true, false);
-    ASSERT_TRUE(probe.status().ok()) << probe.status().message();
-    ASSERT_TRUE(probe.minimizes_blend()) << "fixture too small for the blend ROI to engage";
-  }
-  const cv::Mat full = run_three(masks, blend, false, false, imgs);
-  const cv::Mat mini = run_three(masks, blend, true, false, imgs);
-  ASSERT_FALSE(full.empty());
-  ASSERT_FALSE(mini.empty());
-  expect_mats_near(full, mini);
-}
-
-// The guard has to read the labels handed in, not the corrected ones. A hole flush to the canvas
-// edge leaves part of itself outside even the corrected-label ROI, so a guard reading corrected
-// labels passes there while the hard baseline it protects still has no data.
-TEST(CudaPano3AlphaTest, MinimizeBlendGuardReadsTheLabelsTheHardBaselineWasBuiltFrom) {
-  constexpr int w = 3400, h = 400, seam_x = 1700;
-  cv::Mat seam(h, w, CV_8U, cv::Scalar(1));
-  seam.colRange(0, seam_x).setTo(0);
-  ControlMasks3 masks = make_masks3(
-      {cv::Size(w, h), cv::Size(w, h), cv::Size(w, h)}, {cv::Point(0, 0), cv::Point(0, 0), cv::Point(0, 0)}, seam);
-  // Camera 1 owns x >= 1700; the hole runs to the right canvas edge.
-  masks.img1_col(cv::Rect(w - 400, 0, 400, h)).setTo(65535);
-  masks.img1_row(cv::Rect(w - 400, 0, 400, h)).setTo(65535);
-  const std::vector<cv::Mat> imgs = {
-      make_pattern_image(w, h, 0), make_pattern_image(w, h, 1), make_pattern_image(w, h, 2)};
-
-  const BlendSettings blend = BlendSettings::Alpha(0.05f);
-  // The blend it falls back on covers the whole canvas, and reads the cameras the way a blend
-  // that was never asked to minimize does. So does a pyramid in its place, whose first level
-  // then comes from the frames as well.
-  for (const BlendSettings& probed : {blend, BlendSettings(3)}) {
-    hm::pano::cuda::CudaStitchPano3<float4, float4> probe(1, probed, masks, true, 0, /*minimize_blend=*/true);
-    ASSERT_TRUE(probe.status().ok()) << probe.status().message();
-    ASSERT_FALSE(probe.minimizes_blend()) << "the hole was meant to trip the guard";
-    EXPECT_EQ(has_lone_taps(probe), (hm::kStitcherAlphaBlendRemaps<float4, float4>));
-  }
-  const cv::Mat full = run_three(masks, blend, false, false, imgs);
-  const cv::Mat mini = run_three(masks, blend, true, false, imgs);
-  ASSERT_FALSE(full.empty());
-  ASSERT_FALSE(mini.empty());
-  expect_mats_near(full, mini);
-}
-
-// Alpha mode builds no Laplacian context, so the compact managed-output path must not reach for one.
 TEST(CudaPano3AlphaTest, CompactManagedOutputWorks) {
   constexpr int w = 97, h = 35, stride = 24;
   const ControlMasks3 masks = make_strip_masks3(w, h, stride);
-  hm::pano::cuda::CudaStitchPano3<float4, float4> reference(
-      1, BlendSettings::Alpha(0.12f), masks, true, 0, false, false);
-  hm::pano::cuda::CudaStitchPano3<float4, float4> compact(1, BlendSettings::Alpha(0.12f), masks, true, 0, false, true);
+  hm::pano::cuda::CudaStitchPano3<float4, float4> reference(1, BlendSettings::Alpha(0.12f), masks, true, 0, false);
+  hm::pano::cuda::CudaStitchPano3<float4, float4> compact(1, BlendSettings::Alpha(0.12f), masks, true, 0, true);
   ASSERT_TRUE(reference.status().ok()) << reference.status().message();
   ASSERT_TRUE(compact.status().ok()) << compact.status().message();
   EXPECT_GT(reference.feather_radius_px(), 0.0f);
@@ -1473,9 +802,8 @@ TEST(CudaStitchPano3_Workspace, AlternatingRemapRoutesMatchDedicatedStitchers) {
 
   const std::array<cv::Mat, 3> host_inputs = {
       make_pattern_image(W, H, 0), make_pattern_image(W, H, 1), make_pattern_image(W, H, 2)};
-  const cv::Mat only_legacy = run_pano3(masks, host_inputs, LEVELS, /*minimize_blend=*/false, /*fused=*/false);
-  const cv::Mat fused_expected =
-      run_pano3(unmapped_masks, host_inputs, LEVELS, /*minimize_blend=*/false, /*fused=*/false);
+  const cv::Mat only_legacy = run_pano3(masks, host_inputs, LEVELS, /*fused=*/false);
+  const cv::Mat fused_expected = run_pano3(unmapped_masks, host_inputs, LEVELS, /*fused=*/false);
   ASSERT_FALSE(only_legacy.empty());
   ASSERT_FALSE(fused_expected.empty());
   // The premise. Inside each block the two routes owe different pixels, so a fused frame that
@@ -1489,7 +817,7 @@ TEST(CudaStitchPano3_Workspace, AlternatingRemapRoutesMatchDedicatedStitchers) {
       std::make_unique<hm::CudaMat<float4>>(host_inputs[1]),
       std::make_unique<hm::CudaMat<float4>>(host_inputs[2])};
   hm::pano::cuda::CudaStitchPano3<float4, float4> pano(
-      /*batch_size=*/1, LEVELS, masks, /*quiet=*/true, /*max_output_width=*/0, /*minimize_blend=*/false);
+      /*batch_size=*/1, LEVELS, masks, /*quiet=*/true, /*max_output_width=*/0);
   ASSERT_TRUE(pano.status().ok()) << pano.status().message();
 
   for (const bool fused : {false, true, false, true}) {
@@ -1539,8 +867,7 @@ TEST(CudaStitchPano3_HardSeam, UnmappedSamplesComeOutBlackWithoutACanvasClear) {
       SCOPED_TRACE(
           ::testing::Message() << (fused ? "fused" : "reference")
                                << (taps ? ", from the tap table" : ", from the seam map"));
-      const cv::Mat out = run_pano3(
-          masks, host_inputs, /*num_levels=*/0, /*minimize_blend=*/false, fused, /*max_output_width=*/0, taps);
+      const cv::Mat out = run_pano3(masks, host_inputs, /*num_levels=*/0, fused, /*max_output_width=*/0, taps);
       ASSERT_FALSE(out.empty());
       ASSERT_EQ(out.type(), CV_32FC4);
       ASSERT_EQ(out.cols, W);
@@ -1591,15 +918,13 @@ void make_transparent(cv::Mat& image, const cv::Rect& where) {
 // past the footprint over those strips, so a Laplacian blend looks for image 0 there. Image 0's
 // maps have an unmapped block and an out-of-range one. And the frame under test has transparent
 // pixels in image 1 across the strips and the blocks: an alpha blend gives image 0 no weight
-// outside its coverage, and only a transparent image 1 sends it to image 0's canvas. The canvas
-// is wide enough for a minimized blend to cut its band out of it, and the band holds all of
-// image 0, so the same goes for the buffer the band is remapped into.
+// outside its coverage, and only a transparent image 1 sends it to image 0's canvas.
 //
 // Comparing against a stitcher that has seen nothing would prove less. Its scratch comes from the
 // allocator, which hands back the block the last stitcher of that shape freed, so a clear that
 // missed a strip would miss it in both and the two would still agree.
 template <typename Pixel>
-void check_result_depends_on_current_frame_only_3(bool compact_workspace, bool minimize_blend) {
+void check_result_depends_on_current_frame_only_3(bool compact_workspace) {
   // Images 1 and 2 cover every row of columns [0, w) and [stride, stride + w).
   const int w = 513, stride = 400;
   const int canvas_width = stride + w, canvas_height = 41;
@@ -1644,14 +969,10 @@ void check_result_depends_on_current_frame_only_3(bool compact_workspace, bool m
       // Both stitchers stay alive until the comparison, so neither inherits the other's scratch.
       std::vector<std::unique_ptr<hm::pano::cuda::CudaStitchPano3<Pixel, Pixel>>> stitchers;
       for (const int earlier_frame : {1, 2}) {
-        stitchers.push_back(
-            std::make_unique<hm::pano::cuda::CudaStitchPano3<Pixel, Pixel>>(
-                1, blend, masks, true, 0, minimize_blend, compact_workspace));
+        stitchers.push_back(std::make_unique<hm::pano::cuda::CudaStitchPano3<Pixel, Pixel>>(
+            1, blend, masks, true, 0, compact_workspace));
         auto& stitcher = *stitchers.back();
         ASSERT_TRUE(stitcher.status().ok()) << stitcher.status().message();
-        if (minimize_blend && blend.mode == hm::pano::BlendMode::kLaplacian) {
-          ASSERT_TRUE(stitcher.minimizes_blend()) << "fixture too small for the blend ROI to engage";
-        }
         for (const int frame : {earlier_frame, 0}) {
           // The earlier frame goes down one route in one stitcher and the other in the other.
           const bool route = frame == 0 ? fused : (earlier_frame == 1) == fused;
@@ -1682,19 +1003,13 @@ void check_result_depends_on_current_frame_only_3(bool compact_workspace, bool m
 } // namespace
 
 TEST(CudaStitchPano3_Workspace, ResultDependsOnCurrentFrameOnlyFloat4) {
-  check_result_depends_on_current_frame_only_3<float4>(/*compact_workspace=*/false, /*minimize_blend=*/false);
+  check_result_depends_on_current_frame_only_3<float4>(/*compact_workspace=*/false);
 }
 TEST(CudaStitchPano3_Workspace, ResultDependsOnCurrentFrameOnlyHalf4) {
-  check_result_depends_on_current_frame_only_3<half4>(/*compact_workspace=*/false, /*minimize_blend=*/false);
+  check_result_depends_on_current_frame_only_3<half4>(/*compact_workspace=*/false);
 }
 TEST(CudaStitchPano3_Workspace, CompactResultDependsOnCurrentFrameOnly) {
-  check_result_depends_on_current_frame_only_3<float4>(/*compact_workspace=*/true, /*minimize_blend=*/false);
-}
-TEST(CudaStitchPano3_Workspace, MinimizedResultDependsOnCurrentFrameOnly) {
-  check_result_depends_on_current_frame_only_3<float4>(/*compact_workspace=*/false, /*minimize_blend=*/true);
-}
-TEST(CudaStitchPano3_Workspace, CompactMinimizedResultDependsOnCurrentFrameOnly) {
-  check_result_depends_on_current_frame_only_3<float4>(/*compact_workspace=*/true, /*minimize_blend=*/true);
+  check_result_depends_on_current_frame_only_3<float4>(/*compact_workspace=*/true);
 }
 
 namespace {
@@ -1843,9 +1158,7 @@ void check_output_routes_agree_3(bool compact_workspace, int batch = 1) {
           for (const int earlier_frame : {1, 2}) {
             // With the lone-tap table and without it.
             for (const bool tapped : {true, false}) {
-              stitchers.push_back(
-                  std::make_unique<Stitcher>(
-                      batch, blend, masks, true, 0, /*minimize_blend=*/false, compact_workspace));
+              stitchers.push_back(std::make_unique<Stitcher>(batch, blend, masks, true, 0, compact_workspace));
               Stitcher& stitcher = *stitchers.back();
               ASSERT_TRUE(stitcher.status().ok()) << stitcher.status().message();
               // Only a backend with entry points that read the cameras through their maps builds a
@@ -1942,19 +1255,15 @@ void add_unmapped_border(cv::Mat& map_x, cv::Mat& map_y, const MapBorder& border
 // down as well. Across a band around the blocks the three labels take turns from pixel to pixel,
 // so that below level 0 every camera has a say everywhere in the band, and a level the pyramid
 // cut short is not something the reconstruction puts back. The first camera and the last take
-// turns as the one that fills the canvas, which makes each camera a block at least once. A
-// minimized blend passes the same rectangles relative to its ROI. The canvas is wide enough for
-// one to engage, and the band is far enough right and down for it to begin away from the
-// canvas's corner, where a rectangle left in canvas coordinates is another rectangle.
+// turns as the one that fills the canvas, which makes each camera a block at least once.
 //
 // What this leaves out. A rectangle that is too large passes, the whole image included: the
 // comparison shows that the rectangles the stitcher passes are not short, and not that it passes
 // any at all. The camera that fills the canvas has the same maps in both layouts, so its own
-// rectangle is not under test. The blocks lie inside the canvas and inside a minimized blend's
-// ROI: a camera the ROI's edge cuts through is not compared. A compact workspace builds its
+// rectangle is not under test. A compact workspace builds its
 // first image's levels whole whatever it is told, so the compact runs say nothing of the first
 // camera's rectangle. One frame, float4, a batch of one.
-void check_extents_are_remap_footprints_3(bool minimize_blend, bool compact_workspace) {
+void check_extents_are_remap_footprints_3(bool compact_workspace) {
   using Stitcher = hm::pano::cuda::CudaStitchPano3<float4, float4>;
   constexpr int n = 3;
   const int canvas_width = 545, canvas_height = 201, levels = 4;
@@ -1997,14 +1306,8 @@ void check_extents_are_remap_footprints_3(bool minimize_blend, bool compact_work
               static_cast<float>(positions[i].x - border.left), static_cast<float>(positions[i].y - border.top)};
         }
         ASSERT_TRUE(masks.is_valid());
-        Stitcher stitcher(1, levels, masks, true, 0, minimize_blend, compact_workspace);
+        Stitcher stitcher(1, levels, masks, true, 0, compact_workspace);
         ASSERT_TRUE(stitcher.status().ok()) << stitcher.status().message();
-        ASSERT_EQ(stitcher.minimizes_blend(), minimize_blend) << "fixture too small for the blend ROI to engage";
-        // An ROI in the canvas's corner would make the rectangles relative to it the canvas's own.
-        if (minimize_blend) {
-          ASSERT_GT(stitcher.blend_roi_canvas().x, 0);
-          ASSERT_GT(stitcher.blend_roi_canvas().y, 0);
-        }
         auto out = stitcher.process(*inputs[0], *inputs[1], *inputs[2], 0, nullptr, fused);
         ASSERT_TRUE(out.ok()) << out.status().message();
         CUDA_CHECK(cudaDeviceSynchronize());
@@ -2024,14 +1327,10 @@ void check_extents_are_remap_footprints_3(bool minimize_blend, bool compact_work
 } // namespace
 
 TEST(CudaStitchPano3_Extent, UnmappedBorderAroundACameraChangesNothing) {
-  check_extents_are_remap_footprints_3(/*minimize_blend=*/false, /*compact_workspace=*/false);
-}
-TEST(CudaStitchPano3_Extent, UnmappedBorderAroundACameraChangesNothingMinimized) {
-  check_extents_are_remap_footprints_3(/*minimize_blend=*/true, /*compact_workspace=*/false);
+  check_extents_are_remap_footprints_3(/*compact_workspace=*/false);
 }
 TEST(CudaStitchPano3_Extent, UnmappedBorderAroundACameraChangesNothingCompact) {
-  check_extents_are_remap_footprints_3(/*minimize_blend=*/false, /*compact_workspace=*/true);
-  check_extents_are_remap_footprints_3(/*minimize_blend=*/true, /*compact_workspace=*/true);
+  check_extents_are_remap_footprints_3(/*compact_workspace=*/true);
 }
 
 namespace {
@@ -2227,9 +1526,7 @@ void check_converted_routes_agree_3(bool compact_workspace, int batch = 1) {
             for (const int earlier_frame : {1, 2}) {
               // With the lone-tap table and without it.
               for (const bool tapped : {true, false}) {
-                stitchers.push_back(
-                    std::make_unique<Stitcher>(
-                        batch, blend, masks, true, 0, /*minimize_blend=*/false, compact_workspace));
+                stitchers.push_back(std::make_unique<Stitcher>(batch, blend, masks, true, 0, compact_workspace));
                 Stitcher& stitcher = *stitchers.back();
                 ASSERT_TRUE(stitcher.status().ok()) << stitcher.status().message();
                 // Only a backend with entry points that read the cameras through their maps builds a
@@ -2290,85 +1587,4 @@ TEST(CudaStitchPano3_Output, EveryCompactConvertedRouteGivesTheSamePixels) {
 TEST(CudaStitchPano3_Output, EveryConvertedRouteGivesTheSamePixelsBatchOfTwo) {
   check_converted_routes_agree_3<float4>(/*compact_workspace=*/false, /*batch=*/2);
   check_converted_routes_agree_3<half3>(/*compact_workspace=*/true, /*batch=*/2);
-}
-
-namespace {
-
-// A minimized blend works in buffers the size of its blend ROI, so a canvas of exactly that size
-// is one the blend could write whole: as a flat array if it is of the compute type, converting
-// if it is 8-bit. It must do neither. By then the canvas holds the hard-seam baseline, and the
-// blend owes it the write ROI alone, where the write ROI lies on the panorama and cut off at the
-// canvas's edge. Only the stitcher's own test for a minimized blend keeps such a canvas off the
-// two routes that would write all of it, and both remap routes go through that test.
-//
-// What the baseline is in a canvas narrower than the panorama is the hard-seam remap's business,
-// so it is taken from a hard-seam stitcher handed a canvas of the same size, down the same remap
-// route.
-template <typename Pipeline>
-void check_minimized_blend_keeps_to_its_write_roi_3() {
-  using Stitcher = hm::pano::cuda::CudaStitchPano3<Pipeline, float4>;
-  constexpr int w = 768, h = 64, levels = 4;
-  const std::array<cv::Size, 3> sizes = {cv::Size(w, h), cv::Size(w, h), cv::Size(w, h)};
-  const std::array<cv::Point, 3> positions = {cv::Point(0, 0), cv::Point(0, 0), cv::Point(0, 0)};
-  cv::Mat seam(h, w, CV_8U, cv::Scalar(0));
-  seam.colRange(w / 3, 2 * w / 3).setTo(1);
-  seam.colRange(2 * w / 3, w).setTo(2);
-  const ControlMasks3 masks = make_masks3(sizes, positions, seam);
-  Stitcher soft(1, levels, masks, true, 0, /*minimize_blend=*/true);
-  Stitcher hard(1, 0, masks, true, 0, /*minimize_blend=*/true);
-  ASSERT_TRUE(soft.status().ok()) << soft.status().message();
-  ASSERT_TRUE(hard.status().ok()) << hard.status().message();
-  ASSERT_TRUE(soft.minimizes_blend());
-  const cv::Rect roi = soft.blend_roi_canvas();
-  // The part of the write ROI that a canvas of the blend ROI's size has room for.
-  const cv::Rect kept = soft.write_roi_canvas() & cv::Rect(cv::Point(0, 0), roi.size());
-  // The blend ROI starts away from the panorama's corner, so a blend written whole to that
-  // canvas would put every pixel somewhere else; and the canvas has some of the write ROI in it
-  // and some of the baseline left around it.
-  ASSERT_GT(roi.x, 0);
-  ASSERT_GT(kept.area(), 0);
-  ASSERT_LT(kept.area(), roi.area());
-
-  std::vector<std::unique_ptr<hm::CudaMat<Pipeline>>> inputs;
-  for (int i = 0; i < 3; ++i) {
-    cv::Mat host = make_pattern_image_u8(w, h, i);
-    if (std::is_same_v<Pipeline, float4>)
-      host.convertTo(host, CV_32F);
-    inputs.push_back(std::make_unique<hm::CudaMat<Pipeline>>(host));
-  }
-  for (const bool fused : {true, false}) {
-    SCOPED_TRACE(fused ? "fused" : "reference");
-    const auto run = [&](Stitcher& stitcher, const cv::Size& size) {
-      cv::Mat result;
-      auto out = stitcher.process(
-          *inputs[0], *inputs[1], *inputs[2], 0, make_stale_canvas<Pipeline>(size.width, size.height), fused);
-      EXPECT_TRUE(out.ok()) << out.status().message();
-      if (out.ok()) {
-        EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
-        result = out.ConsumeValueOrDie()->download();
-      }
-      return result;
-    };
-    const cv::Mat panorama = run(soft, cv::Size(w, h));
-    const cv::Mat baseline = run(hard, roi.size());
-    const cv::Mat small = run(soft, roi.size());
-    ASSERT_EQ(panorama.size(), cv::Size(w, h));
-    ASSERT_EQ(baseline.size(), roi.size());
-    ASSERT_EQ(small.size(), roi.size());
-    cv::Mat expected = baseline.clone();
-    panorama(kept).copyTo(expected(kept));
-    EXPECT_EQ(cv::norm(small, expected, cv::NORM_INF), 0)
-        << "a canvas the size of the blend ROI took more from the blend than the write ROI";
-    // The comparison would pass on a blend that never reached the canvas.
-    EXPECT_GT(cv::norm(small, baseline, cv::NORM_INF), 0);
-  }
-}
-
-} // namespace
-
-TEST(CudaStitchPano3_MinimizeBlend, CanvasTheSizeOfTheBlendRoiTakesOnlyTheWriteRoi) {
-  check_minimized_blend_keeps_to_its_write_roi_3<uchar4>();
-}
-TEST(CudaStitchPano3_MinimizeBlend, FlatCanvasTheSizeOfTheBlendRoiTakesOnlyTheWriteRoi) {
-  check_minimized_blend_keeps_to_its_write_roi_3<float4>();
 }

@@ -43,7 +43,6 @@ struct Options {
   std::string output;
   std::string dump_pyramid_dir;
   int batch_size = 1;
-  int minimize_blend = 1;
   int compact_workspace = 0;
   int iterations = 100;
   int borrow_output = 0;
@@ -63,7 +62,6 @@ int stitch_and_time(
       options.blend_settings,
       control_masks,
       /*quiet=*/false,
-      /*minimize_blend=*/options.minimize_blend != 0,
       /*max_output_width=*/0,
       /*compact_workspace=*/options.compact_workspace != 0);
   if (!pano.status().ok()) {
@@ -172,7 +170,6 @@ int hash_after_another_frame(
       options.blend_settings,
       control_masks,
       /*quiet=*/true,
-      /*minimize_blend=*/options.minimize_blend != 0,
       /*max_output_width=*/0,
       /*compact_workspace=*/options.compact_workspace != 0);
   if (!pano.status().ok()) {
@@ -252,7 +249,6 @@ int main(int argc, char** argv) {
   // is a hard seam and anything else is a Laplacian pyramid of that depth.
   std::string blend_mode = "auto";
   float feather_fraction = hm::pano::BlendSettings::kDefaultFeatherFraction;
-  int minimize_blend = 1;
   int compact_workspace = 0;
   int iterations = 100;
   int borrow_output = 0;
@@ -273,7 +269,6 @@ int main(int argc, char** argv) {
       {"batch-size", required_argument, 0, 'b'}, // --batch-size <value>
       {"blend-mode", required_argument, 0, 'm'}, // --blend-mode hard|laplacian|alpha|auto
       {"feather", required_argument, 0, 'f'}, // --feather <fraction>
-      {"minimize", required_argument, 0, 'M'}, // --minimize 0|1
       {"compact", required_argument, 0, 'C'}, // --compact 0|1
       {"iterations", required_argument, 0, 'i'}, // --iterations <value>
       {"pixel-types", required_argument, 0, 'T'}, // --pixel-types <name>
@@ -286,7 +281,7 @@ int main(int argc, char** argv) {
   // 's' for --show (no argument),
   // 'g:' means option 'g' requires an argument,
   // 'd:' means option 'd' requires an argument.
-  const char* short_opts = "spg:d:o:u:c:l:b:m:f:M:C:i:T:B:H";
+  const char* short_opts = "spg:d:o:u:c:l:b:m:f:C:i:T:B:H";
   int option_index = 0;
   int opt;
   // Loop through and parse each option.
@@ -300,9 +295,6 @@ int main(int argc, char** argv) {
         break;
       case 'f': // --feather
         feather_fraction = static_cast<float>(std::atof(optarg));
-        break;
-      case 'M': // --minimize
-        minimize_blend = std::atoi(optarg);
         break;
       case 'C': // --compact
         compact_workspace = std::atoi(optarg);
@@ -347,7 +339,7 @@ int main(int argc, char** argv) {
         std::cerr << "Usage: " << argv[0]
                   << " [--show] [--perf] [--game-id <id>] [--directory <dir>] [--cuda-device <value>]"
                      " [--output <value>] [--dump-pyramid-dir <dir>] [--levels <value>] [--batch-size <value>]"
-                     " [--blend-mode hard|laplacian|alpha|auto] [--feather <fraction>] [--minimize 0|1]"
+                     " [--blend-mode hard|laplacian|alpha|auto] [--feather <fraction>]"
                      " [--compact 0|1] [--iterations <value>] [--pixel-types "
                   << hm::bench::pixel_types_usage() << "] [--borrow-output 0|1] [--canvas-hash]" << std::endl;
         exit(EXIT_FAILURE);
@@ -419,7 +411,6 @@ int main(int argc, char** argv) {
   options.output = output;
   options.dump_pyramid_dir = dump_pyramid_dir;
   options.batch_size = batch_size;
-  options.minimize_blend = minimize_blend;
   options.compact_workspace = compact_workspace;
   options.iterations = iterations;
   options.borrow_output = borrow_output;
