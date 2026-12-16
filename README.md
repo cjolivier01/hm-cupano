@@ -240,7 +240,7 @@ It mirrors the C++ control-mask loaders and the `cudaPano` / `cudaPanoN` orchest
 
 Key points:
 - `cupano.CudaStitchPano`: two-image path with hard seam or Laplacian blend.
-- `cupano.CudaStitchPanoN`: generic 2..8 image path, including the minimized soft-seam ROI path.
+- `cupano.CudaStitchPanoN`: generic 2..8 image path.
 - `cupano.ControlMasks` / `cupano.ControlMasksN`: Python loaders for the same Hugin/enblend mapping outputs used by the C++ code.
 - Backend selection is exposed as `backend="auto" | "triton"`.
 - There is no separate public `python-torch` mode anymore; `auto` selects Triton for supported GPU tensors and otherwise falls back internally.

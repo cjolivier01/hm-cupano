@@ -247,7 +247,6 @@ def run_python_stitch(
             num_levels=levels,
             control_masks=masks,
             quiet=True,
-            minimize_blend=True,
             backend=backend,
         )
         output = stitcher.process(inputs)

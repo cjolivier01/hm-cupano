@@ -8,7 +8,6 @@
 #include <type_traits>
 
 #include "cupano/cuda/cudaMakeFull.h"
-#include "cupano/pano/blendRoi.h"
 #include "cupano/pano/featherMask.h"
 
 namespace hm {
@@ -30,11 +29,10 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
     int batch_size,
     BlendSettings blend,
     const ControlMasksN& control_masks,
-    bool minimize_blend,
     bool quiet,
     int max_output_width,
     bool compact_workspace)
-    : blend_(blend), compact_workspace_(compact_workspace), minimize_blend_(minimize_blend && blend.is_soft()) {
+    : blend_(blend), compact_workspace_(compact_workspace) {
   if (const std::string invalid = blend.Validate(); !invalid.empty()) {
     status_ = CudaStatus(cudaErrorInvalidValue, invalid);
     return;
@@ -77,17 +75,12 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
   positions.reserve(n);
   for (int i = 0; i < n; ++i)
     positions.emplace_back(masks.positions[i].xpos, masks.positions[i].ypos);
-  canvas_manager_ = std::make_unique<CanvasManagerN>(
-      CanvasInfo{.width = canvas_w, .height = canvas_h, .positions = positions},
-      /*minimize_blend=*/minimize_blend_,
-      /*overlap_pad=*/blend_roi::scaled_overlap_padding(control_masks.canvas_width(), canvas_w));
-  for (int i = 0; i < n; ++i)
-    canvas_manager_->set_remap_size(i, masks.img_col[i].size());
+  canvas_manager_ =
+      std::make_unique<CanvasManager>(CanvasInfo{.width = canvas_w, .height = canvas_h, .positions = positions});
 
   cv::Mat seam_index_padded = canvas_manager_->convertMaskMat(masks.whole_seam_mask_indexed);
   assert(!seam_index_padded.empty());
   seam_index_padded = seam_index_padded.clone();
-  cv::Mat seam_index_for_roi = seam_index_padded;
 
   // The mask a lone-tap table is to be built from, where this stitcher gets one. It is built at
   // the end of this constructor.
@@ -97,14 +90,7 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
   if (stitch_context_->is_hard_seam()) {
     stitch_context_->cudaBlendHardSeam = std::make_unique<CudaMat<unsigned char>>(seam_index_padded);
   } else {
-    // Soft seam mask as base scalars [H x W x N], optionally cropped to the blend ROI.
-    //
-    // Alpha mode resolves its weights here, on the full padded canvas. Distance transforms are
-    // non-local, so building them from a cropped seam would invent a boundary at the crop edge;
-    // the field is cropped afterwards instead. Resolving first also yields the radius the ROI
-    // padding below has to cover.
     cv::Mat feather_weights_full;
-    float feather_roi_radius_px = 0.0f;
     if (blend.mode == BlendMode::kAlpha) {
       feather::Params feather_params;
       feather_params.fraction = blend.feather_fraction;
@@ -116,11 +102,6 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
       }
       feather_weights_full = std::move(feathered.weights);
       feather_radius_px_ = feathered.radius_px;
-      feather_roi_radius_px = feathered.requested_radius_px;
-      // A coverage hole inside an overlap moves a seam, so the ROI has to be derived from the
-      // labels the field was actually built from, not from the ones handed in.
-      if (!feathered.corrected_labels.empty())
-        seam_index_for_roi = feathered.corrected_labels;
       if (!quiet && feathered.overlap_capped) {
         std::cout << "Alpha blend feather capped on " << (100.0f * feathered.capped_seam_fraction)
                   << "% of the seam (tightest " << feathered.min_seam_radius_px << " px, widest " << feather_radius_px_
@@ -129,58 +110,9 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
       }
     }
 
-    cv::Mat seam_index_for_blend = seam_index_padded;
-    if (minimize_blend_) {
-      // The crossfade spans radius/2 either side of the seam, so the write ROI must cover it.
-      const int feather_pad =
-          blend.mode == BlendMode::kAlpha ? static_cast<int>(std::ceil(feather_roi_radius_px / 2.0f)) + 1 : 0;
-      // Sized from the corrected labels, which is independent of the guard below rather than
-      // subsumed by it: the guard only inspects pixels *outside* the ROI, so a coverage hole that
-      // starts just inside it passes, and the seam the correction moves to that hole's edge then
-      // feathers outside a ROI derived from the labels handed in.
-      const blend_roi::Regions regions = blend_roi::select_regions(
-          seam_index_for_roi, blend.roi_levels(), std::max(canvas_manager_->overlap_padding(), feather_pad));
-      write_roi_canvas_ = regions.write;
-      blend_roi_canvas_ = regions.blend;
-      // Deliberately the original labels, not the corrected ones the field was built from: this
-      // guards the hard baseline in cudaBlendHardSeam, which is built from the originals. A
-      // corrected owner covers by construction, so checking those would only ever fail where no
-      // camera covers at all, which disables the guard.
-      if (blend_roi_canvas_.area() > 0 &&
-          !blend_roi::hard_baseline_covers_soft_owners_outside_write(
-              seam_index_padded, positions, masks.img_col, masks.img_row, write_roi_canvas_)) {
-        write_roi_canvas_ = {};
-        blend_roi_canvas_ = {};
-      }
-      if (blend_roi_canvas_.width > 0 && blend_roi_canvas_.height > 0) {
-        seam_index_for_blend = seam_index_padded(blend_roi_canvas_);
-        if (!feather_weights_full.empty()) {
-          feather_weights_full = feather_weights_full(blend_roi_canvas_).clone();
-        }
-      } else {
-        // No seam boundaries detected; leave blend/write ROIs empty so downstream processing follows
-        // its standard soft-seam remap+blend behavior rather than a special fast path.
-        blend_roi_canvas_ = {};
-        write_roi_canvas_ = {};
-        remap_rois_.assign(n, {});
-      }
-
-      if (blend_roi_canvas_.width > 0 && blend_roi_canvas_.height > 0) {
-        remap_rois_.resize(n);
-        for (int i = 0; i < n; ++i) {
-          remap_rois_[i] =
-              blend_roi::remap_roi(canvas_manager_->canvas_positions()[i], masks.img_col[i].size(), blend_roi_canvas_);
-        }
-      }
-      // The hard baseline is rendered only under a blend that did minimize; one that fell back to
-      // the whole canvas never reads the seam map or its table.
-      if (minimizes_blend())
-        stitch_context_->cudaBlendHardSeam = std::make_unique<CudaMat<unsigned char>>(seam_index_padded);
-    }
-
     // Either a one-hot CV_8U partition or the CV_32F feathered field; both convert below.
     cv::Mat seam_weights =
-        feather_weights_full.empty() ? ControlMasksN::split_to_channels(seam_index_for_blend, n) : feather_weights_full;
+        feather_weights_full.empty() ? ControlMasksN::split_to_channels(seam_index_padded, n) : feather_weights_full;
     cv::Mat seam_color_f;
 #if GPU_HAS_BF16
     // Unconditional despite sitting in the soft-seam branch: a static_assert fires whenever the
@@ -198,9 +130,6 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
     // from rtype and keeps the source's channel count.
     seam_weights.convertTo(seam_color_f, cudaPixelTypeToCvType(CudaTypeToPixelType<BaseScalar_t<T_compute>>::value));
 
-    const int blend_w = (minimize_blend_ && blend_roi_canvas_.width > 0) ? blend_roi_canvas_.width : canvas_w;
-    const int blend_h = (minimize_blend_ && blend_roi_canvas_.height > 0) ? blend_roi_canvas_.height : canvas_h;
-
     BaseScalar_t<T_compute>* d_mask = nullptr;
     const size_t mask_bytes = seam_color_f.total() * seam_color_f.elemSize();
     // Checked rather than asserted, because asserts are compiled out of optimized builds and each
@@ -208,14 +137,14 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
     //
     // The dimensions matter most. BatchedBlendKernelN indexes the mask with the blend buffers'
     // stride, so a seam mask larger than the canvas - which ControlMasksN never validates and
-    // CanvasManagerN::convertMaskMat only pads, never crops - reads the right number of bytes at
+    // CanvasManager::convertMaskMat only pads, never crops - reads the right number of bytes at
     // the wrong stride and silently picks the wrong contributor.
-    if (seam_color_f.cols != blend_w || seam_color_f.rows != blend_h || seam_color_f.channels() != n ||
+    if (seam_color_f.cols != canvas_w || seam_color_f.rows != canvas_h || seam_color_f.channels() != n ||
         seam_color_f.elemSize1() != sizeof(BaseScalar_t<T_compute>)) {
       status_ = CudaStatus(
           cudaErrorInvalidValue,
-          "Soft-seam mask shape or scalar type does not match the blend buffers (expected " + std::to_string(blend_w) +
-              "x" + std::to_string(blend_h) + "x" + std::to_string(n) + " of " +
+          "Soft-seam mask shape or scalar type does not match the blend buffers (expected " + std::to_string(canvas_w) +
+              "x" + std::to_string(canvas_h) + "x" + std::to_string(n) + " of " +
               std::to_string(sizeof(BaseScalar_t<T_compute>)) + "-byte scalars, got " +
               std::to_string(seam_color_f.cols) + "x" + std::to_string(seam_color_f.rows) + "x" +
               std::to_string(seam_color_f.channels()) + " of " + std::to_string(seam_color_f.elemSize1()) + ")");
@@ -232,23 +161,20 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
       status_ = CudaStatus(cuerr);
       return;
     }
-    // Any blend over the whole canvas reads the cameras through their remap maps, and takes this
-    // table with it. A minimized one remaps first; one that was asked to minimize and found no
-    // region to (minimizes_blend()) runs over the whole canvas like any other.
-    if (kStitcherAlphaBlendRemaps<T_pipeline, T_compute> && !minimizes_blend())
+    if (kStitcherAlphaBlendRemaps<T_pipeline, T_compute>)
       lone_tap_mask = seam_color_f;
 
     stitch_context_->cudaFull.resize(n);
     stitch_context_->cudaFull_raw.resize(n);
     for (int i = 0; i < n; ++i) {
-      stitch_context_->cudaFull[i] = std::make_unique<CudaMat<T_compute>>(batch_size, blend_w, blend_h);
+      stitch_context_->cudaFull[i] = std::make_unique<CudaMat<T_compute>>(batch_size, canvas_w, canvas_h);
       stitch_context_->cudaFull_raw[i] = stitch_context_->cudaFull[i]->data_raw();
     }
     if (compact_workspace) {
       stitch_context_->cudaBlendOut =
-          std::make_unique<CudaMat<T_compute>>(stitch_context_->cudaFull[0]->data(), batch_size, blend_w, blend_h);
+          std::make_unique<CudaMat<T_compute>>(stitch_context_->cudaFull[0]->data(), batch_size, canvas_w, canvas_h);
     } else {
-      stitch_context_->cudaBlendOut = std::make_unique<CudaMat<T_compute>>(batch_size, blend_w, blend_h);
+      stitch_context_->cudaBlendOut = std::make_unique<CudaMat<T_compute>>(batch_size, canvas_w, canvas_h);
     }
 
     if (blend.mode == BlendMode::kAlpha) {
@@ -279,37 +205,37 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
         case 2:
           stitch_context_->laplacian_blend_context
               .template emplace<CudaBatchLaplacianBlendContextN<BaseScalar_t<T_compute>, 2>>(
-                  blend_w, blend_h, blend.num_levels, batch_size, compact_workspace);
+                  canvas_w, canvas_h, blend.num_levels, batch_size, compact_workspace);
           break;
         case 3:
           stitch_context_->laplacian_blend_context
               .template emplace<CudaBatchLaplacianBlendContextN<BaseScalar_t<T_compute>, 3>>(
-                  blend_w, blend_h, blend.num_levels, batch_size, compact_workspace);
+                  canvas_w, canvas_h, blend.num_levels, batch_size, compact_workspace);
           break;
         case 4:
           stitch_context_->laplacian_blend_context
               .template emplace<CudaBatchLaplacianBlendContextN<BaseScalar_t<T_compute>, 4>>(
-                  blend_w, blend_h, blend.num_levels, batch_size, compact_workspace);
+                  canvas_w, canvas_h, blend.num_levels, batch_size, compact_workspace);
           break;
         case 5:
           stitch_context_->laplacian_blend_context
               .template emplace<CudaBatchLaplacianBlendContextN<BaseScalar_t<T_compute>, 5>>(
-                  blend_w, blend_h, blend.num_levels, batch_size, compact_workspace);
+                  canvas_w, canvas_h, blend.num_levels, batch_size, compact_workspace);
           break;
         case 6:
           stitch_context_->laplacian_blend_context
               .template emplace<CudaBatchLaplacianBlendContextN<BaseScalar_t<T_compute>, 6>>(
-                  blend_w, blend_h, blend.num_levels, batch_size, compact_workspace);
+                  canvas_w, canvas_h, blend.num_levels, batch_size, compact_workspace);
           break;
         case 7:
           stitch_context_->laplacian_blend_context
               .template emplace<CudaBatchLaplacianBlendContextN<BaseScalar_t<T_compute>, 7>>(
-                  blend_w, blend_h, blend.num_levels, batch_size, compact_workspace);
+                  canvas_w, canvas_h, blend.num_levels, batch_size, compact_workspace);
           break;
         case 8:
           stitch_context_->laplacian_blend_context
               .template emplace<CudaBatchLaplacianBlendContextN<BaseScalar_t<T_compute>, 8>>(
-                  blend_w, blend_h, blend.num_levels, batch_size, compact_workspace);
+                  canvas_w, canvas_h, blend.num_levels, batch_size, compact_workspace);
           break;
         default:
           status_ = CudaStatus(cudaErrorInvalidValue, "Unsupported N for blend (supported 2..8)");
@@ -400,7 +326,7 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
       return;
     }
 
-    if (stitch_context_->is_hard_seam() || minimize_blend_) {
+    if (stitch_context_->is_hard_seam()) {
       int2* d_sizes = nullptr;
       cuerr = hm::gpu::allocate_device_ready(reinterpret_cast<void**>(&d_sizes), static_cast<size_t>(n) * sizeof(int2));
       if (cuerr != cudaSuccess) {
@@ -448,16 +374,6 @@ CudaStitchPanoN<T_pipeline, T_compute>::CudaStitchPanoN(
     }
   }
 
-  // The hard-seam tap table, where this stitcher has a hard-seam map to render from and the map
-  // is the canvas's size (hard_seam_taps_would_fit()): camera i owns the pixels labelled i. It is
-  // the last thing this constructor asks the device for, after the seam map, the scratch buffers
-  // of a blend that minimizes and the remap maps, whose allocations are not checked, after that
-  // blend's mask and the device arrays, whose allocations are (upload_hard_seam_taps()), and
-  // after the levels of its pyramid (allocate_levels_ahead()). That is the constructor's order:
-  // a canvas process() allocates for a caller that hands it none is still asked for after the
-  // table. No stitcher gets this table and the blend's: that one is for a blend of the whole
-  // canvas, this one for a hard seam or under a blend that minimizes. In each of the three
-  // stitchers the blend's is asked for first all the same.
   if constexpr (kHardSeamTapsInto<T_pipeline>) {
     if (stitch_context_->cudaBlendHardSeam) {
       std::vector<unsigned char> camera_labels(n);
@@ -505,7 +421,6 @@ CudaStatus CudaStitchPanoN<T_pipeline, T_compute>::remap_soft(
 template <typename T_pipeline, typename T_compute>
 CudaStatus CudaStitchPanoN<T_pipeline, T_compute>::blend_soft_dispatch(
     cudaStream_t stream,
-    const cv::Point& blend_origin,
     BaseScalar_t<T_compute>* out,
     CudaMat<T_pipeline>* canvas) {
   const int n = stitch_context_->n_images;
@@ -517,7 +432,7 @@ CudaStatus CudaStitchPanoN<T_pipeline, T_compute>::blend_soft_dispatch(
   // A remap writes only inside its camera's grid and the rest of the buffer is kept clear, so the
   // pyramid has nothing to build out there; see imageExtents. The grid is the rectangle
   // remap_soft() launches over and the clear before it leaves alone: the x map's width and the y
-  // map's height. A minimized blend's remap takes both from the x map, which is the same size.
+  // map's height.
   auto set_image_extents = [&](auto& ctx) {
     if (ctx.initialized)
       return;
@@ -525,7 +440,7 @@ CudaStatus CudaStitchPanoN<T_pipeline, T_compute>::blend_soft_dispatch(
       const auto& mx = *stitch_context_->remap_x[i];
       const auto& my = *stitch_context_->remap_y[i];
       ctx.imageExtents[i] =
-          extent_of(cv::Rect(canvas_manager_->canvas_positions()[i] - blend_origin, cv::Size(mx.width(), my.height())));
+          extent_of(cv::Rect(canvas_manager_->canvas_positions()[i], cv::Size(mx.width(), my.height())));
     }
   };
 
@@ -746,7 +661,7 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPanoN<T_pipeline, T
   CUDA_RETURN_IF_ERROR(status_);
   if (!canvas) {
     if constexpr (std::is_same_v<T_pipeline, T_compute>) {
-      if ((compact_workspace_ || borrow_workspace_output) && !stitch_context_->is_hard_seam() && !minimizes_blend()) {
+      if ((compact_workspace_ || borrow_workspace_output) && !stitch_context_->is_hard_seam()) {
         canvas = std::make_unique<CudaMat<T_pipeline>>(
             stitch_context_->cudaBlendOut->data(), batch_size(), canvas_width(), canvas_height(), 1, stream);
       }
@@ -820,91 +735,6 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPanoN<T_pipeline, T
 
   if (stitch_context_->is_hard_seam()) {
     CUDA_RETURN_IF_ERROR(render_hard_seam());
-    return std::move(canvas);
-  }
-
-  const bool use_minimized_blend = minimize_blend_ && blend_roi_canvas_.width > 0 && blend_roi_canvas_.height > 0 &&
-      write_roi_canvas_.width > 0 && write_roi_canvas_.height > 0;
-  if (use_minimized_blend) {
-    if (!stitch_context_->cudaBlendHardSeam) {
-      return CudaStatus(cudaErrorInvalidValue, "minimize_blend requested but hard seam mask was not initialized");
-    }
-
-    // No canvas clear: the hard-seam baseline below writes every canvas pixel, black where the
-    // owning camera has no valid source.
-    //
-    // The minimized soft-seam path remaps only intersections into these reusable buffers. Their
-    // intersections are fixed by the control maps, so outside them the first clear still holds;
-    // see scratch_needs_clear. The blend writes cudaBlendOut, which aliases cudaFull[0] only in a
-    // compact workspace - and that is the one buffer blend_wrote_scratch has cleared again. The
-    // remap stores to every pixel of its intersection, so the clear only has to cover the rest.
-    const bool clear_all_scratch = stitch_context_->scratch_needs_clear;
-    const bool clear_blend_destination = stitch_context_->blend_wrote_scratch;
-
-    // First fill the entire canvas using a fused hard-seam remap. This gives a correct baseline outside the
-    // soft seam ROI at much lower cost than remapping N full-frame buffers.
-    CUDA_RETURN_IF_ERROR(render_hard_seam());
-    cudaError_t cuerr = cudaSuccess;
-
-    // Remap only each image's intersection with the blend ROI into the compute buffers.
-    for (int i = 0; i < stitch_context_->n_images; ++i) {
-      const auto& mx = *stitch_context_->remap_x[i];
-      const auto& my = *stitch_context_->remap_y[i];
-      assert(static_cast<int>(remap_rois_.size()) == stitch_context_->n_images);
-      const blend_roi::RemapRoi& ri = remap_rois_[i];
-
-      if (clear_all_scratch || (i == 0 && clear_blend_destination)) {
-        cuerr = stitch_context_->cudaFull[i]->clear_outside(blend_roi::remap_footprint(ri), stream);
-        if (cuerr != cudaSuccess)
-          return CudaStatus(cuerr);
-      }
-      cuerr = batched_remap_kernel_ex_offset_roi(
-          inputs[i]->surface(),
-          stitch_context_->cudaFull[i]->surface(),
-          mx.data(),
-          my.data(),
-          default_pixel,
-          stitch_context_->batch_size(),
-          mx.width(),
-          mx.height(),
-          ri.offset_x,
-          ri.offset_y,
-          ri.roi.x,
-          ri.roi.y,
-          ri.roi.width,
-          ri.roi.height,
-          /*no_unmapped_write=*/false,
-          stream);
-      if (cuerr != cudaSuccess)
-        return CudaStatus(cuerr);
-    }
-    stitch_context_->scratch_needs_clear = false;
-    stitch_context_->blend_wrote_scratch = compact_workspace_;
-
-    {
-      CudaStatus s = blend_soft_dispatch(stream, blend_roi_canvas_.tl(), stitch_context_->cudaBlendOut->data_raw());
-      if (!s.ok())
-        return s;
-    }
-
-    {
-      const int src_x = write_roi_canvas_.x - blend_roi_canvas_.x;
-      const int src_y = write_roi_canvas_.y - blend_roi_canvas_.y;
-      cuerr = copy_roi_batched<T_compute, T_pipeline>(
-          stitch_context_->cudaBlendOut->surface(),
-          /*regionWidth=*/write_roi_canvas_.width,
-          /*regionHeight=*/write_roi_canvas_.height,
-          /*srcROI_x=*/src_x,
-          /*srcROI_y=*/src_y,
-          canvas->surface(),
-          /*offsetX=*/write_roi_canvas_.x,
-          /*offsetY=*/write_roi_canvas_.y,
-          stitch_context_->batch_size(),
-          stream);
-      if (cuerr != cudaSuccess)
-        return CudaStatus(cuerr);
-    }
-
     return std::move(canvas);
   }
 
@@ -1006,7 +836,7 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPanoN<T_pipeline, T
       (!convert_to_canvas && blend_out == stitch_context_->cudaFull[0]->data_raw()) ||
       (compact_workspace_ && blend_.is_pyramid());
   {
-    CudaStatus s = blend_soft_dispatch(stream, cv::Point(0, 0), blend_out, convert_to_canvas ? canvas.get() : nullptr);
+    CudaStatus s = blend_soft_dispatch(stream, blend_out, convert_to_canvas ? canvas.get() : nullptr);
     if (!s.ok())
       return s;
   }

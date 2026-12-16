@@ -5,7 +5,7 @@
 #include "cudaMakeFull.h"
 #include "cudaRemap.h"
 
-#include <cupano/pano/canvasManager3.h>
+#include <cupano/pano/canvasManager.h>
 
 #if defined(__has_include)
 #if __has_include(<vulkan/vulkan.h>)
@@ -430,10 +430,6 @@ cudaError_t remap_core(
     int remapH,
     int offsetX,
     int offsetY,
-    int roiX,
-    int roiY,
-    int roiW,
-    int roiH,
     bool no_unmapped_write,
     bool filter_by_dest_map,
     int this_image_index,
@@ -442,11 +438,8 @@ cudaError_t remap_core(
     return cudaErrorInvalidDevicePointer;
   }
 
-  const int x_end = std::min(remapW, roiX + roiW);
-  const int y_end = std::min(remapH, roiY + roiH);
-
-  for (int y = std::max(0, roiY); y < y_end; ++y) {
-    for (int x = std::max(0, roiX); x < x_end; ++x) {
+  for (int y = 0; y < remapH; ++y) {
+    for (int x = 0; x < remapW; ++x) {
       const int dx = offsetX + x;
       const int dy = offsetY + y;
       if (dx < 0 || dy < 0 || dx >= static_cast<int>(dest.width) || dy >= static_cast<int>(dest.height)) {
@@ -642,59 +635,6 @@ cudaError_t batched_remap_kernel_ex_offset(
       remapH,
       offsetX,
       offsetY,
-      0,
-      0,
-      remapW,
-      remapH,
-      no_unmapped_write,
-      false,
-      0,
-      nullptr);
-}
-
-template <typename T_in, typename T_out>
-cudaError_t batched_remap_kernel_ex_offset_roi(
-    const CudaSurface<T_in>& src,
-    const CudaSurface<T_out>& dest,
-    const unsigned short* d_mapX,
-    const unsigned short* d_mapY,
-    T_in deflt,
-    int batchSize,
-    int remapW,
-    int remapH,
-    int offsetX,
-    int offsetY,
-    int roiX,
-    int roiY,
-    int roiW,
-    int roiH,
-    bool no_unmapped_write,
-    cudaStream_t) {
-  if (roiW <= 0 || roiH <= 0) {
-    return cudaSuccess;
-  }
-  if (roiX < 0 || roiY < 0 || roiW < 0 || roiH < 0) {
-    return cudaErrorInvalidValue;
-  }
-  if (roiX + roiW > remapW || roiY + roiH > remapH) {
-    return cudaErrorInvalidValue;
-  }
-
-  return remap_core(
-      src,
-      dest,
-      d_mapX,
-      d_mapY,
-      deflt,
-      batchSize,
-      remapW,
-      remapH,
-      offsetX,
-      offsetY,
-      roiX,
-      roiY,
-      roiW,
-      roiH,
       no_unmapped_write,
       false,
       0,
@@ -727,10 +667,6 @@ cudaError_t batched_remap_kernel_ex_offset_with_dest_map(
       remapH,
       offsetX,
       offsetY,
-      0,
-      0,
-      remapW,
-      remapH,
       false,
       true,
       this_image_index,
@@ -1095,9 +1031,7 @@ CudaStatus launchFusedRemapToFullKernel3(
     CudaMat<T_compute>& cudaFull0,
     CudaMat<T_compute>& cudaFull1,
     CudaMat<T_compute>& cudaFull2,
-    int output_origin_x,
-    int output_origin_y,
-    const CanvasManager3& canvas_manager,
+    const CanvasManager& canvas_manager,
     cudaStream_t stream) {
   const T_pipeline dflt{};
   const auto remap_one = [&](const CudaMat<T_pipeline>& input,
@@ -1126,8 +1060,8 @@ CudaStatus launchFusedRemapToFullKernel3(
       remap_0_x,
       remap_0_y,
       cudaFull0,
-      canvas_manager.canvas_positions()[0].x - output_origin_x,
-      canvas_manager.canvas_positions()[0].y - output_origin_y);
+      canvas_manager.canvas_positions()[0].x,
+      canvas_manager.canvas_positions()[0].y);
   if (cuerr != cudaSuccess)
     return CudaStatus(cuerr);
 
@@ -1136,8 +1070,8 @@ CudaStatus launchFusedRemapToFullKernel3(
       remap_1_x,
       remap_1_y,
       cudaFull1,
-      canvas_manager.canvas_positions()[1].x - output_origin_x,
-      canvas_manager.canvas_positions()[1].y - output_origin_y);
+      canvas_manager.canvas_positions()[1].x,
+      canvas_manager.canvas_positions()[1].y);
   if (cuerr != cudaSuccess)
     return CudaStatus(cuerr);
 
@@ -1146,8 +1080,8 @@ CudaStatus launchFusedRemapToFullKernel3(
       remap_2_x,
       remap_2_y,
       cudaFull2,
-      canvas_manager.canvas_positions()[2].x - output_origin_x,
-      canvas_manager.canvas_positions()[2].y - output_origin_y);
+      canvas_manager.canvas_positions()[2].x,
+      canvas_manager.canvas_positions()[2].y);
   if (cuerr != cudaSuccess)
     return CudaStatus(cuerr);
 
@@ -1171,7 +1105,7 @@ CudaStatus launchFusedRemapHardSeam3(
     const CudaMat<uint16_t>& remap_2_y,
     const CudaMat<unsigned char>& hardSeamMask,
     CudaMat<T_output>& canvas,
-    const CanvasManager3& canvas_manager,
+    const CanvasManager& canvas_manager,
     cudaStream_t stream) {
   static_assert(
       std::is_same_v<T_pipeline, T_output>, "The CPU/Vulkan remap helpers only convert between identical pixel types");
@@ -1632,194 +1566,6 @@ template cudaError_t batched_remap_kernel_ex_offset<uchar4, uchar4>(
     bool,
     cudaStream_t);
 
-template cudaError_t batched_remap_kernel_ex_offset_roi<float3, float3>(
-    const CudaSurface<float3>&,
-    const CudaSurface<float3>&,
-    const unsigned short*,
-    const unsigned short*,
-    float3,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    bool,
-    cudaStream_t);
-template cudaError_t batched_remap_kernel_ex_offset_roi<uchar3, float3>(
-    const CudaSurface<uchar3>&,
-    const CudaSurface<float3>&,
-    const unsigned short*,
-    const unsigned short*,
-    uchar3,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    bool,
-    cudaStream_t);
-template cudaError_t batched_remap_kernel_ex_offset_roi<uchar3, float4>(
-    const CudaSurface<uchar3>&,
-    const CudaSurface<float4>&,
-    const unsigned short*,
-    const unsigned short*,
-    uchar3,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    bool,
-    cudaStream_t);
-template cudaError_t batched_remap_kernel_ex_offset_roi<uchar3, uchar3>(
-    const CudaSurface<uchar3>&,
-    const CudaSurface<uchar3>&,
-    const unsigned short*,
-    const unsigned short*,
-    uchar3,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    bool,
-    cudaStream_t);
-template cudaError_t batched_remap_kernel_ex_offset_roi<float1, float1>(
-    const CudaSurface<float1>&,
-    const CudaSurface<float1>&,
-    const unsigned short*,
-    const unsigned short*,
-    float1,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    bool,
-    cudaStream_t);
-template cudaError_t batched_remap_kernel_ex_offset_roi<float4, float4>(
-    const CudaSurface<float4>&,
-    const CudaSurface<float4>&,
-    const unsigned short*,
-    const unsigned short*,
-    float4,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    bool,
-    cudaStream_t);
-template cudaError_t batched_remap_kernel_ex_offset_roi<float3, float4>(
-    const CudaSurface<float3>&,
-    const CudaSurface<float4>&,
-    const unsigned short*,
-    const unsigned short*,
-    float3,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    bool,
-    cudaStream_t);
-template cudaError_t batched_remap_kernel_ex_offset_roi<float4, float3>(
-    const CudaSurface<float4>&,
-    const CudaSurface<float3>&,
-    const unsigned short*,
-    const unsigned short*,
-    float4,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    bool,
-    cudaStream_t);
-template cudaError_t batched_remap_kernel_ex_offset_roi<uchar4, float4>(
-    const CudaSurface<uchar4>&,
-    const CudaSurface<float4>&,
-    const unsigned short*,
-    const unsigned short*,
-    uchar4,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    bool,
-    cudaStream_t);
-template cudaError_t batched_remap_kernel_ex_offset_roi<uchar4, float3>(
-    const CudaSurface<uchar4>&,
-    const CudaSurface<float3>&,
-    const unsigned short*,
-    const unsigned short*,
-    uchar4,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    bool,
-    cudaStream_t);
-template cudaError_t batched_remap_kernel_ex_offset_roi<uchar4, uchar4>(
-    const CudaSurface<uchar4>&,
-    const CudaSurface<uchar4>&,
-    const unsigned short*,
-    const unsigned short*,
-    uchar4,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    int,
-    bool,
-    cudaStream_t);
-
 template cudaError_t batched_remap_kernel_ex_offset_with_dest_map<float1, float1>(
     const CudaSurface<float1>&,
     const CudaSurface<float1>&,
@@ -2127,9 +1873,7 @@ template CudaStatus launchFusedRemapToFullKernel3<uchar3, float3>(
     CudaMat<float3>&,
     CudaMat<float3>&,
     CudaMat<float3>&,
-    int,
-    int,
-    const CanvasManager3&,
+    const CanvasManager&,
     cudaStream_t);
 
 template CudaStatus launchFusedRemapToFullKernel3<uchar3, float4>(
@@ -2145,9 +1889,7 @@ template CudaStatus launchFusedRemapToFullKernel3<uchar3, float4>(
     CudaMat<float4>&,
     CudaMat<float4>&,
     CudaMat<float4>&,
-    int,
-    int,
-    const CanvasManager3&,
+    const CanvasManager&,
     cudaStream_t);
 
 template CudaStatus launchFusedRemapToFullKernel3<uchar4, float4>(
@@ -2163,9 +1905,7 @@ template CudaStatus launchFusedRemapToFullKernel3<uchar4, float4>(
     CudaMat<float4>&,
     CudaMat<float4>&,
     CudaMat<float4>&,
-    int,
-    int,
-    const CanvasManager3&,
+    const CanvasManager&,
     cudaStream_t);
 
 template CudaStatus launchFusedRemapToFullKernel3<float3, float3>(
@@ -2181,9 +1921,7 @@ template CudaStatus launchFusedRemapToFullKernel3<float3, float3>(
     CudaMat<float3>&,
     CudaMat<float3>&,
     CudaMat<float3>&,
-    int,
-    int,
-    const CanvasManager3&,
+    const CanvasManager&,
     cudaStream_t);
 
 template CudaStatus launchFusedRemapToFullKernel3<float4, float4>(
@@ -2199,9 +1937,7 @@ template CudaStatus launchFusedRemapToFullKernel3<float4, float4>(
     CudaMat<float4>&,
     CudaMat<float4>&,
     CudaMat<float4>&,
-    int,
-    int,
-    const CanvasManager3&,
+    const CanvasManager&,
     cudaStream_t);
 
 template CudaStatus launchFusedRemapHardSeam3<uchar3, uchar3>(
@@ -2216,7 +1952,7 @@ template CudaStatus launchFusedRemapHardSeam3<uchar3, uchar3>(
     const CudaMat<uint16_t>&,
     const CudaMat<unsigned char>&,
     CudaMat<uchar3>&,
-    const CanvasManager3&,
+    const CanvasManager&,
     cudaStream_t);
 
 template CudaStatus launchFusedRemapHardSeam3<uchar4, uchar4>(
@@ -2231,7 +1967,7 @@ template CudaStatus launchFusedRemapHardSeam3<uchar4, uchar4>(
     const CudaMat<uint16_t>&,
     const CudaMat<unsigned char>&,
     CudaMat<uchar4>&,
-    const CanvasManager3&,
+    const CanvasManager&,
     cudaStream_t);
 
 template CudaStatus launchFusedRemapHardSeam3<float3, float3>(
@@ -2246,7 +1982,7 @@ template CudaStatus launchFusedRemapHardSeam3<float3, float3>(
     const CudaMat<uint16_t>&,
     const CudaMat<unsigned char>&,
     CudaMat<float3>&,
-    const CanvasManager3&,
+    const CanvasManager&,
     cudaStream_t);
 
 template CudaStatus launchFusedRemapHardSeam3<float4, float4>(
@@ -2261,7 +1997,7 @@ template CudaStatus launchFusedRemapHardSeam3<float4, float4>(
     const CudaMat<uint16_t>&,
     const CudaMat<unsigned char>&,
     CudaMat<float4>&,
-    const CanvasManager3&,
+    const CanvasManager&,
     cudaStream_t);
 
 } // namespace cuda

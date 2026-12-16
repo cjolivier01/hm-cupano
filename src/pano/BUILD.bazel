@@ -93,11 +93,9 @@ cc_library(
     name = "canvas_manager",
     srcs = [
         "canvasManager.cpp",
-        "canvasManager3.cpp",
     ],
     hdrs = [
         "canvasManager.h",
-        "canvasManager3.h",
     ],
     copts = [
       "--std=c++17",
@@ -179,7 +177,6 @@ cc_test(
 cc_library(
     name = "cuda_pano",
     hdrs = [
-        "blendRoi.h",
         "cudaPano.h",
         "cudaPano.inl",
         "cudaPano3.h",
@@ -289,10 +286,8 @@ cc_library(
 cc_library(
     name = "cuda_pano_n_headers",
     hdrs = [
-        "blendRoi.h",
         "cudaPanoN.h",
         "cudaPanoN.inl",
-        "canvasManagerN.h",
         "controlMasksN.h",
     ],
     copts = [
@@ -318,10 +313,8 @@ cc_library(
 cc_library(
     name = "cuda_pano_n",
     hdrs = [
-        "blendRoi.h",
         "cudaPanoN.h",
         "cudaPanoN.inl",
-        "canvasManagerN.h",
     ],
     copts = [
         "--std=c++17",

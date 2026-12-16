@@ -18,7 +18,7 @@ enum class BlendMode : uint8_t {
 /**
  * @brief Blend operator configuration shared by CudaStitchPano, CudaStitchPano3 and CudaStitchPanoN.
  *
- * This describes the blend operator only. Batch size, quiet, minimize_blend, max_output_width and
+ * This describes the blend operator only. Batch size, quiet, max_output_width and
  * compact_workspace remain separate stitcher options.
  *
  * The three stitcher constructors historically took an `int num_levels` in which `0` meant "hard
@@ -84,11 +84,6 @@ struct BlendSettings {
   /// that is not is_single_pass().
   constexpr bool is_pyramid() const {
     return mode == BlendMode::kLaplacian && num_levels > 1;
-  }
-
-  /// Number of pyramid levels the blend ROI must account for. Alpha and hard seam are pointwise.
-  constexpr int roi_levels() const {
-    return mode == BlendMode::kLaplacian ? num_levels : 0;
   }
 
   /// Returns an error message when the settings are unusable, or an empty string when they are fine.

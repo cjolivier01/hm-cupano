@@ -5,8 +5,7 @@ and the stitchers render it straight from the camera frames, with no remap buffe
 `batched_remap_hard_seam_kernel_2()` for two cameras, `batched_remap_hard_seam_kernel_n()` for N
 and, for three, `launchFusedRemapHardSeam3` on the fused route and one remap per camera over a
 cleared canvas on the reference route. For each canvas pixel they read the seam label, then the
-owning camera's two remap-map entries, then the frame pixel. A minimized blend renders the same
-thing as its baseline and then blends over the write ROI.
+owning camera's two remap-map entries, then the frame pixel.
 
 ## Reading a tap instead
 
@@ -77,33 +76,17 @@ sources only, for the pixel pairs in `kHardSeamTaps` (`cudaMat.h`), which are th
 hard-seam kernels have. On the Vulkan backend that is no pair, and a stitcher whose canvas type no
 frames can take the route into builds no table (`kHardSeamTapsInto`).
 
-Each constructor asks the device for the table last, after the seam map, the scratch buffers and
-mask of a blend that minimizes and the remap maps, and after the pyramid levels of a minimized
-Laplacian blend of more than one level. The first blend used to allocate those; the constructor
-now asks for them ahead of the table (`allocate_levels_ahead()`, see
-[building the pyramid from the camera frames](laplacian-throughput.md#building-the-pyramid-from-the-camera-frames)).
-No constructor checks the allocations of its `CudaMat`s, which is all of the buffers and maps in
-the two- and three-camera stitchers; the N-camera one's mask and device arrays are plain
-allocations, which it does check, failing with a status; and a pyramid level the device refuses
-is left to the first frame, which asks again and returns the error. A device with room for
-everything the constructor asks for but the table then refuses the table, which a stitcher can
-go without, and not a buffer it cannot. That is as far as the order reaches. On the frame route one
+Each constructor asks the device for the table last, after the seam and remap maps. It can
+run without the table if the allocation fails. On the frame route one
 request comes after the constructor: the canvas `process()` allocates, on every call, for a caller
-that hands it none (a hard seam and a minimized blend never borrow one from the workspace). The
+that hands it none (a hard seam never borrows one from the workspace). The
 two-camera stitcher's `dump_soft_blend_pyramid()`, a diagnostic and not a frame, allocates after the
 constructor as well. A device that has room for the table and then not for that canvas has given the
 table its four bytes a pixel and fails the frame with an error, where the same stitcher without a
-table would have stitched. Measured on the 4090, a discrete GPU, capped at everything a stitcher
-asks for through its first frame less half a table, for a hard seam and a minimized three-level
-blend, with two cameras, three on either route, and N of two and four. Handed a canvas, every one of
-them loses its table and nothing else. Handed none, every one of them keeps its table and fails its
-first frame, the canvas refused.
+table would have stitched.
 
-The table costs four bytes a canvas pixel on the device, in a stitcher built with a hard seam or
-with a minimized blend that engages, in a compact workspace as in a standard one. A blend asked to
-minimize that falls back to the whole canvas renders no hard baseline, and its stitcher uploads
-neither the seam map nor the table. The seam map and the remap maps stay allocated beside the table
-for the fallback.
+The hard-seam table costs four bytes per canvas pixel on the device in both workspace modes.
+The seam map and the remap maps stay allocated beside the table for the fallback.
 
 Building it takes host memory for as long as the constructor runs: a byte a canvas pixel for the
 camera that owns each pixel and four for the table before it is uploaded, both freed on return.
@@ -135,17 +118,15 @@ is first copied, all of it, into every thread's stack frame.
   handed in for all eight cameras whatever the count, so a kernel launched for another count, or
   one that reads a camera it was not given, shows a pixel where the default belongs or the other
   way round.
-- Each stitcher built twice, with the table taken away from one, over a hard seam and over
-  minimized alpha and Laplacian blends, standard and compact workspaces, both three-camera routes.
+- Each stitcher built twice, with the table taken away from one, over a hard seam with
+  standard and compact workspaces, including both three-camera routes.
   The canvases start dirty and must come back the same.
 - A hard seam's frames hold bits rather than colours, in the kernel comparisons and in the
   stitchers: hashed bytes, and one pixel in seven a negative zero, a quiet or a signalling NaN
   with a payload, an infinity or a denormal, as a float and as a half, and as bytes an alpha that
   is neither 0 nor 255. Both routes copy a pixel, so each of those has to come out as it went in.
-  A minimized blend's frames stay colours: the blend reads them too, and the Laplacian kernels
-  print a line for every alpha that is neither 0 nor 255.
-- A table of no taps must leave black wherever the hard seam is all there is: the whole canvas, or
-  under a minimized blend everything outside the region the blend writes. That shows the stitcher
+- A table of no taps must leave the whole canvas black.
+  That shows the stitcher
   reads the table, which a comparison of two routes cannot. There is one such test for each
   stitcher and one for each three-camera route, over four pixel pairs, so a stitcher that stops
   asking for the table, or a pair `kHardSeamTaps` leaves out, fails the test of every stitcher it
@@ -155,7 +136,7 @@ is first copied, all of it, into every thread's stack frame.
   takes the right route for each call: with a table of no taps it leaves black for the ordinary
   ones and the seam map's bytes for the others.
 - A canvas that is not the table's size goes by the seam map, through every stitcher and both
-  three-camera routes, for a hard seam and under a minimized blend. There are three, which differ
+  three-camera routes, for a hard seam. There are three, which differ
   from the table in height alone, in width alone and in both: one of the panorama's width with a
   row more, which has to come back as the panorama over a black row, one a column narrower, and
   one a column wider and a row shorter. A stitcher with its table, one without and one with a
@@ -178,23 +159,7 @@ is first copied, all of it, into every thread's stack frame.
   `hard_seam_taps_would_fit()` is also asked on the host about canvases a column and a row either
   side of the seam map's size, and about two of the seam map's area in another shape. The line is
   held whole, to its last word: the seam map's own width and height, four bytes a pixel of it, the
-  reason, and what it says of the frames. The baseline under a minimized blend meets a seam map of
-  another size in the two cases tested here, and there may be others. A three-camera stitcher that
-  minimizes its blend over a seam map two rows short of the canvas keeps the map and builds no
-  table. So does a stitcher that minimizes over a seam map a column wider: three cameras in any
-  build, the other two in a build without assertions. With the seams in the middle of the canvas
-  no blend minimizes over a wider map, since no camera's grid has the extra column; with the seams
-  within 128 columns of the right edge, which is how far either side of them a blend writes, the
-  column is inside what the blend writes and nothing asks a grid for it. Neither case is handed a
-  frame. The kernels would read labels past the end of the short map. Over the wider one the
-  region the blend writes ends a column past the canvas, where the copy into the canvas stops, and
-  the baseline under it reads the map sheared while the blend's mask is cut from the map as it is.
-- A blend asked to minimize over a rig it cannot minimize over keeps no seam map and no table, and
-  stitches what a blend that was never asked to does. It is refused in two ways, and both are
-  tested: its region is most of the canvas, or the region is small and the hard baseline would
-  leave holes outside it.
-- A hard seam asked to minimize is a hard seam like any other, over a rig a blend minimizes over
-  and over one no blend does: it keeps its table, reads it, and stitches the host's canvas.
+  reason, and what it says of the frames.
 - Each stitcher's hard seam against the canvas worked out on the host, which is the one check here
   that is not of one route against another: `uchar4`, `float4` and `half4` frames of bits, two
   cameras, three by both routes, and N of 1, 4, 8 and 9, of which 1 and 9 have no table.
@@ -203,16 +168,11 @@ is first copied, all of it, into every thread's stack frame.
   null frame array and a null table, and a table only for the numbers of cameras the kernel takes.
 - No table and no exception from a seam map or remap maps that are not as a stitcher uploads them,
   a seam map that is a view of a wider one included, and a stitcher over such maps built with its
-  seam map and without a table, for a hard seam and for the baseline of a minimized blend. It
+  seam map and without a table for a hard seam. It
   prints the line that says so unless it was built quiet, and that line is held whole too: the
   size of the seam map the stitcher kept at four bytes a pixel, the device or the maps as the
-  reason, the slower route, and no word of a seam map's size or of how frames read one. Under a
-  minimized blend that size is not the blend region's, and over a seam map short of the canvas,
-  which the two- and N-camera stitchers stretch, it is the stretched map's and not that of the
-  map handed in. A blend minimizes over such maps where the camera that has them owns nothing
-  outside what the blend writes: a camera between the seams of three or of four, and the second
-  of two on the rig with its seam by the right edge. A stitcher that has its table, and an
-  N-camera one of one camera or of nine, print nothing about a table.
+  reason, the slower route, and no word of a seam map’s size or of how frames read one.
+  A stitcher with its table and an N-camera stitcher with one or nine cameras print nothing about a table.
 - In `cudaPano_test`, `cudaPano3_test` and `cudaPanoN_test`, the tests that hold unmapped samples
   to black on a canvas nobody cleared run each stitcher twice, with its table and with the table
   taken away, so the tapped kernel and the kernels that go by the seam map are both held to it.

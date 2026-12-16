@@ -23,7 +23,7 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano3<T_pipeline, T
     const CudaMat<T_input>& inputImage1,
     const CudaMat<T_input>& inputImage2,
     StitchingContext3<T_pipeline, T_compute>& stitch_context,
-    const CanvasManager3& canvas_manager,
+    const CanvasManager& canvas_manager,
     cudaStream_t stream,
     std::unique_ptr<CudaMat<T_pipeline>>&& canvas) {
   assert(canvas);
@@ -32,11 +32,6 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano3<T_pipeline, T
   assert(inputImage2.batch_size() == stitch_context.batch_size());
   assert(canvas->batch_size() == stitch_context.batch_size());
 
-  // No canvas clear: the two paths that used to need one - a hard seam, and the hard baseline
-  // under minimized blending - both remap over the whole canvas with a kernel that writes every
-  // pixel, black where the owning camera has no valid source: the tapped one where this stitcher
-  // has the seam map's lone-tap table for these frames and this canvas, launchFusedRemapHardSeam3
-  // otherwise.
   const std::array<const CudaMat<T_input>*, 3> inputs = {&inputImage0, &inputImage1, &inputImage2};
   const auto render_hard_seam = [&]() -> CudaStatus {
     if (detail3::hard_seam_reads_taps<T_pipeline, T_compute, T_input>(stitch_context, inputs, *canvas))
@@ -62,10 +57,6 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano3<T_pipeline, T
     return std::move(canvas);
   }
 
-  if (stitch_context.minimizes_blend) {
-    CUDA_RETURN_IF_ERROR(render_hard_seam());
-  }
-
   // The fused remap leaves a pixel that maps outside its frame transparent, which is the one
   // thing it does differently from the reference remap; see RemapSource.
   if (detail3::alpha_blend_remaps<T_pipeline, T_compute, T_input>(stitch_context)) {
@@ -78,8 +69,6 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano3<T_pipeline, T
   // to be cleared outside it. cudaFull0 doubles as the blend destination: a frame that blended
   // into it rewrote it end to end, and the next one has to clear it. The other two are only ever
   // written by their own remap, in a compact workspace too; see scratch_needs_clear.
-  const cv::Point output_origin =
-      stitch_context.minimizes_blend ? stitch_context.blend_roi_canvas.tl() : cv::Point(0, 0);
   CUDA_RETURN_IF_ERROR(
       ensure_remap_scratch(stitch_context.cudaFull1, *stitch_context.cudaFull0, stitch_context.scratch_needs_clear));
   CUDA_RETURN_IF_ERROR(
@@ -91,7 +80,7 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano3<T_pipeline, T
   for (size_t i = 0; i < full.size(); ++i) {
     if (stitch_context.scratch_needs_clear || (i == 0 && stitch_context.blend_wrote_scratch)) {
       const cv::Rect footprint(
-          canvas_manager.canvas_positions()[i] - output_origin, cv::Size(remap_x[i]->width(), remap_x[i]->height()));
+          canvas_manager.canvas_positions()[i], cv::Size(remap_x[i]->width(), remap_x[i]->height()));
       CUDA_RETURN_IF_ERROR(full[i]->clear_outside(footprint, stream));
     }
   }
@@ -109,8 +98,6 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano3<T_pipeline, T
       *stitch_context.cudaFull0,
       *stitch_context.cudaFull1,
       *stitch_context.cudaFull2,
-      output_origin.x,
-      output_origin.y,
       canvas_manager,
       stream));
 
@@ -119,19 +106,15 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano3<T_pipeline, T
   CUDA_RETURN_IF_ERROR(blended_to_canvas.status());
   if (blended_to_canvas.ValueOrDie())
     return std::move(canvas);
-  const cv::Rect write_roi = stitch_context.minimizes_blend ? stitch_context.write_roi_canvas
-                                                            : cv::Rect(0, 0, blended.width(), blended.height());
-  const int src_x = stitch_context.minimizes_blend ? write_roi.x - stitch_context.blend_roi_canvas.x : 0;
-  const int src_y = stitch_context.minimizes_blend ? write_roi.y - stitch_context.blend_roi_canvas.y : 0;
   const CudaStatus copy_status = copy_roi_batched<T_compute, T_pipeline>(
       blended.surface(),
-      write_roi.width,
-      write_roi.height,
-      src_x,
-      src_y,
+      blended.width(),
+      blended.height(),
+      0,
+      0,
       canvas->surface(),
-      write_roi.x,
-      write_roi.y,
+      0,
+      0,
       stitch_context.batch_size(),
       stream);
   CUDA_RETURN_IF_ERROR(copy_status);

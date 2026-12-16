@@ -31,10 +31,9 @@ CudaStitchPano<T_pipeline, T_compute>::CudaStitchPano(
     BlendSettings blend,
     const ControlMasks& control_masks,
     bool quiet,
-    bool minimize_blend,
     int max_output_width,
     bool compact_workspace)
-    : blend_(blend), minimize_blend_(minimize_blend && blend.is_soft()) {
+    : blend_(blend) {
   if (const std::string invalid = blend.Validate(); !invalid.empty()) {
     status_ = CudaStatus(cudaErrorInvalidValue, invalid);
     return;
@@ -71,23 +70,12 @@ CudaStitchPano<T_pipeline, T_compute>::CudaStitchPano(
   //
   // CanvasManager
   //
-  canvas_manager_ = std::make_unique<CanvasManager>(
-      CanvasInfo{
-          .width = canvas_width,
-          .height = canvas_height,
-          .positions =
-              {cv::Point(masks.positions[0].xpos, masks.positions[0].ypos),
-               cv::Point(masks.positions[1].xpos, masks.positions[1].ypos)}},
-      /*minimize_blend=*/false,
-      /*overlap_pad=*/blend_roi::scaled_overlap_padding(original_canvas_width, canvas_width));
-
-  canvas_manager_->_remapper_1.width = masks.img1_col.cols;
-  canvas_manager_->_remapper_1.height = masks.img1_col.rows;
-  canvas_manager_->_remapper_2.width = masks.img2_col.cols;
-  canvas_manager_->_remapper_2.height = masks.img2_col.rows;
-
-  canvas_manager_->updateMinimizeBlend(masks.img1_col.size(), masks.img2_col.size());
-
+  canvas_manager_ = std::make_unique<CanvasManager>(CanvasInfo{
+      .width = canvas_width,
+      .height = canvas_height,
+      .positions = {
+          cv::Point(masks.positions[0].xpos, masks.positions[0].ypos),
+          cv::Point(masks.positions[1].xpos, masks.positions[1].ypos)}});
   cv::Mat full_seam = canvas_manager_->convertMaskMat(masks.whole_seam_mask_image);
   assert(!full_seam.empty());
   full_seam = full_seam.clone();
@@ -101,12 +89,7 @@ CudaStitchPano<T_pipeline, T_compute>::CudaStitchPano(
   const std::vector<cv::Mat> label_remap_x = {masks.img2_col, masks.img1_col};
   const std::vector<cv::Mat> label_remap_y = {masks.img2_row, masks.img1_row};
 
-  // Alpha mode resolves its weights here, on the full canvas: distance transforms are non-local, so
-  // building them from a cropped seam would invent a boundary at the crop edge. Resolving first
-  // also yields the radius the ROI padding below has to cover.
   cv::Mat feather_weight_full;
-  float feather_roi_radius_px = 0.0f;
-  cv::Mat seam_index_for_roi = full_seam;
   if (blend.mode == BlendMode::kAlpha) {
     feather::Params feather_params;
     feather_params.fraction = blend.feather_fraction;
@@ -118,54 +101,11 @@ CudaStitchPano<T_pipeline, T_compute>::CudaStitchPano(
     }
     cv::extractChannel(feathered.weights, feather_weight_full, 1);
     feather_radius_px_ = feathered.radius_px;
-    feather_roi_radius_px = feathered.requested_radius_px;
-    // A coverage hole inside an overlap moves a seam, so the ROI has to be derived from the
-    // labels the field was actually built from, not from the ones handed in.
-    if (!feathered.corrected_labels.empty())
-      seam_index_for_roi = feathered.corrected_labels;
     if (!quiet && feathered.overlap_capped) {
       std::cout << "Alpha blend feather capped on " << (100.0f * feathered.capped_seam_fraction)
                 << "% of the seam (tightest " << feathered.min_seam_radius_px << " px, widest " << feather_radius_px_
                 << " px, requested " << feathered.requested_radius_px
                 << " px) to stay inside the contributing cameras' coverage" << std::endl;
-    }
-  }
-
-  if (minimize_blend_) {
-    // The crossfade spans radius/2 either side of the seam, so the write ROI must cover it. Zero
-    // outside alpha mode, so a Laplacian caller's ROI is byte for byte what it was.
-    const int feather_pad =
-        blend.mode == BlendMode::kAlpha ? static_cast<int>(std::ceil(feather_roi_radius_px / 2.0f)) + 1 : 0;
-    const blend_roi::Regions regions = blend_roi::select_regions(
-        seam_index_for_roi, blend.roi_levels(), std::max(canvas_manager_->overlap_padding(), feather_pad));
-    write_roi_canvas_ = regions.write;
-    blend_roi_canvas_ = regions.blend;
-
-    // Deliberately the original labels, not the corrected ones the field was built from: this
-    // guards the hard baseline in cudaBlendHardSeam, which is built from the originals. A
-    // corrected owner covers by construction, so checking those would only ever fail where no
-    // camera covers at all, which disables the guard.
-    if (minimizes_blend() &&
-        !blend_roi::hard_baseline_covers_soft_owners_outside_write(
-            full_seam, label_positions, label_remap_x, label_remap_y, write_roi_canvas_)) {
-      write_roi_canvas_ = {};
-      blend_roi_canvas_ = {};
-    }
-
-    if (minimizes_blend()) {
-      stitch_context_->cudaBlendHardSeam = std::make_unique<CudaMat<unsigned char>>(full_seam);
-      blend_seam = full_seam(blend_roi_canvas_).clone();
-      if (!feather_weight_full.empty()) {
-        feather_weight_full = feather_weight_full(blend_roi_canvas_).clone();
-      }
-      remap_rois_[0] =
-          blend_roi::remap_roi(canvas_manager_->canvas_positions()[0], masks.img1_col.size(), blend_roi_canvas_);
-      remap_rois_[1] =
-          blend_roi::remap_roi(canvas_manager_->canvas_positions()[1], masks.img2_col.size(), blend_roi_canvas_);
-      stitch_context_->minimizes_blend = true;
-      stitch_context_->blend_roi_canvas = blend_roi_canvas_;
-      stitch_context_->write_roi_canvas = write_roi_canvas_;
-      stitch_context_->remap_rois = remap_rois_;
     }
   }
 
@@ -208,9 +148,9 @@ CudaStitchPano<T_pipeline, T_compute>::CudaStitchPano(
       allocate_levels_ahead(*stitch_context_->laplacian_blend_context, stitch_context_->cudaFull1->channels());
     }
     // Any blend over the whole canvas reads the cameras through their remap maps, and takes this
-    // table with it. A minimized one remaps first. The table is the last thing this constructor
+    // table with it. The table is the last thing this constructor
     // asks the device for (upload_lone_taps()), after the pyramid's levels above.
-    if (kStitcherAlphaBlendRemaps<T_pipeline, T_compute> && !stitch_context_->minimizes_blend) {
+    if (kStitcherAlphaBlendRemaps<T_pipeline, T_compute>) {
       stitch_context_->cudaBlendLoneTaps = upload_lone_taps(
           blend_seam,
           cudaLoneCameraMap,
@@ -229,17 +169,6 @@ CudaStitchPano<T_pipeline, T_compute>::CudaStitchPano(
     stitch_context_->cudaBlendHardSeam = std::make_unique<CudaMat<unsigned char>>(full_seam);
   }
 
-  // The hard-seam tap table, where this stitcher has a hard-seam map to render from and the map
-  // is the canvas's size (hard_seam_taps_would_fit()). It is the last thing this constructor asks
-  // the device for, after the seam map, the scratch buffers and mask of a blend that minimizes
-  // and the remap maps, none of whose allocations is checked (upload_hard_seam_taps()), and after
-  // the levels of that blend's pyramid (allocate_levels_ahead()). That is the constructor's
-  // order: a canvas process() allocates for a caller that hands it none is still asked for after
-  // the table, and so is what dump_soft_blend_pyramid() allocates: the pyramids it rebuilds and,
-  // where it is handed frames, a canvas and a blend context of its own. No stitcher gets this
-  // table and the blend's: that one is for a blend of the whole canvas, this one for a hard seam
-  // or under a blend that minimizes. In each of the three stitchers the blend's is asked for
-  // first all the same.
   if constexpr (kHardSeamTapsInto<T_pipeline>) {
     if (stitch_context_->cudaBlendHardSeam) {
       const bool fits = hard_seam_taps_would_fit(full_seam, canvas_width, canvas_height);
@@ -523,48 +452,22 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
     const bool stale = clear_all_scratch || (i == 0 && clear_blend_destination);
     return stale ? full[i]->clear_outside(footprint, stream) : cudaSuccess;
   };
-  if (stitch_context.minimizes_blend) {
-    CUDA_RETURN_IF_ERROR(render_hard_seam());
-    for (size_t i = 0; i < inputs.size(); ++i) {
-      const blend_roi::RemapRoi& remap_roi = stitch_context.remap_rois[i];
-      CUDA_RETURN_IF_ERROR(clear_stale(i, blend_roi::remap_footprint(remap_roi)));
-      CUDA_RETURN_IF_ERROR(batched_remap_kernel_ex_offset_roi(
-          inputs[i]->surface(),
-          full[i]->surface(),
-          remap_x[i]->data(),
-          remap_y[i]->data(),
-          default_pixel,
-          stitch_context.batch_size(),
-          remap_x[i]->width(),
-          remap_x[i]->height(),
-          remap_roi.offset_x,
-          remap_roi.offset_y,
-          remap_roi.roi.x,
-          remap_roi.roi.y,
-          remap_roi.roi.width,
-          remap_roi.roi.height,
-          /*no_unmapped_write=*/false,
-          stream));
-    }
-  } else {
-    for (size_t i = 0; i < inputs.size(); ++i) {
-      const cv::Rect footprint(
-          canvas_manager.canvas_positions()[i], cv::Size(remap_x[i]->width(), remap_x[i]->height()));
-      CUDA_RETURN_IF_ERROR(clear_stale(i, footprint));
-      CUDA_RETURN_IF_ERROR(batched_remap_kernel_ex_offset(
-          inputs[i]->surface(),
-          full[i]->surface(),
-          remap_x[i]->data(),
-          remap_y[i]->data(),
-          default_pixel,
-          stitch_context.batch_size(),
-          remap_x[i]->width(),
-          remap_x[i]->height(),
-          canvas_manager.canvas_positions()[i].x,
-          canvas_manager.canvas_positions()[i].y,
-          /*no_unmapped_write=*/false,
-          stream));
-    }
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    const cv::Rect footprint(canvas_manager.canvas_positions()[i], cv::Size(remap_x[i]->width(), remap_x[i]->height()));
+    CUDA_RETURN_IF_ERROR(clear_stale(i, footprint));
+    CUDA_RETURN_IF_ERROR(batched_remap_kernel_ex_offset(
+        inputs[i]->surface(),
+        full[i]->surface(),
+        remap_x[i]->data(),
+        remap_y[i]->data(),
+        default_pixel,
+        stitch_context.batch_size(),
+        remap_x[i]->width(),
+        remap_x[i]->height(),
+        canvas_manager.canvas_positions()[i].x,
+        canvas_manager.canvas_positions()[i].y,
+        /*no_unmapped_write=*/false,
+        stream));
   }
   stitch_context.scratch_needs_clear = false;
   stitch_context.scratch_holds_dumped_frames = false;
@@ -576,13 +479,9 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
   // An 8-bit canvas over floating-point compute can take it too when it is the size of the
   // workspace: the blend's last kernel then converts each pixel as it stores it, which is all
   // the copy would have done; see blend_converts_to().
-  //
-  // A minimized blend never writes the canvas. Its workspace is the blend ROI, and a canvas of
-  // just that size is one it could address, but the canvas holds the hard-seam baseline by now
-  // and takes only the write ROI from the blend.
   CudaMat<T_compute>& blended = *stitch_context.cudaFull1;
-  const bool blend_to_canvas = !stitch_context.minimizes_blend && is_flat_like(*canvas, blended);
-  const bool convert_to_canvas = !stitch_context.minimizes_blend && blend_converts_to(*canvas, blended);
+  const bool blend_to_canvas = is_flat_like(*canvas, blended);
+  const bool convert_to_canvas = blend_converts_to(*canvas, blended);
   BaseScalar_t<T_compute>* blend_out = blended.data_raw();
   if constexpr (std::is_same_v<T_pipeline, T_compute>) {
     if (blend_to_canvas)
@@ -625,11 +524,9 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
     if (!blend_context.initialized) {
       // A remap writes only inside its camera's grid and the rest of the buffer is kept clear, so
       // the pyramid has nothing to build out there; see imageExtents.
-      const cv::Point origin = stitch_context.minimizes_blend ? stitch_context.blend_roi_canvas.tl() : cv::Point(0, 0);
       for (size_t i = 0; i < inputs.size(); ++i) {
         blend_context.imageExtents[i] = extent_of(
-            cv::Rect(
-                canvas_manager.canvas_positions()[i] - origin, cv::Size(remap_x[i]->width(), remap_x[i]->height())));
+            cv::Rect(canvas_manager.canvas_positions()[i], cv::Size(remap_x[i]->width(), remap_x[i]->height())));
       }
     }
     if (convert_to_canvas) {
@@ -654,24 +551,19 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
         stitch_context.cudaFull2->channels(),
         stream));
   }
-  const cv::Rect write_roi = stitch_context.minimizes_blend
-      ? stitch_context.write_roi_canvas
-      : cv::Rect(0, 0, stitch_context.cudaFull1->width(), stitch_context.cudaFull1->height());
-  const int src_x = stitch_context.minimizes_blend ? write_roi.x - stitch_context.blend_roi_canvas.x : 0;
-  const int src_y = stitch_context.minimizes_blend ? write_roi.y - stitch_context.blend_roi_canvas.y : 0;
   // A borrowed canvas is a view of cudaFull1's memory, which the blend has just written. It is
   // returned as it is: there is nothing to copy.
   if (blend_to_canvas || static_cast<const void*>(canvas->data_raw()) == blended.data_raw())
     return std::move(canvas);
   const CudaStatus copy_status = copy_roi_batched<T_compute, T_pipeline>(
       blended.surface(),
-      write_roi.width,
-      write_roi.height,
-      src_x,
-      src_y,
+      blended.width(),
+      blended.height(),
+      0,
+      0,
       canvas->surface(),
-      write_roi.x,
-      write_roi.y,
+      0,
+      0,
       stitch_context.batch_size(),
       stream);
   CUDA_RETURN_IF_ERROR(copy_status);
@@ -851,8 +743,7 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano<T_pipeline, T_
   CUDA_RETURN_IF_ERROR(status_);
   if (!canvas) {
     if constexpr (std::is_same_v<T_pipeline, T_compute>) {
-      if (!stitch_context_->is_hard_seam() && !stitch_context_->minimizes_blend &&
-          (stitch_context_->compact_workspace || borrow_workspace_output)) {
+      if (!stitch_context_->is_hard_seam() && (stitch_context_->compact_workspace || borrow_workspace_output)) {
         // Borrowed output remains valid until the next process call or destruction of this stitcher.
         auto& scratch = *stitch_context_->cudaFull1;
         canvas = std::make_unique<CudaMat<T_pipeline>>(

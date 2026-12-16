@@ -29,7 +29,7 @@ struct Result {
   /// Widest crossfade any seam pixel got, in canvas pixels. Total ramp width, centred on the seam.
   float radius_px = 0.0f;
   /// The width that was asked for, after max_px but before the coverage cap. The local radius can
-  /// exceed radius_px away from a pinched seam, so this is the only safe bound for a blend-ROI pad.
+  /// exceed radius_px away from a pinched seam.
   float requested_radius_px = 0.0f;
   /// Narrowest crossfade any seam pixel got. Below about 4 px the transition is visually hard.
   float min_seam_radius_px = 0.0f;
@@ -41,9 +41,8 @@ struct Result {
   /// True when the radius collapsed below a pixel and `weights` is the exact one-hot partition.
   bool hard = false;
   /// The labels the weight field was actually built from: `seam_index` with every pixel whose
-  /// owner has no data there reassigned to the camera covering it most deeply. A coverage hole
-  /// inside an overlap moves a seam, so a blend ROI derived from the original labels can miss the
-  /// crossfade entirely. Empty on the error paths. On the hard fallback it is the caller's own
+  /// owner has no data there reassigned to the camera covering it most deeply.
+  /// Empty on error. On the hard fallback it is the caller's own
   /// `seam_index`, buffer included, because that path deliberately discards the correction, so
   /// treat it as read-only.
   cv::Mat corrected_labels;
@@ -79,9 +78,7 @@ struct Result {
  * memset black outside it and darken the seam.
  *
  * @param seam_index  CV_8U labels in [0, n_images), canvas sized. Must be the padded, canonicalized
- *                    seam (i.e. the output of CanvasManagerN::convertMaskMat), never a blend-ROI
- *                    crop: distance transforms are non-local, so cropping first produces a hard edge
- *                    at the crop boundary. Crop the returned weights instead.
+ *                    seam (the output of CanvasManager::convertMaskMat).
  * @param remap_x     Per-camera CV_16U column maps; 65535 marks an unmapped source pixel.
  * @param remap_y     Per-camera CV_16U row maps.
  * @param positions   Per-camera top-left placement of its remap on the canvas.

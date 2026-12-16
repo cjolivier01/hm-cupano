@@ -10,8 +10,7 @@
 #include "cupano/cuda/cudaRemap.h"
 #include "cupano/cuda/cudaStatus.h"
 #include "cupano/pano/blendMode.h"
-#include "cupano/pano/blendRoi.h"
-#include "cupano/pano/canvasManagerN.h"
+#include "cupano/pano/canvasManager.h"
 #include "cupano/pano/controlMasksN.h"
 #include "cupano/pano/cudaMat.h"
 
@@ -119,7 +118,6 @@ class CudaStitchPanoN {
       int batch_size,
       BlendSettings blend,
       const ControlMasksN& control_masks,
-      bool minimize_blend,
       bool quiet,
       int max_output_width = 0,
       bool compact_workspace = false);
@@ -135,21 +133,10 @@ class CudaStitchPanoN {
   const CudaStatus status() const {
     return status_;
   }
-  bool minimizes_blend() const {
-    return minimize_blend_ && blend_roi_canvas_.area() > 0 && write_roi_canvas_.area() > 0;
-  }
-  const cv::Rect& blend_roi_canvas() const {
-    return blend_roi_canvas_;
-  }
-  const cv::Rect& write_roi_canvas() const {
-    return write_roi_canvas_;
-  }
   BlendMode blend_mode() const {
     return blend_.mode;
   }
-  // Widest crossfade any seam pixel got, in canvas pixels. Not the width used everywhere and
-  // not an upper bound on the field: away from a pinched seam the local radius can exceed it,
-  // which is why the blend ROI pads from the requested width instead. Zero unless alpha mode.
+  // Widest crossfade at a seam pixel, in canvas pixels. Zero unless alpha mode.
   float feather_radius_px() const {
     return feather_radius_px_;
   }
@@ -182,15 +169,12 @@ class CudaStitchPanoN {
       cudaStream_t stream);
 
   // Dispatch to cudaBlendN for channels=3 or 4, N in [2..8].
-  // `blend_origin` is where the blend buffers sit on the canvas: the blend ROI's corner when the
-  // blend is minimized, the canvas's own otherwise. `out` is where the result goes: cudaBlendOut,
-  // or a canvas laid out the same way. With `canvas` it goes there instead, converted, and `out`
-  // receives no result; the caller has checked blend_converts_to(). That does not leave `out`
-  // alone in a compact workspace, where it is cudaFull[0]: a Laplacian blend of more than one
-  // level runs in place over that buffer wherever its result goes.
+  // The output goes to cudaBlendOut or a canvas laid out the same way. With `canvas` it goes there instead, converted,
+  // and `out` receives no result; the caller has checked blend_converts_to(). That does not leave `out` alone in a
+  // compact workspace, where it is cudaFull[0]: a Laplacian blend of more than one level runs in place over that buffer
+  // wherever its result goes.
   CudaStatus blend_soft_dispatch(
       cudaStream_t stream,
-      const cv::Point& blend_origin,
       BaseScalar_t<T_compute>* out,
       CudaMat<T_pipeline>* canvas = nullptr);
 
@@ -210,14 +194,10 @@ class CudaStitchPanoN {
   // Protected as in CudaStitchPano, so that a test can read the workspace's state through a
   // subclass.
   std::unique_ptr<StitchingContextN<T_pipeline, T_compute>> stitch_context_;
-  std::unique_ptr<CanvasManagerN> canvas_manager_;
+  std::unique_ptr<CanvasManager> canvas_manager_;
   BlendSettings blend_{0};
   float feather_radius_px_{0.0f};
   bool compact_workspace_{false};
-  bool minimize_blend_{false};
-  cv::Rect blend_roi_canvas_{};
-  cv::Rect write_roi_canvas_{};
-  std::vector<blend_roi::RemapRoi> remap_rois_;
   CudaStatus status_;
 };
 

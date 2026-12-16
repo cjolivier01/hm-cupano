@@ -217,7 +217,7 @@ Result build_weights(
     const uint8_t* below = (y + 1 < canvas.height) ? labels.ptr<uint8_t>(y + 1) : nullptr;
     uint8_t* mark = seam_boundary.ptr<uint8_t>(y);
     for (int x = 0; x < canvas.width; ++x) {
-      // Both sides, matching blend_roi::seam_boundary_bbox. A one-sided mask makes the reported
+      // Mark both sides. A one-sided mask makes the reported
       // radius depend on which way the label happens to change.
       if (x + 1 < canvas.width && row[x + 1] != row[x]) {
         mark[x] = 255;

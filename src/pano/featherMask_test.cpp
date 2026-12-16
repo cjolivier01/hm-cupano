@@ -439,8 +439,7 @@ TEST(FeatherMaskTest, GrazingNeighbourWithZeroWeightDoesNotCollapseTheCap) {
       << "a grazing camera with zero weight collapsed the crossfade: " << grazed_ramp << " px against " << control_ramp;
 }
 
-// The ROI pad is sized from the request, not from the widest seam pixel: where the cap bites, the
-// ramp still runs out to the full requested radius elsewhere under the same ROI.
+// The ramp still reaches the requested radius away from a pinched seam.
 TEST(FeatherMaskTest, RequestedRadiusReportsTheRequestEvenWhenTheCapBites) {
   constexpr int W = 600, H = 400, seam_x = 396;
   Params params;

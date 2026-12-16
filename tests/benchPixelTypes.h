@@ -157,7 +157,7 @@ uint64_t canvas_hash(const CudaMat<T>& canvas) {
 // 8-bit stages and its AMD stage do. With `borrow` the first call passes none and asks for the
 // workspace's own output, which is what hstream's high-bit stage does: a borrowed view is good
 // until the next call and is not passed back, while a result that owns its memory (a hard seam,
-// a minimized blend, differing pixel types) is, so neither way allocates per frame. Without
+// differing pixel types) is, so neither way allocates per frame. Without
 // `borrow`, a stitcher whose pipeline and compute types are the same pays for a copy of the
 // whole canvas that the high-bit stage never makes.
 template <typename T_pipeline>

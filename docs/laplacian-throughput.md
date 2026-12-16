@@ -94,7 +94,7 @@ The panorama `process` API also accepts an opt-in `borrow_workspace_output` flag
 With a null canvas, matching pixel types and full-canvas soft blending, it returns
 a view of the existing blend output. Standard-workspace callers otherwise retain
 owned output by default; compact mode keeps its existing borrowing behavior.
-Explicit canvases, hard seams, minimized blending and mixed pixel types preserve
+Explicit canvases, hard seams and mixed pixel types preserve
 owned/caller-supplied storage. See [low-memory stitching](low-memory-stitching.md)
 for stream ordering and lifetime requirements.
 
@@ -180,9 +180,8 @@ it does under alpha. A level refused at construction is not reported there, any
 more than a scratch buffer is: the first frame asks again for whatever is
 missing and returns the error. A two- or three-camera stitcher then returns that
 error for every later frame, as it does after any frame that failed; the
-N-camera stitcher asks again on each frame. The order covers a minimized
-Laplacian too, whose hard-seam table is asked for at construction in the same
-way. The pyramid is now held from construction and not from the first frame, so
+N-camera stitcher asks again on each frame.
+The pyramid is now held from construction and not from the first frame, so
 a program that builds a second stitcher before it drops the first holds two
 pyramids at that moment, where it held one until the new stitcher's first frame.
 

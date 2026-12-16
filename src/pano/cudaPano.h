@@ -3,7 +3,6 @@
 #include "cupano/cuda/cudaBlend.h"
 #include "cupano/cuda/cudaStatus.h"
 #include "cupano/pano/blendMode.h"
-#include "cupano/pano/blendRoi.h"
 #include "cupano/pano/canvasManager.h"
 #include "cupano/pano/controlMasks.h"
 #include "cupano/pano/cudaMat.h"
@@ -83,13 +82,6 @@ struct StitchingContext {
   // remapped again; the dump that takes no frames refuses in between.
   bool scratch_holds_dumped_frames{false};
 
-  // Effective ROI metadata is kept with the scratch buffers so protected compatibility helpers
-  // preserve the same minimized semantics as the public process path.
-  bool minimizes_blend{false};
-  cv::Rect blend_roi_canvas{};
-  cv::Rect write_roi_canvas{};
-  std::array<blend_roi::RemapRoi, 2> remap_rois{};
-
   int batch_size() const {
     return batch_size_;
   }
@@ -125,7 +117,6 @@ class CudaStitchPano {
       BlendSettings blend,
       const ControlMasks& control_masks,
       bool quiet = false,
-      bool minimize_blend = true,
       [[maybe_unused]] int max_output_width = 0,
       bool compact_workspace = false);
 
@@ -145,25 +136,11 @@ class CudaStitchPano {
     return status_;
   }
 
-  bool minimizes_blend() const {
-    return minimize_blend_ && blend_roi_canvas_.area() > 0 && write_roi_canvas_.area() > 0;
-  }
-
-  const cv::Rect& blend_roi_canvas() const {
-    return blend_roi_canvas_;
-  }
-
-  const cv::Rect& write_roi_canvas() const {
-    return write_roi_canvas_;
-  }
-
   BlendMode blend_mode() const {
     return blend_.mode;
   }
 
-  // Widest crossfade any seam pixel got, in canvas pixels. Not the width used everywhere and
-  // not an upper bound on the field: away from a pinched seam the local radius can exceed it,
-  // which is why the blend ROI pads from the requested width instead. Zero unless alpha mode.
+  // Widest crossfade at a seam pixel, in canvas pixels. Zero unless alpha mode.
   float feather_radius_px() const {
     return feather_radius_px_;
   }
@@ -239,10 +216,6 @@ class CudaStitchPano {
   std::unique_ptr<CanvasManager> canvas_manager_;
   BlendSettings blend_{0};
   float feather_radius_px_{0.0f};
-  bool minimize_blend_{false};
-  cv::Rect blend_roi_canvas_{};
-  cv::Rect write_roi_canvas_{};
-  std::array<blend_roi::RemapRoi, 2> remap_rois_{};
   CudaStatus status_;
 };
 
