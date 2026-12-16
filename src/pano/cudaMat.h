@@ -635,6 +635,9 @@ namespace detail {
 /// their scratch buffers and remap maps before the table and look at none of those results.
 inline std::unique_ptr<CudaMat<int>> upload_tap_table(const int* taps, int width, int height) {
   const bool clean = cudaPeekAtLastError() == cudaSuccess;
+  // Preserve the pending HIP error and leave room for any deferred pyramid levels.
+  if (GPU_BACKEND_HIP && !clean)
+    return nullptr;
   const cv::Mat host(height, width, CV_32S, const_cast<int*>(taps));
   auto table = std::make_unique<CudaMat<int>>(host, /*copy=*/false);
   if (table->is_valid() &&
@@ -731,7 +734,11 @@ inline void note_missing_tap_table(
 template <typename BlendContext>
 inline void allocate_levels_ahead(BlendContext& context, int channels) {
 #if GPU_BACKEND_CUDA || GPU_BACKEND_HIP
+  // HIP 6 records even a successful synchronization as the last result. Defer this
+  // optional allocation to the first frame if a caller still has an error to read.
   const bool clean = cudaPeekAtLastError() == cudaSuccess;
+  if (GPU_BACKEND_HIP && !clean)
+    return;
   const cudaError_t asked = context.allocateLevels(channels);
   // Whatever the default stream was still waiting for is over before a frame touches a level.
   const cudaError_t ordered = cudaStreamSynchronize(nullptr);

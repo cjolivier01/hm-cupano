@@ -432,7 +432,7 @@ template <typename T, typename T_out>
 cudaError_t batched_remap_hard_seam_kernel_2(
     const HardSeamSource<T>& image0,
     const HardSeamSource<T>& image1,
-    T deflt,
+    const T& deflt,
     const unsigned char* dest_image_map,
     CudaSurface<T_out> dest,
     int batchSize,
@@ -473,7 +473,7 @@ template <typename T, typename T_out>
 cudaError_t batched_remap_hard_seam_taps(
     const CudaSurface<T>* frames,
     int n_images,
-    T deflt,
+    const T& deflt,
     const int* d_taps,
     CudaSurface<T_out> dest,
     int batchSize,
@@ -584,7 +584,7 @@ INSTANTIATE_BATCHED_REMAP_KERNEL_EX_OFFSET_WITH_DEST_MAP(__half, __half)
 
 #define INSTANTIATE_BATCHED_REMAP_HARD_SEAM_2(T)         \
   template cudaError_t batched_remap_hard_seam_kernel_2( \
-      const HardSeamSource<T>&, const HardSeamSource<T>&, T, const unsigned char*, CudaSurface<T>, int, cudaStream_t);
+      const HardSeamSource<T>&, const HardSeamSource<T>&, const T&, const unsigned char*, CudaSurface<T>, int, cudaStream_t);
 
 INSTANTIATE_BATCHED_REMAP_HARD_SEAM_2(uchar3)
 INSTANTIATE_BATCHED_REMAP_HARD_SEAM_2(uchar4)
@@ -619,7 +619,7 @@ INSTANTIATE_BATCHED_REMAP_HARD_SEAM_N(half4)
 // Every type either hard-seam kernel above is compiled for; see kHardSeamTaps (cudaMat.h).
 #define INSTANTIATE_BATCHED_REMAP_HARD_SEAM_TAPS(T, T_out)     \
   template cudaError_t batched_remap_hard_seam_taps<T, T_out>( \
-      const CudaSurface<T>*, int, T, const int*, CudaSurface<T_out>, int, cudaStream_t);
+      const CudaSurface<T>*, int, const T&, const int*, CudaSurface<T_out>, int, cudaStream_t);
 
 INSTANTIATE_BATCHED_REMAP_HARD_SEAM_TAPS(uchar3, uchar3)
 INSTANTIATE_BATCHED_REMAP_HARD_SEAM_TAPS(uchar4, uchar4)
@@ -636,7 +636,7 @@ INSTANTIATE_BATCHED_REMAP_KERNEL_EX_OFFSET_WITH_DEST_MAP(Rgb10A2, half4)
 template cudaError_t batched_remap_hard_seam_kernel_2<Rgb10A2, half4>(
     const HardSeamSource<Rgb10A2>&,
     const HardSeamSource<Rgb10A2>&,
-    Rgb10A2,
+    const Rgb10A2&,
     const unsigned char*,
     CudaSurface<half4>,
     int,

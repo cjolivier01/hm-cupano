@@ -588,6 +588,7 @@ TEST(CudaPanoHardSeamTest, UnmappedSamplesComeOutBlackWithoutACanvasClear) {
   }
 }
 
+#if !GPU_BACKEND_VULKAN
 namespace {
 
 cv::Mat read_dumped_level(const std::filesystem::path& dir, const std::string& label, int level, int expected_type) {
@@ -692,6 +693,8 @@ TEST(CudaPanoDumpTest, MaterializedPyramidsAreWrittenAndConsistent) {
   std::filesystem::remove_all(dir, ec);
 }
 
+#endif
+
 namespace {
 
 // A stitcher whose lone-tap table and blend context can be looked at, and whose table can be
@@ -720,6 +723,7 @@ std::unique_ptr<CudaMat<Pixel>> upload_dump_frame(int w, int h, int idx, int bat
   return std::make_unique<CudaMat<Pixel>>(images);
 }
 
+#if !GPU_BACKEND_VULKAN
 // Every file of a dump by its path under the directory. The images are compared as decoded.
 std::map<std::string, std::filesystem::path> dump_files(const std::filesystem::path& dir) {
   std::map<std::string, std::filesystem::path> files;
@@ -756,6 +760,8 @@ void expect_the_same_dump(const std::filesystem::path& expected_dir, const std::
   }
 }
 
+#endif
+
 template <typename T_pipeline>
 cv::Mat process_for_dump_test(
     DumpProbe<T_pipeline>& pano,
@@ -769,6 +775,7 @@ cv::Mat process_for_dump_test(
   return out.ConsumeValueOrDie()->download().clone();
 }
 
+#if !GPU_BACKEND_VULKAN
 void expect_the_same_bytes(const cv::Mat& a, const cv::Mat& b) {
   ASSERT_FALSE(a.empty());
   ASSERT_EQ(a.size(), b.size());
@@ -866,7 +873,27 @@ void check_frames_dump_is_the_remap_first_dump(int levels, int batch = 1) {
   std::filesystem::remove_all(dir, ec);
 }
 
+#endif
 } // namespace
+
+#if GPU_BACKEND_VULKAN
+TEST(CudaPanoDumpTest, FullResolutionBlendHasNoPyramidsToDump) {
+  constexpr int w = 128, h = 64, offset = 64;
+  cv::Mat seam(h, w + offset, CV_8U, cv::Scalar(0));
+  seam.colRange(0, (w + offset) / 2).setTo(1);
+  const ControlMasks masks = make_masks(w, h, offset, seam);
+  DumpProbe<float4> pano(1, 3, masks, /*quiet=*/true);
+  ASSERT_TRUE(pano.status().ok()) << pano.status().message();
+  const auto left = upload_dump_frame<float4>(w, h, 0);
+  const auto right = upload_dump_frame<float4>(w, h, 1);
+  ASSERT_FALSE(process_for_dump_test(pano, *left, *right).empty());
+  const auto dir = make_temp_dir("cuda_pano_no_pyramid");
+  EXPECT_EQ(pano.dump_soft_blend_pyramid(dir.string(), 0).code(), cudaErrorInvalidValue);
+  EXPECT_EQ(pano.dump_soft_blend_pyramid(*left, *right, dir.string(), 0).code(), cudaErrorNotSupported);
+  EXPECT_TRUE(std::filesystem::is_empty(dir));
+  std::filesystem::remove_all(dir);
+}
+#else
 
 // A one-level context used to record the first call's output as its level-0 reconstruction, and
 // the dump read that back. The blend is handed the caller's canvas where it can take it, which
@@ -987,6 +1014,8 @@ TEST(CudaPanoDumpTest, DumpWithoutFramesAsksForThemWhenTheBlendKeptNone) {
   }
 }
 
+#endif
+
 // A compact workspace has nowhere to keep a pyramid, with or without the frames.
 TEST(CudaPanoDumpTest, CompactWorkspaceRefusesBothDumps) {
   constexpr int kWidth = 128;
@@ -1019,6 +1048,7 @@ TEST(CudaPanoDumpTest, CompactWorkspaceRefusesBothDumps) {
   }
 }
 
+#if !GPU_BACKEND_VULKAN
 namespace {
 
 // A frame whose result is staged in the workspace, or borrowed from it, leaves the blend where
@@ -1188,6 +1218,8 @@ TEST(CudaPanoDumpTest, FramesDumpCountsAsAProcessCallForABorrowedOutput) {
     std::filesystem::remove_all(dir, ec);
   }
 }
+
+#endif
 
 namespace {
 
@@ -1779,7 +1811,8 @@ void check_converted_routes_agree_2(bool compact_workspace, int batch = 1) {
       // that frame's own. One that reads the cameras through their maps clears nothing, and the flag
       // stays set once a frame has blended there.
       const auto note_route = [&](const Stitcher& stitcher, ConvertedRoute route, bool wrote_before) {
-        const bool wrote = route == ConvertedRoute::kLarger || (wrote_before && stitcher.reads_through_maps());
+        const bool wrote =
+            GPU_BACKEND_VULKAN || route == ConvertedRoute::kLarger || (wrote_before && stitcher.reads_through_maps());
         if (stitcher.blend_wrote_scratch() != (wrote || in_place))
           off_route.insert(std::string(route_name(route)) + (stitcher.reads_through_maps() ? "" : ", remapped first"));
       };

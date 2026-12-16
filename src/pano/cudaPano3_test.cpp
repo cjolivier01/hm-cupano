@@ -1513,7 +1513,8 @@ void check_converted_routes_agree_3(bool compact_workspace, int batch = 1) {
         // stays set once a frame has blended there.
         const auto note_route =
             [&](const Stitcher& stitcher, ConvertedRoute route, bool fused_remap, bool wrote_before) {
-              const bool wrote = route == ConvertedRoute::kLarger || (wrote_before && stitcher.reads_through_maps());
+              const bool wrote = GPU_BACKEND_VULKAN || route == ConvertedRoute::kLarger ||
+                  (wrote_before && stitcher.reads_through_maps());
               if (stitcher.blend_wrote_scratch() != (wrote || in_place))
                 off_route.insert(
                     std::string(route_name(route)) + (fused_remap ? ", fused" : ", reference") +

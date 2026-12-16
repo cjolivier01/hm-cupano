@@ -1,6 +1,8 @@
+#if !defined(USE_VULKAN)
 // Load jetson-utils' HIP wrapper declarations before cupano maps CUDA names to
 // HIP names, otherwise the macros rename those wrappers to existing HIP APIs.
 #include "jetson-utils/display/glDisplay.h"
+#endif
 
 #include "cupano/gpu/gpu_runtime.h"
 #include "cupano/utils/cudaGLWindow.h"
@@ -27,6 +29,10 @@ namespace utils {
 int kbhit();
 
 namespace {
+#if GPU_BACKEND_VULKAN
+using PreviewWindow = std::unique_ptr<GLFWwindow, decltype(&glfwDestroyWindow)>;
+thread_local std::unordered_map<std::string, PreviewWindow> cpu_image_windows;
+#else
 thread_local std::unique_ptr<CudaGLWindow> gl_window;
 thread_local std::unordered_map<std::string, std::unique_ptr<glDisplay>> cpu_image_windows;
 
@@ -36,7 +42,16 @@ CudaGLWindow* get_gl_window(int w, int h, int channels, const char* title) {
   }
   return gl_window.get();
 }
+#endif
 
+int read_terminal_key() {
+  if (!kbhit()) {
+    return EOF;
+  }
+  return getchar();
+}
+
+#if !GPU_BACKEND_VULKAN
 bool preview_key_handler(uint16_t event, int a, int b, void* user) {
   auto* pressed = static_cast<bool*>(user);
   if (!pressed) {
@@ -51,13 +66,6 @@ bool preview_key_handler(uint16_t event, int a, int b, void* user) {
     *pressed = true;
   }
   return false;
-}
-
-int read_terminal_key() {
-  if (!kbhit()) {
-    return EOF;
-  }
-  return getchar();
 }
 
 bool consume_terminal_key() {
@@ -93,6 +101,7 @@ glDisplay* get_cpu_image_window(const std::string& label, int width, int height)
   }
   return window.get();
 }
+#endif
 
 cv::Mat resize_for_preview(const cv::Mat& image, float scale) {
   if (scale == 0.0f || scale == 1.0f) {
@@ -105,7 +114,7 @@ cv::Mat resize_for_preview(const cv::Mat& image, float scale) {
   return resized;
 }
 
-cv::Mat prepare_cpu_preview_image(cv::Mat image, bool squish, imageFormat* format) {
+cv::Mat prepare_cpu_preview_image(cv::Mat image, bool squish) {
   if (image.empty()) {
     throw std::invalid_argument("cannot show an empty image");
   }
@@ -117,15 +126,12 @@ cv::Mat prepare_cpu_preview_image(cv::Mat image, bool squish, imageFormat* forma
   switch (uchar_image.channels()) {
     case 1:
       cv::cvtColor(uchar_image, render_image, cv::COLOR_GRAY2RGB);
-      *format = IMAGE_RGB8;
       break;
     case 3:
       cv::cvtColor(uchar_image, render_image, cv::COLOR_BGR2RGB);
-      *format = IMAGE_RGB8;
       break;
     case 4:
       cv::cvtColor(uchar_image, render_image, cv::COLOR_BGRA2RGBA);
-      *format = IMAGE_RGBA8;
       break;
     default:
       throw std::invalid_argument("only 1-, 3-, and 4-channel images can be shown");
@@ -134,8 +140,48 @@ cv::Mat prepare_cpu_preview_image(cv::Mat image, bool squish, imageFormat* forma
 }
 
 bool render_cpu_image(const std::string& label, cv::Mat image, bool wait, bool squish) {
-  imageFormat format = IMAGE_UNKNOWN;
-  cv::Mat render_image = prepare_cpu_preview_image(std::move(image), squish, &format);
+  cv::Mat render_image = prepare_cpu_preview_image(std::move(image), squish);
+#if GPU_BACKEND_VULKAN
+  // Vulkan's buffers live on the host. The jetson-utils display requires a CUDA/HIP device pointer.
+  auto& preview = cpu_image_windows.try_emplace(label, nullptr, glfwDestroyWindow).first->second;
+  if (!preview) {
+    if (!glfwInit())
+      return false;
+    preview.reset(glfwCreateWindow(render_image.cols, render_image.rows, label.c_str(), nullptr, nullptr));
+    if (!preview)
+      return false;
+    glfwSetKeyCallback(preview.get(), [](GLFWwindow* win, int, int, int action, int) {
+      if (action == GLFW_PRESS && glfwGetWindowUserPointer(win))
+        *static_cast<bool*>(glfwGetWindowUserPointer(win)) = true;
+    });
+    glfwSetWindowCloseCallback(preview.get(), glfwHideWindow);
+  }
+  GLFWwindow* window = preview.get();
+  if (glfwWindowShouldClose(window))
+    return false;
+
+  GLFWwindow* previous = glfwGetCurrentContext();
+  glfwMakeContextCurrent(window);
+  int width, height;
+  glfwGetFramebufferSize(window, &width, &height);
+  glViewport(0, 0, width, height);
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+  glRasterPos2f(-1, 1);
+  glPixelZoom(static_cast<float>(width) / render_image.cols, -static_cast<float>(height) / render_image.rows);
+  const GLenum format = render_image.channels() == 4 ? GL_RGBA : GL_RGB;
+  glDrawPixels(render_image.cols, render_image.rows, format, GL_UNSIGNED_BYTE, render_image.data);
+  glfwSwapBuffers(window);
+  glfwMakeContextCurrent(previous);
+
+  bool pressed = false;
+  glfwSetWindowUserPointer(window, &pressed);
+  glfwPollEvents();
+  while (wait && !pressed && !glfwWindowShouldClose(window) && read_terminal_key() == EOF)
+    glfwWaitEventsTimeout(0.01);
+  glfwSetWindowUserPointer(window, nullptr);
+  return !glfwWindowShouldClose(window);
+#else
+  const imageFormat format = render_image.channels() == 4 ? IMAGE_RGBA8 : IMAGE_RGB8;
   void* device_image = nullptr;
   const std::size_t bytes = render_image.total() * render_image.elemSize();
   const cudaError_t alloc_status = hm::gpu::allocate_device_ready(&device_image, bytes);
@@ -159,6 +205,7 @@ bool render_cpu_image(const std::string& label, cv::Mat image, bool wait, bool s
   const bool window_open = window->IsOpen();
   hm::gpu::free_device_ready(device_image);
   return window_open;
+#endif
 }
 
 } // namespace
@@ -207,6 +254,11 @@ bool show_image(const std::string& label, const cv::Mat& img, bool wait, float s
 
 template <typename PIXEL_T>
 void show_surface(const std::string& label, const CudaSurface<PIXEL_T>& surface, bool wait) {
+#if GPU_BACKEND_VULKAN
+  using Scalar = BaseScalar_t<PIXEL_T>;
+  constexpr int type = CV_MAKETYPE(cv::traits::Depth<Scalar>::value, sizeof(PIXEL_T) / sizeof(Scalar));
+  show_image(label, cv::Mat(surface.height, surface.width, type, surface.d_ptr, surface.pitch), wait);
+#else
   CudaGLWindow* gl_window =
       get_gl_window(surface.width, surface.height, sizeof(PIXEL_T) / sizeof(PIXEL_T::x), label.c_str());
   if (!gl_window) {
@@ -216,6 +268,7 @@ void show_surface(const std::string& label, const CudaSurface<PIXEL_T>& surface,
   if (wait) {
     wait_key(gl_window);
   }
+#endif
 }
 
 template void show_surface<uchar3>(const std::string& label, const CudaSurface<uchar3>& surface, bool wait);
@@ -223,15 +276,13 @@ template void show_surface<float3>(const std::string& label, const CudaSurface<f
 template void show_surface<uchar4>(const std::string& label, const CudaSurface<uchar4>& surface, bool wait);
 
 bool destroy_surface_window() {
-  const bool destroyed = gl_window || !cpu_image_windows.empty();
-  if (gl_window) {
-    gl_window.reset();
-  }
+  bool destroyed = !cpu_image_windows.empty();
+#if !GPU_BACKEND_VULKAN
+  destroyed = destroyed || gl_window;
+  gl_window.reset();
+#endif
   cpu_image_windows.clear();
-  if (!destroyed) {
-    return false;
-  }
-  return true;
+  return destroyed;
 }
 
 bool display_scaled_image(const std::string& label, cv::Mat image, float scale, bool wait, bool squish) {

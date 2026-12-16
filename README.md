@@ -224,7 +224,9 @@ Notes:
 
 ### Vulkan Port (Experimental)
 
-The Vulkan port keeps CUDA-facing kernel APIs stable so pano code and tests run unchanged under `--config=vulkan`.
+The experimental Vulkan backend runs the panorama API on host buffers. It uses a full-resolution blend
+and GLFW for image previews. It does not build Laplacian pyramids or support pyramid dumps.
+The panorama tests cover remapping before blending. The gathered remap and tap kernels are CUDA/HIP only.
 
 - Build: `bazelisk build --config=vulkan //src/... //tests/...`
 - Test: `bazelisk test --config=vulkan //src/... //tests/...`

@@ -24,9 +24,13 @@
 #define __forceinline__ inline
 #endif
 
-struct __half {
-  std::uint16_t x;
-};
+using __half = _Float16;
+inline __half __float2half(float value) {
+  return static_cast<__half>(value);
+}
+inline float __half2float(__half value) {
+  return static_cast<float>(value);
+}
 
 struct uchar1 {
   unsigned char x;
@@ -201,6 +205,17 @@ inline cudaError_t cudaStreamCreate(cudaStream_t* stream) {
   *stream = reinterpret_cast<cudaStream_t>(1);
   cuda_set_last_error(cudaSuccess);
   return cudaSuccess;
+}
+
+constexpr unsigned int cudaStreamNonBlocking = 1;
+
+inline cudaError_t cudaStreamCreateWithFlags(cudaStream_t* stream, unsigned int flags) {
+  if (flags != 0 && flags != cudaStreamNonBlocking) {
+    cuda_set_last_error(cudaErrorInvalidValue);
+    return cudaErrorInvalidValue;
+  }
+  // All work on this backend completes synchronously.
+  return cudaStreamCreate(stream);
 }
 
 inline cudaError_t cudaStreamDestroy(cudaStream_t) {

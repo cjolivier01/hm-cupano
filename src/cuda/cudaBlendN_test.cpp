@@ -117,6 +117,10 @@ TEST(CudaBlendNSmallTest, HalfRgbaAlphaZeroSkipsContribution) {
   std::vector<const __half*> d_imgs{d_img1, d_img2, d_img3};
   CudaBatchLaplacianBlendContextN<__half, N> ctx(W, H, L, B);
   ASSERT_EQ((cudaBatchedLaplacianBlendWithContextN<__half, float, N, C>(d_imgs, d_mask, d_out, ctx, 0)), cudaSuccess);
+  // Reusing this context as RGB must fail before the RGBA output can be overwritten.
+  EXPECT_EQ(
+      (cudaBatchedLaplacianBlendWithContextN<__half, float, N, 3>(d_imgs, d_mask, d_out, ctx, 0)),
+      cudaErrorInvalidValue);
   CUDA_CHECK(cudaDeviceSynchronize());
   CUDA_CHECK(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(__half), cudaMemcpyDeviceToHost));
 

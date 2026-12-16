@@ -1831,6 +1831,11 @@ TEST(BlendRemappedTest, ARefusedLevelIsLeftToTheFirstFrame) {
     void* refused = nullptr;
     EXPECT_NE(hm::gpu::allocate_device_ready(&refused, size_t{1} << 42), cudaSuccess);
     allocate_levels_ahead(pending, kChannels);
+#if GPU_BACKEND_HIP
+    // A small table would otherwise fit and erase the pending error before the first frame.
+    const int tap = kNoLoneTap;
+    EXPECT_EQ(hm::detail::upload_tap_table(&tap, 1, 1), nullptr);
+#endif
     EXPECT_NE(cudaGetLastError(), cudaSuccess);
   };
   {
