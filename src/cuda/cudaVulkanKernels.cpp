@@ -1740,10 +1740,8 @@ INSTANTIATE_BATCHED_REMAP_HARD_SEAM(uchar3)
 INSTANTIATE_BATCHED_REMAP_HARD_SEAM(uchar4)
 INSTANTIATE_BATCHED_REMAP_HARD_SEAM(float3)
 INSTANTIATE_BATCHED_REMAP_HARD_SEAM(float4)
-// The two-camera hard seam used to run one batched_remap_kernel_ex_offset_with_dest_map per
-// camera, so the kernel that replaced it owes the same pixel types. This file instantiates that
-// entry point for float1 and uchar1 on top of the four above; the half types cudaRemap.cu also
-// covers have no Vulkan counterpart here at all.
+// The two-camera hard seam also supports the single-channel types of the original per-camera
+// remap. The half4 and packed RGB10 specializations are instantiated together above.
 INSTANTIATE_BATCHED_REMAP_HARD_SEAM_2_ONLY(float1)
 INSTANTIATE_BATCHED_REMAP_HARD_SEAM_2_ONLY(uchar1)
 
