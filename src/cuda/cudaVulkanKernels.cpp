@@ -946,12 +946,15 @@ cudaError_t cudaBatchedLaplacianBlendWithContextN(
   if (d_imagePtrs.size() != static_cast<std::size_t>(N_IMAGES) || !d_mask || !d_output) {
     return cudaErrorInvalidValue;
   }
+  if (context.allocatedChannels && context.allocatedChannels != CHANNELS)
+    return cudaErrorInvalidValue;
   for (const T* ptr : d_imagePtrs) {
     if (!ptr) {
       return cudaErrorInvalidDevicePointer;
     }
   }
   init_level_dims(context.widths, context.heights, context.imageWidth, context.imageHeight);
+  context.allocatedChannels = CHANNELS;
   context.initialized = true;
   blend_n_images<T, N_IMAGES, CHANNELS>(
       d_imagePtrs, d_mask, d_output, context.imageWidth, context.imageHeight, context.batchSize);
