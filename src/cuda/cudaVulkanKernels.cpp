@@ -136,10 +136,10 @@ struct PixelTraits<float1> {
   }
 };
 
-template <>
-struct PixelTraits<float3> {
+template <typename Pixel>
+struct FloatingPixel3 {
   static constexpr int kChannels = 3;
-  static float get(const float3& p, int c) {
+  static float get(const Pixel& p, int c) {
     switch (c) {
       case 0:
         return p.x;
@@ -149,25 +149,31 @@ struct PixelTraits<float3> {
         return p.z;
     }
   }
-  static void set(float3& p, int c, float v) {
+  static void set(Pixel& p, int c, float v) {
     switch (c) {
       case 0:
-        p.x = v;
+        p.x = static_cast<decltype(p.x)>(v);
         break;
       case 1:
-        p.y = v;
+        p.y = static_cast<decltype(p.y)>(v);
         break;
       default:
-        p.z = v;
+        p.z = static_cast<decltype(p.z)>(v);
         break;
     }
   }
 };
 
 template <>
-struct PixelTraits<float4> {
+struct PixelTraits<float3> : FloatingPixel3<float3> {};
+
+template <>
+struct PixelTraits<half3> : FloatingPixel3<half3> {};
+
+template <typename Pixel>
+struct FloatingPixel4 {
   static constexpr int kChannels = 4;
-  static float get(const float4& p, int c) {
+  static float get(const Pixel& p, int c) {
     switch (c) {
       case 0:
         return p.x;
@@ -179,23 +185,29 @@ struct PixelTraits<float4> {
         return p.w;
     }
   }
-  static void set(float4& p, int c, float v) {
+  static void set(Pixel& p, int c, float v) {
     switch (c) {
       case 0:
-        p.x = v;
+        p.x = static_cast<decltype(p.x)>(v);
         break;
       case 1:
-        p.y = v;
+        p.y = static_cast<decltype(p.y)>(v);
         break;
       case 2:
-        p.z = v;
+        p.z = static_cast<decltype(p.z)>(v);
         break;
       default:
-        p.w = v;
+        p.w = static_cast<decltype(p.w)>(v);
         break;
     }
   }
 };
+
+template <>
+struct PixelTraits<float4> : FloatingPixel4<float4> {};
+
+template <>
+struct PixelTraits<half4> : FloatingPixel4<half4> {};
 
 template <typename T>
 T zero_pixel() {
@@ -219,6 +231,24 @@ T_out pixel_cast(const T_in& in) {
     PixelTraits<T_out>::set(out, c, fill);
   }
   return out;
+}
+
+// A packed sample has no usable alpha. Only valid samples are opaque.
+template <>
+half4 pixel_cast<half4>(const Rgb10A2& in) {
+  constexpr float scale = 255.0f / 1023.0f;
+  return {
+      __float2half((in.value & 1023u) * scale),
+      __float2half(((in.value >> 10) & 1023u) * scale),
+      __float2half(((in.value >> 20) & 1023u) * scale),
+      __float2half(255.0f)};
+}
+
+template <typename T_out, typename T_in>
+T_out remap_default(const T_in& value) {
+  if constexpr (std::is_same_v<T_in, Rgb10A2>)
+    return {};
+  return pixel_cast<T_out>(value);
 }
 
 template <typename T>
@@ -433,7 +463,8 @@ cudaError_t remap_core(
     bool no_unmapped_write,
     bool filter_by_dest_map,
     int this_image_index,
-    const unsigned char* dest_image_map) {
+    const unsigned char* dest_image_map,
+    bool fused = false) {
   if (!src.d_ptr || !dest.d_ptr || !mapX || !mapY) {
     return cudaErrorInvalidDevicePointer;
   }
@@ -460,11 +491,15 @@ cudaError_t remap_core(
       const bool mapped = sx < src.width && sy < src.height;
 
       for (int b = 0; b < batchSize; ++b) {
-        T_out out_px = pixel_cast<T_out>(deflt);
+        T_out out_px = remap_default<T_out>(deflt);
         bool do_write = true;
         if (mapped) {
           T_in src_px = *surface_ptr_const(src, b, static_cast<int>(sx), static_cast<int>(sy));
           out_px = pixel_cast<T_out>(src_px);
+        } else if (fused) {
+          // The fused three-camera remap clears every invalid sample, including
+          // non-sentinel coordinates outside the source image.
+          out_px = T_out{};
         } else if (filter_by_dest_map) {
           // Match CUDA dest-map kernels: for unmapped samples, write default as-is.
         } else if (!no_unmapped_write || !sentinel_unmapped) {
@@ -726,7 +761,7 @@ template <typename T, typename T_out>
 cudaError_t batched_remap_hard_seam_kernel_2(
     const HardSeamSource<T>& image0,
     const HardSeamSource<T>& image1,
-    T deflt,
+    const T& deflt,
     const unsigned char* dest_image_map,
     CudaSurface<T_out> dest,
     int batchSize,
@@ -771,7 +806,7 @@ cudaError_t batched_remap_hard_seam_kernel_2(
 
       for (int b = 0; b < batchSize; ++b) {
         *surface_ptr_mut(dest, b, x, y) =
-            mapped ? pixel_cast<T_out>(*surface_ptr_const(source->src, b, srcX, srcY)) : pixel_cast<T_out>(deflt);
+            mapped ? pixel_cast<T_out>(*surface_ptr_const(source->src, b, srcX, srcY)) : remap_default<T_out>(deflt);
       }
     }
   }
@@ -797,10 +832,11 @@ cudaError_t cudaBatchedLaplacianBlendWithContext(
     return cudaErrorInvalidDevicePointer;
   }
   // Same [1, 4] contract the CUDA backend enforces.
-  if (channels < 1 || channels > 4) {
+  if (channels < 1 || channels > 4 || (context.allocatedChannels && context.allocatedChannels != channels)) {
     return cudaErrorInvalidValue;
   }
   init_level_dims(context.widths, context.heights, context.imageWidth, context.imageHeight);
+  context.allocatedChannels = channels;
   context.initialized = true;
   blend_two_images(
       d_image1, d_image2, d_mask, d_output, context.imageWidth, context.imageHeight, channels, context.batchSize);
@@ -824,7 +860,9 @@ cudaError_t cudaBatchedLaplacianBlend(
 }
 
 template <typename T, typename F_T>
-cudaError_t cudaMaterializeLaplacianPyramids(CudaBatchLaplacianBlendContext<T>&, int, cudaStream_t) {
+cudaError_t cudaMaterializeLaplacianPyramids(CudaBatchLaplacianBlendContext<T>& context, int channels, cudaStream_t) {
+  if (!context.initialized || channels != context.allocatedChannels)
+    return cudaErrorInvalidValue;
   // This backend blends at full resolution and never builds a pyramid, so every `d_gauss*`,
   // `d_lap*` and `d_blend` pointer in the context is still null. There is nothing to rebuild
   // the Laplacian levels from; report that rather than hand the caller a pyramid of nulls.
@@ -846,10 +884,11 @@ cudaError_t cudaBatchedLaplacianBlendWithContext3(
     return cudaErrorInvalidDevicePointer;
   }
   // Same [3, 4] contract the CUDA backend enforces and cudaBlend3.h documents.
-  if (channels < 3 || channels > 4) {
+  if (channels < 3 || channels > 4 || (context.allocatedChannels && context.allocatedChannels != channels)) {
     return cudaErrorInvalidValue;
   }
   init_level_dims(context.widths, context.heights, context.imageWidth, context.imageHeight);
+  context.allocatedChannels = channels;
   context.initialized = true;
   blend_three_images(
       d_image1,
@@ -1032,7 +1071,7 @@ CudaStatus launchFusedRemapToFullKernel3(
     CudaMat<T_compute>& cudaFull1,
     CudaMat<T_compute>& cudaFull2,
     const CanvasManager& canvas_manager,
-    cudaStream_t stream) {
+    cudaStream_t) {
   const T_pipeline dflt{};
   const auto remap_one = [&](const CudaMat<T_pipeline>& input,
                              const CudaMat<uint16_t>& mx,
@@ -1040,7 +1079,7 @@ CudaStatus launchFusedRemapToFullKernel3(
                              CudaMat<T_compute>& out,
                              int ox,
                              int oy) -> cudaError_t {
-    return batched_remap_kernel_ex_offset(
+    return remap_core(
         input.surface(),
         out.surface(),
         mx.data(),
@@ -1051,8 +1090,11 @@ CudaStatus launchFusedRemapToFullKernel3(
         mx.height(),
         ox,
         oy,
-        false,
-        stream);
+        /*no_unmapped_write=*/false,
+        /*filter_by_dest_map=*/false,
+        0,
+        nullptr,
+        /*fused=*/true);
   };
 
   cudaError_t cuerr = remap_one(
@@ -1107,8 +1149,6 @@ CudaStatus launchFusedRemapHardSeam3(
     CudaMat<T_output>& canvas,
     const CanvasManager& canvas_manager,
     cudaStream_t stream) {
-  static_assert(
-      std::is_same_v<T_pipeline, T_output>, "The CPU/Vulkan remap helpers only convert between identical pixel types");
   const T_pipeline dflt{};
 
   // The CUDA kernel this mirrors writes every canvas pixel, black where no camera owns it, so the
@@ -1185,6 +1225,24 @@ CudaStatus launchFusedRemapHardSeam3(
 // -----------------------------------------------------------------------------
 // Explicit instantiations
 // -----------------------------------------------------------------------------
+
+// Use each specialization's declared signature, including the pixel and stream types.
+#define INSTANTIATE(...) template decltype(__VA_ARGS__) __VA_ARGS__;
+
+INSTANTIATE(copy_roi_batched<half3, uchar4>)
+INSTANTIATE(copy_roi_batched<half4, half4>)
+INSTANTIATE(batched_remap_kernel_ex_offset<uchar4, half3>)
+INSTANTIATE(batched_remap_kernel_ex_offset<half4, half4>)
+INSTANTIATE(batched_remap_kernel_ex_offset<Rgb10A2, half4>)
+INSTANTIATE(batched_remap_kernel_ex_offset_with_dest_map<half4, half4>)
+INSTANTIATE(batched_remap_kernel_ex_offset_with_dest_map<Rgb10A2, half4>)
+INSTANTIATE(batched_remap_hard_seam_kernel_2<half4, half4>)
+INSTANTIATE(batched_remap_hard_seam_kernel_2<Rgb10A2, half4>)
+INSTANTIATE(batched_remap_hard_seam_kernel_n<half4, half4>)
+INSTANTIATE(batched_remap_hard_seam_kernel_n<Rgb10A2, half4>)
+INSTANTIATE(cudaBatchedLaplacianBlendWithContext<__half, float>)
+INSTANTIATE(cudaBatchedLaplacianBlendWithContext3<__half, float>)
+INSTANTIATE(cudaMaterializeLaplacianPyramids<__half, float>)
 
 template cudaError_t AlphaConditionalCopy<uchar4>(CudaSurface<uchar4>&, CudaSurface<uchar4>&, int, cudaStream_t);
 template cudaError_t AlphaConditionalCopy<float4>(CudaSurface<float4>&, CudaSurface<float4>&, int, cudaStream_t);
@@ -1653,7 +1711,13 @@ template cudaError_t batched_remap_kernel_ex_offset_with_dest_map<uchar4, uchar4
 
 #define INSTANTIATE_BATCHED_REMAP_HARD_SEAM_2_ONLY(T)          \
   template cudaError_t batched_remap_hard_seam_kernel_2<T, T>( \
-      const HardSeamSource<T>&, const HardSeamSource<T>&, T, const unsigned char*, CudaSurface<T>, int, cudaStream_t);
+      const HardSeamSource<T>&,                                \
+      const HardSeamSource<T>&,                                \
+      const T&,                                                \
+      const unsigned char*,                                    \
+      CudaSurface<T>,                                          \
+      int,                                                     \
+      cudaStream_t);
 
 #define INSTANTIATE_BATCHED_REMAP_HARD_SEAM(T)                 \
   template cudaError_t batched_remap_hard_seam_kernel_n<T, T>( \
@@ -1796,16 +1860,14 @@ template cudaError_t cudaBatchedLaplacianBlendOptimized3<unsigned char, float>(
     int,
     cudaStream_t);
 
-#define INSTANTIATE_BLEND_N(N, C)                                                 \
-  template cudaError_t cudaBatchedLaplacianBlendWithContextN<float, float, N, C>( \
-      const std::vector<const float*>&,                                           \
-      const float*,                                                               \
-      float*,                                                                     \
-      CudaBatchLaplacianBlendContextN<float, N>&,                                 \
-      cudaStream_t,                                                               \
-      bool);                                                                      \
-  template cudaError_t cudaBatchedLaplacianBlendN<float, float, N, C>(            \
-      const std::vector<const float*>&, const float*, float*, int, int, int, int, cudaStream_t);
+#define INSTANTIATE_BLEND_N_TYPE(T, N, C)                            \
+  INSTANTIATE(cudaBatchedLaplacianBlendWithContextN<T, float, N, C>) \
+  INSTANTIATE(cudaBatchedLaplacianBlendN<T, float, N, C>)            \
+  INSTANTIATE(cudaBatchedAlphaBlendN<T, float, N, C>)
+
+#define INSTANTIATE_BLEND_N(N, C)       \
+  INSTANTIATE_BLEND_N_TYPE(float, N, C) \
+  INSTANTIATE_BLEND_N_TYPE(__half, N, C)
 
 INSTANTIATE_BLEND_N(2, 3)
 INSTANTIATE_BLEND_N(3, 3)
@@ -1823,6 +1885,7 @@ INSTANTIATE_BLEND_N(7, 4)
 INSTANTIATE_BLEND_N(8, 4)
 
 #undef INSTANTIATE_BLEND_N
+#undef INSTANTIATE_BLEND_N_TYPE
 
 #define INSTANTIATE_ALPHA_BLEND_2_3(T)                                     \
   template cudaError_t cudaBatchedAlphaBlend<T, float>(                    \
@@ -1831,34 +1894,21 @@ INSTANTIATE_BLEND_N(8, 4)
       const T*, const T*, const T*, const T*, T*, int, int, int, int, cudaStream_t);
 
 INSTANTIATE_ALPHA_BLEND_2_3(float)
+INSTANTIATE_ALPHA_BLEND_2_3(__half)
 INSTANTIATE_ALPHA_BLEND_2_3(unsigned char)
 
 #undef INSTANTIATE_ALPHA_BLEND_2_3
 
-#define INSTANTIATE_ALPHA_BLEND_N(N, C)                            \
-  template cudaError_t cudaBatchedAlphaBlendN<float, float, N, C>( \
-      const float* const*, const float*, float*, int, int, int, cudaStream_t);
-
-INSTANTIATE_ALPHA_BLEND_N(2, 3)
-INSTANTIATE_ALPHA_BLEND_N(3, 3)
-INSTANTIATE_ALPHA_BLEND_N(4, 3)
-INSTANTIATE_ALPHA_BLEND_N(5, 3)
-INSTANTIATE_ALPHA_BLEND_N(6, 3)
-INSTANTIATE_ALPHA_BLEND_N(7, 3)
-INSTANTIATE_ALPHA_BLEND_N(8, 3)
-INSTANTIATE_ALPHA_BLEND_N(2, 4)
-INSTANTIATE_ALPHA_BLEND_N(3, 4)
-INSTANTIATE_ALPHA_BLEND_N(4, 4)
-INSTANTIATE_ALPHA_BLEND_N(5, 4)
-INSTANTIATE_ALPHA_BLEND_N(6, 4)
-INSTANTIATE_ALPHA_BLEND_N(7, 4)
-INSTANTIATE_ALPHA_BLEND_N(8, 4)
-
-#undef INSTANTIATE_ALPHA_BLEND_N
-
 namespace hm {
 namespace pano {
 namespace cuda {
+
+INSTANTIATE(launchFusedRemapToFullKernel3<uchar4, half3>)
+INSTANTIATE(launchFusedRemapToFullKernel3<half4, half4>)
+INSTANTIATE(launchFusedRemapToFullKernel3<Rgb10A2, half4>)
+INSTANTIATE(launchFusedRemapHardSeam3<half4, half4>)
+INSTANTIATE(launchFusedRemapHardSeam3<Rgb10A2, half4>)
+#undef INSTANTIATE
 
 template CudaStatus launchFusedRemapToFullKernel3<uchar3, float3>(
     const CudaMat<uchar3>&,

@@ -1307,7 +1307,8 @@ void check_converted_routes_agree_n(bool compact_workspace, int batch = 1, int n
       // that frame's own. One that reads the cameras through their maps clears nothing, and the flag
       // stays set once a frame has blended there.
       const auto note_route = [&](const Stitcher& stitcher, ConvertedRoute route, bool wrote_before) {
-        const bool wrote = route == ConvertedRoute::kLarger || (wrote_before && stitcher.reads_through_maps());
+        const bool wrote =
+            GPU_BACKEND_VULKAN || route == ConvertedRoute::kLarger || (wrote_before && stitcher.reads_through_maps());
         if (stitcher.blend_wrote_scratch() != (compact_workspace && (wrote || in_place)))
           off_route.insert(std::string(route_name(route)) + (stitcher.reads_through_maps() ? "" : ", remapped first"));
       };

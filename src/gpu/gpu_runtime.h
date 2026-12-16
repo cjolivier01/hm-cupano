@@ -3,14 +3,14 @@
 #pragma once
 
 // Backend detection
-#if defined(USE_HIP) || defined(__HIP_PLATFORM_AMD__) || \
+#if defined(USE_VULKAN)
+#define GPU_BACKEND_HIP 0
+#define GPU_BACKEND_VULKAN 1
+#define GPU_BACKEND_CUDA 0
+#elif defined(USE_HIP) || defined(__HIP_PLATFORM_AMD__) || \
     (defined(__has_include) && __has_include(<hip/hip_runtime.h>) && !__has_include(<cuda_fp16.h>))
 #define GPU_BACKEND_HIP 1
 #define GPU_BACKEND_VULKAN 0
-#define GPU_BACKEND_CUDA 0
-#elif defined(USE_VULKAN)
-#define GPU_BACKEND_HIP 0
-#define GPU_BACKEND_VULKAN 1
 #define GPU_BACKEND_CUDA 0
 #else
 #define GPU_BACKEND_HIP 0

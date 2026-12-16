@@ -96,12 +96,15 @@ struct HardSeamSource {
  * camera owns the pixel at all. Callers must not pre-clear the destination and must not assume it
  * is preserved anywhere. The per-camera launches this replaces left unowned pixels to a separate
  * clear, so a caller that wants those black must pass a zero `deflt`.
+ *
+ * Both hard-seam launchers take `deflt` by reference because GCC and HIP Clang pass float1
+ * differently by value. The device kernels still receive the pixel by value.
  */
 template <typename T, typename T_out = T>
 cudaError_t batched_remap_hard_seam_kernel_2(
     const HardSeamSource<T>& image0,
     const HardSeamSource<T>& image1,
-    T deflt,
+    const T& deflt,
     const unsigned char* dest_image_map,
     CudaSurface<T_out> dest,
     int batchSize,
@@ -158,7 +161,7 @@ template <typename T, typename T_out = T>
 cudaError_t batched_remap_hard_seam_taps(
     const CudaSurface<T>* frames,
     int n_images,
-    T deflt,
+    const T& deflt,
     const int* d_taps,
     CudaSurface<T_out> dest,
     int batchSize,

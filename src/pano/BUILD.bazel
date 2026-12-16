@@ -358,6 +358,12 @@ cc_test(
     name = "blendRemapped_test",
     srcs = ["blendRemapped_test.cpp"],
     timeout = "long",  # as cudaPano_test
+    # This suite calls the CUDA/HIP tap kernels directly and checks the gathered
+    # blend path. Vulkan uses the remap-first path covered by the panorama tests.
+    target_compatible_with = select({
+        "//:use_vulkan": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    }),
     # dlsym(), for the device requests the test watches.
     linkopts = ["-ldl"],
     deps = [":cuda_pano", ":cuda_pano_n", "@googletest//:gtest_main"],

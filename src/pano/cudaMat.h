@@ -731,11 +731,14 @@ inline void note_missing_tap_table(
 template <typename BlendContext>
 inline void allocate_levels_ahead(BlendContext& context, int channels) {
 #if GPU_BACKEND_CUDA || GPU_BACKEND_HIP
-  const bool clean = cudaPeekAtLastError() == cudaSuccess;
+  // HIP 6 records even a successful synchronization as the last result. Defer this
+  // optional allocation to the first frame if a caller still has an error to read.
+  if (cudaPeekAtLastError() != cudaSuccess)
+    return;
   const cudaError_t asked = context.allocateLevels(channels);
   // Whatever the default stream was still waiting for is over before a frame touches a level.
   const cudaError_t ordered = cudaStreamSynchronize(nullptr);
-  if (asked != cudaSuccess && ordered == cudaSuccess && clean)
+  if (asked != cudaSuccess && ordered == cudaSuccess)
     (void)cudaGetLastError();
 #else
   (void)context;

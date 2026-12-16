@@ -150,6 +150,8 @@ namespace {
 // deepest blended level is its own reconstruction: one buffer for every level above the first.
 template <typename Context>
 size_t reconstruction_pyramid_bytes(const Context& context, int channels, int batch, size_t element_size) {
+  if (GPU_BACKEND_VULKAN)
+    return 0; // This backend computes at full resolution without a pyramid.
   size_t bytes = 0;
   for (int level = 1; level < context.numLevels; ++level) {
     bytes += static_cast<size_t>(context.widths[level]) * context.heights[level] * channels * batch * element_size;
@@ -219,7 +221,7 @@ void check_compact_workspace() {
               << "channels=" << channels << " levels=" << levels << " frame=" << frame;
           // One level is blended straight into the output, so neither kind of context has
           // anything to allocate for it and there is nothing for a compact one to save.
-          if (levels == 1) {
+          if (levels == 1 || GPU_BACKEND_VULKAN) {
             ASSERT_EQ(normal.allocation_size, 0u);
             ASSERT_EQ(lean.allocation_size, 0u);
           } else {
@@ -320,7 +322,7 @@ void check_multi_compact_workspace() {
               << "channels=" << channels << " levels=" << levels << " frame=" << frame;
           // One level is blended straight into the output, so neither kind of context has
           // anything to allocate for it and there is nothing for a compact one to save.
-          if (levels == 1) {
+          if (levels == 1 || GPU_BACKEND_VULKAN) {
             ASSERT_EQ(normal.allocation_size, 0u);
             ASSERT_EQ(lean.allocation_size, 0u);
           } else {
@@ -4001,7 +4003,9 @@ TEST(CudaBlendSmallTest, RejectsUnsupportedChannelCounts) {
         (cudaBatchedLaplacianBlend<float, float>(
             host.data(), host.data(), host_mask.data(), host_out.data(), w, h, channels, levels, batch, stream)),
         cudaSuccess);
-    EXPECT_EQ((cudaMaterializeLaplacianPyramids<float, float>(context, channels, stream)), cudaSuccess);
+    EXPECT_EQ(
+        (cudaMaterializeLaplacianPyramids<float, float>(context, channels, stream)),
+        GPU_BACKEND_VULKAN ? cudaErrorNotSupported : cudaSuccess);
 
     for (const int bad : {-1, 0, 5}) {
       EXPECT_EQ(
@@ -4027,7 +4031,9 @@ TEST(CudaBlendSmallTest, RejectsUnsupportedChannelCounts) {
       EXPECT_EQ((cudaMaterializeLaplacianPyramids<float, float>(context, other, stream)), cudaErrorInvalidValue)
           << "channels=" << other;
     }
-    EXPECT_EQ((cudaMaterializeLaplacianPyramids<float, float>(context, channels, stream)), cudaSuccess);
+    EXPECT_EQ(
+        (cudaMaterializeLaplacianPyramids<float, float>(context, channels, stream)),
+        GPU_BACKEND_VULKAN ? cudaErrorNotSupported : cudaSuccess);
     CUDA_CHECK(cudaStreamSynchronize(stream));
   }
   CUDA_CHECK(cudaDeviceSynchronize());
