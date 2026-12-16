@@ -98,8 +98,6 @@ CudaStatusOr<std::unique_ptr<CudaMat<T_pipeline>>> CudaStitchPano3<T_pipeline, T
       *stitch_context.cudaFull0,
       *stitch_context.cudaFull1,
       *stitch_context.cudaFull2,
-      0,
-      0,
       canvas_manager,
       stream));
 

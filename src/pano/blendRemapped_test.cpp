@@ -1657,7 +1657,7 @@ TEST(BlendRemappedTest, NoTableFromMapsThatAreNotAsUploaded) {
     };
     // And ones that do get their tables, which have nothing to say about it.
     const auto two_with_a_table = [&](bool quiet) {
-      Pano2<uchar4, float4> pano(kBatch, blend, two_camera_masks(warped_rig(2).masks), quiet, false);
+      Pano2<uchar4, float4> pano(kBatch, blend, two_camera_masks(warped_rig(2).masks), quiet);
       EXPECT_TRUE(pano.blend_taps() != nullptr);
     };
     const auto three_with_a_table = [&](bool quiet) {

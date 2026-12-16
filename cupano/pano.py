@@ -41,7 +41,6 @@ class StitchingContext:
     remap_2_x: np.ndarray | None = None
     remap_2_y: np.ndarray | None = None
     hard_seam: np.ndarray | None = None
-    blend_seam: np.ndarray | None = None
     blend_mask: np.ndarray | None = None
 
 
@@ -220,9 +219,9 @@ class CudaStitchPano:
         self._context.remap_1_y = control_masks.img1_row
         self._context.remap_2_x = control_masks.img2_col
         self._context.remap_2_y = control_masks.img2_row
-        self._context.hard_seam = full_seam.astype(np.uint8, copy=False)
-        self._context.blend_seam = full_seam.astype(np.float32, copy=False)
-        if not self._context.is_hard_seam:
+        if self._context.is_hard_seam:
+            self._context.hard_seam = full_seam.astype(np.uint8, copy=False)
+        else:
             if self._blend_mode == "alpha":
                 # Two-image seam labels double as blend weights: label 1 owns image 1, label 0 owns
                 # image 2. Order the feather inputs to match so channel 1 is image 1's weight.
@@ -251,17 +250,13 @@ class CudaStitchPano:
                     return
                 self._feather_radius_px = feathered.radius_px
                 weights = feathered.weights
-                blend_mask = np.empty(
-                    self._context.blend_seam.shape + (2,), dtype=np.float32
-                )
+                blend_mask = np.empty(full_seam.shape + (2,), dtype=np.float32)
                 blend_mask[..., 0] = weights[..., 1]
                 blend_mask[..., 1] = weights[..., 0]
             else:
-                blend_mask = np.empty(
-                    self._context.blend_seam.shape + (2,), dtype=np.float32
-                )
-                blend_mask[..., 0] = self._context.blend_seam
-                blend_mask[..., 1] = 1.0 - self._context.blend_seam
+                blend_mask = np.empty(full_seam.shape + (2,), dtype=np.float32)
+                blend_mask[..., 0] = full_seam
+                blend_mask[..., 1] = 1.0 - blend_mask[..., 0]
             self._context.blend_mask = blend_mask
 
     @property
@@ -301,8 +296,8 @@ class CudaStitchPano:
     ) -> _TwoImageSoftScratch:
         key = (str(device), channels)
         scratch = self._soft_scratch.get(key)
-        blend_h = int(self._context.blend_seam.shape[0])
-        blend_w = int(self._context.blend_seam.shape[1])
+        blend_h = int(self._context.blend_mask.shape[0])
+        blend_w = int(self._context.blend_mask.shape[1])
         shape = (self._context.batch_size, blend_h, blend_w, channels)
         if scratch is None:
             scratch = _TwoImageSoftScratch(
@@ -685,7 +680,7 @@ class CudaStitchPanoN:
             n_images=n,
             remap_x=list(control_masks.img_col),
             remap_y=list(control_masks.img_row),
-            seam_index=seam_index_padded,
+            seam_index=seam_index_padded if self._blend_mode == "hard" else None,
         )
 
         feather_weights_full = None
@@ -782,8 +777,8 @@ class CudaStitchPanoN:
         device = batched_inputs[0].device
         channels = batched_inputs[0].shape[-1]
         canvas.zero_()
-        seam_index = self._tensor(self._context.seam_index, device, torch.uint8)
         if self._context.is_hard_seam:
+            seam_index = self._tensor(self._context.seam_index, device, torch.uint8)
             for i in range(self._context.n_images):
                 remap_to_canvas_with_dest_map(
                     batched_inputs[i],

@@ -404,7 +404,7 @@ TEST(CudaPanoNOutputTest, BorrowRequestPreservesSuppliedCanvas) {
   check_compact_borrowed_4<half4>(false, true);
 }
 // ControlMasksN derives the canvas from the remaps and positions, never from the seam mask, and
-// CanvasManagerN::convertMaskMat only pads. An oversized seam therefore reaches the blend kernel,
+// CanvasManager::convertMaskMat only pads. An oversized seam therefore reaches the blend kernel,
 // which indexes it with the blend buffers' stride, and silently selects the wrong contributor.
 //
 // Optimized builds only: convertMaskMat asserts on this first in debug builds, and that assert is

@@ -740,10 +740,6 @@ def benchmark_cpp(
         f"--directory={directory}",
         f"--levels={levels}",
         "--batch-size=1",
-        # Both engines default this on, which makes a soft-blend frame mostly a full-canvas
-        # hard-seam baseline with the blend confined to a band around the seam. That hides the
-        # blend path being measured: at 2048x1024 with one level, the baseline remap is ~64% of
-        # the frame and the blend kernel ~14%. Benchmark the full-canvas blend instead.
         f"--pixel-types={pixel_types}",
     ]
     if config.binary_kind == "n":

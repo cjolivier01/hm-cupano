@@ -430,10 +430,6 @@ cudaError_t remap_core(
     int remapH,
     int offsetX,
     int offsetY,
-    int roiX,
-    int roiY,
-    int roiW,
-    int roiH,
     bool no_unmapped_write,
     bool filter_by_dest_map,
     int this_image_index,
@@ -442,11 +438,8 @@ cudaError_t remap_core(
     return cudaErrorInvalidDevicePointer;
   }
 
-  const int x_end = std::min(remapW, roiX + roiW);
-  const int y_end = std::min(remapH, roiY + roiH);
-
-  for (int y = std::max(0, roiY); y < y_end; ++y) {
-    for (int x = std::max(0, roiX); x < x_end; ++x) {
+  for (int y = 0; y < remapH; ++y) {
+    for (int x = 0; x < remapW; ++x) {
       const int dx = offsetX + x;
       const int dy = offsetY + y;
       if (dx < 0 || dy < 0 || dx >= static_cast<int>(dest.width) || dy >= static_cast<int>(dest.height)) {
@@ -642,10 +635,6 @@ cudaError_t batched_remap_kernel_ex_offset(
       remapH,
       offsetX,
       offsetY,
-      0,
-      0,
-      remapW,
-      remapH,
       no_unmapped_write,
       false,
       0,
@@ -678,10 +667,6 @@ cudaError_t batched_remap_kernel_ex_offset_with_dest_map(
       remapH,
       offsetX,
       offsetY,
-      0,
-      0,
-      remapW,
-      remapH,
       false,
       true,
       this_image_index,
@@ -1046,8 +1031,6 @@ CudaStatus launchFusedRemapToFullKernel3(
     CudaMat<T_compute>& cudaFull0,
     CudaMat<T_compute>& cudaFull1,
     CudaMat<T_compute>& cudaFull2,
-    int output_origin_x,
-    int output_origin_y,
     const CanvasManager& canvas_manager,
     cudaStream_t stream) {
   const T_pipeline dflt{};
@@ -1077,8 +1060,8 @@ CudaStatus launchFusedRemapToFullKernel3(
       remap_0_x,
       remap_0_y,
       cudaFull0,
-      canvas_manager.canvas_positions()[0].x - output_origin_x,
-      canvas_manager.canvas_positions()[0].y - output_origin_y);
+      canvas_manager.canvas_positions()[0].x,
+      canvas_manager.canvas_positions()[0].y);
   if (cuerr != cudaSuccess)
     return CudaStatus(cuerr);
 
@@ -1087,8 +1070,8 @@ CudaStatus launchFusedRemapToFullKernel3(
       remap_1_x,
       remap_1_y,
       cudaFull1,
-      canvas_manager.canvas_positions()[1].x - output_origin_x,
-      canvas_manager.canvas_positions()[1].y - output_origin_y);
+      canvas_manager.canvas_positions()[1].x,
+      canvas_manager.canvas_positions()[1].y);
   if (cuerr != cudaSuccess)
     return CudaStatus(cuerr);
 
@@ -1097,8 +1080,8 @@ CudaStatus launchFusedRemapToFullKernel3(
       remap_2_x,
       remap_2_y,
       cudaFull2,
-      canvas_manager.canvas_positions()[2].x - output_origin_x,
-      canvas_manager.canvas_positions()[2].y - output_origin_y);
+      canvas_manager.canvas_positions()[2].x,
+      canvas_manager.canvas_positions()[2].y);
   if (cuerr != cudaSuccess)
     return CudaStatus(cuerr);
 
@@ -1890,8 +1873,6 @@ template CudaStatus launchFusedRemapToFullKernel3<uchar3, float3>(
     CudaMat<float3>&,
     CudaMat<float3>&,
     CudaMat<float3>&,
-    int,
-    int,
     const CanvasManager&,
     cudaStream_t);
 
@@ -1908,8 +1889,6 @@ template CudaStatus launchFusedRemapToFullKernel3<uchar3, float4>(
     CudaMat<float4>&,
     CudaMat<float4>&,
     CudaMat<float4>&,
-    int,
-    int,
     const CanvasManager&,
     cudaStream_t);
 
@@ -1926,8 +1905,6 @@ template CudaStatus launchFusedRemapToFullKernel3<uchar4, float4>(
     CudaMat<float4>&,
     CudaMat<float4>&,
     CudaMat<float4>&,
-    int,
-    int,
     const CanvasManager&,
     cudaStream_t);
 
@@ -1944,8 +1921,6 @@ template CudaStatus launchFusedRemapToFullKernel3<float3, float3>(
     CudaMat<float3>&,
     CudaMat<float3>&,
     CudaMat<float3>&,
-    int,
-    int,
     const CanvasManager&,
     cudaStream_t);
 
@@ -1962,8 +1937,6 @@ template CudaStatus launchFusedRemapToFullKernel3<float4, float4>(
     CudaMat<float4>&,
     CudaMat<float4>&,
     CudaMat<float4>&,
-    int,
-    int,
     const CanvasManager&,
     cudaStream_t);
 
